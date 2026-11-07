@@ -2,20 +2,12 @@
   "schemaVersion": 1,
   "inputs": [
     {
-      "commit": "f441bde14c335a9725b3ae267dab4f489fbdd2e3",
-      "feature": "Public shared runtime and Windows installer baseline"
-    },
-    {
       "commit": "afbaffc2e6a5f9f56ac6136288295738e4f90c65",
       "feature": "Verified public 1.0.1 distribution, signed update source and cross-platform CI"
     },
     {
-      "commit": "378535d962169fd9550af1451249a426b7d4dd84",
-      "feature": "Public signed-update download interface compatibility"
-    },
-    {
-      "commit": "1870e21e396743bfbab0cc084c9b008044067c94",
-      "feature": "Native stop follows the latest explicit route and authentication choice"
+      "commit": "a8ef55a3cdfd9e5a661712137022a0dcd95d18a1",
+      "feature": "Reconstructed verified public runtime, signed-update interface and complete regression source"
     }
   ]
 }

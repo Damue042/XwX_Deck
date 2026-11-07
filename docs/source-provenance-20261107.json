@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "baseline": "afbaffc2e6a5f9f56ac6136288295738e4f90c65",
+  "reconstructedCommit": "a8ef55a3cdfd9e5a661712137022a0dcd95d18a1",
+  "originalSourceCommit": "eba61d02fe2efae9413208ed6c117d90bcee86c7",
+  "originalSourceTree": "9221a2b0c767dc6b83ecfc8bc4556e8ae7feb358",
+  "reconstructedSourceTree": "9221a2b0c767dc6b83ecfc8bc4556e8ae7feb358",
+  "treeEqualityVerified": true,
+  "sourceArchiveSha256": "d3183c256f777916f5eda55ce82177e349d756f1231dee114cbc95feda47c7d9",
+  "originalLocalHistoryImported": false,
+  "originalHistoryPreserved": true,
+  "supersededInputs": [
+    "f441bde14c335a9725b3ae267dab4f489fbdd2e3",
+    "378535d962169fd9550af1451249a426b7d4dd84",
+    "1870e21e396743bfbab0cc084c9b008044067c94"
+  ],
+  "replacementInput": "a8ef55a3cdfd9e5a661712137022a0dcd95d18a1",
+  "validation": "New branch must rerun unchanged repository gates, compilation and relevant tests; earlier package results are historical evidence only."
+}
