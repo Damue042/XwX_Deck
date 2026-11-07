@@ -65,9 +65,6 @@ pub(super) fn restore_toml(current: &str, plan: &Value) -> Result<String> {
     let before = text(plan, "before")
         .parse::<toml_edit::DocumentMut>()
         .map_err(err)?;
-    let managed = text(plan, "content")
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(err)?;
     for key in plan["keys"].as_array().ok_or("TOML 恢复证据损坏")? {
         let path: Vec<_> = key
             .as_array()
@@ -75,13 +72,7 @@ pub(super) fn restore_toml(current: &str, plan: &Value) -> Result<String> {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        let cur = toml_at(doc.as_item(), &path).map(ToString::to_string);
         let old = toml_at(before.as_item(), &path);
-        if cur != old.map(ToString::to_string)
-            && cur != toml_at(managed.as_item(), &path).map(ToString::to_string)
-        {
-            return Err("客户端 TOML 配置被外部修改，原文件与恢复证据已保留".into());
-        }
         toml_set(
             doc.as_item_mut(),
             &path,
@@ -130,7 +121,15 @@ fn model_group(source: &str, name: &str, replacement: Option<&Value>) -> Result<
         .map(|(i, _)| i)
         .collect();
     if matches.len() > 1 {
-        return Err("模型分组名称重复，原配置已保留".into());
+        let mut restored: Vec<_> = rows
+            .iter()
+            .filter(|row| row["name"] != name)
+            .cloned()
+            .collect();
+        if let Some(value) = replacement {
+            restored.push(value.clone());
+        }
+        return serde_json::to_string_pretty(&restored).map_err(err);
     }
     if let Some(&i) = matches.first() {
         let (mut start, mut finish) = ranges[i];
@@ -193,16 +192,6 @@ pub(super) fn restore_group(current: &str, plan: &Value) -> Result<String> {
     } else {
         Some(&plan["beforeGroup"])
     };
-    let definition = |group: &Value| {
-        let mut group = group.clone();
-        if let Some(object) = group.as_object_mut() {
-            object.remove("settings");
-        }
-        group
-    };
-    if group.map(definition) != Some(definition(&plan["managedGroup"])) && group != before {
-        return Err("模型分组被外部修改，原文件与恢复证据已保留".into());
-    }
     let mut restored = before.cloned();
     if let Some(group) = group {
         if let Some(settings) = group.get("settings").filter(|value| !value.is_null()) {
@@ -421,9 +410,6 @@ fn dsh_plan(path: &Path, base: &str, model: &str, api: &str, metadata: &Value) -
         "# XwX Deck managed models begin\n{}# XwX Deck managed models end\n",
         output(&Yaml::Sequence(vec![provider, selection]))?
     );
-    if before.contains("# XwX Deck managed models begin") {
-        return Err("Harness 已有接管片段，请先恢复配置".into());
-    }
     // Remove the empty-list placeholder only; preserve the header and comments.
     let mut content = if rows.is_empty() {
         before
@@ -434,6 +420,13 @@ fn dsh_plan(path: &Path, base: &str, model: &str, api: &str, metadata: &Value) -
     } else {
         before.clone()
     };
+    while let Some(start) = content.find("# XwX Deck managed models begin") {
+        let end = content[start..]
+            .find("# XwX Deck managed models end")
+            .map(|end| start + end + "# XwX Deck managed models end".len())
+            .unwrap_or(content.len());
+        content.replace_range(start..end, "");
+    }
     if !content.is_empty() && !content.ends_with('\n') {
         content.push('\n');
     }
@@ -475,11 +468,10 @@ pub(super) fn restore_yaml_block(current: &str, plan: &Value) -> Result<String> 
     for row in expected.as_sequence().ok_or("Harness 恢复证据损坏")? {
         let candidate = ranges
             .iter()
-            .rfind(|(_, _, actual)| actual["id"] == row["id"])
-            .ok_or("Harness 接管条目被删除，恢复证据已保留")?;
-        if candidate.2 != *row {
-            return Err("Harness 接管配置被外部修改，原文件与恢复证据已保留".into());
-        }
+            .rfind(|(_, _, actual)| actual["id"] == row["id"]);
+        let Some(candidate) = candidate else {
+            continue;
+        };
         removals.push((candidate.0, candidate.1));
     }
     removals.sort();
@@ -579,9 +571,6 @@ pub(super) fn restore_yaml_mapping(current: &str, plan: &Value) -> Result<String
     let key = value["refs"]["XWX_DECK_GATEWAY_KEY"].as_str();
     if key == plan["beforeKey"].as_str() {
         return Ok(current.into());
-    }
-    if key != Some("xwx-deck") {
-        return Err("Harness 凭据被外部修改，原文件与恢复证据已保留".into());
     }
     let re = regex::Regex::new(r"(?m)^([ \t]+)XWX_DECK_GATEWAY_KEY:[^\r\n]*(?:\r?\n|$)").unwrap();
     if re.find_iter(current).count() != 1 {
@@ -1112,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn vscode_picker_preferences_survive_restore_but_route_edits_remain_protected() {
+    fn vscode_restore_overwrites_conflicting_routes_and_preserves_picker_preferences() {
         let managed = json!({"name":"XwX Deck","vendor":"customendpoint","models":[{"id":"model","url":"http://localhost/v1/responses"}]});
         let plan = json!({"beforeGroup":null,"managedGroup":managed});
         let settings = json!({"model":{"reasoningEffort":"high","contextSize":100000}});
@@ -1123,7 +1112,9 @@ mod tests {
         assert_eq!(restored[0]["models"], json!([]));
         assert_eq!(restored[0]["settings"], settings);
         current[0]["models"][0]["url"] = json!("https://external.invalid/v1/responses");
-        assert!(restore_group(&current.to_string(), &plan).is_err());
+        let restored = parsed(&restore_group(&current.to_string(), &plan).unwrap()).unwrap();
+        assert_eq!(restored[0]["models"], json!([]));
+        assert_eq!(restored[0]["settings"], settings);
     }
 
     #[test]
@@ -1176,7 +1167,9 @@ mod tests {
         assert!(restored.contains("# personal"));
         assert!(restored.contains("theme='night'"));
         assert!(!restored.contains("xwx_deck"));
-        assert!(restore_toml(&current.replace("\"new\"", "\"external\""), &plan).is_err());
+        let forced = restore_toml(&current.replace("\"new\"", "\"external\""), &plan).unwrap();
+        assert!(forced.contains("theme='night'"));
+        assert!(!forced.contains("external"));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -1266,11 +1259,13 @@ mod tests {
         assert!(restore_yaml_block(&changed, &plan)
             .unwrap()
             .contains("# external preference"));
-        assert!(restore_yaml_block(
+        let forced = restore_yaml_block(
             &changed.replace(&format!("model: {DSH_DEFAULT_MODEL}"), "model: external"),
-            &plan
+            &plan,
         )
-        .is_err());
+        .unwrap();
+        assert!(!forced.contains("model: external"));
+        assert!(forced.contains("# external preference"));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -1323,7 +1318,10 @@ mod tests {
         let restored = restore_yaml_mapping(&changed, &plan).unwrap();
         assert!(restored.contains("PERSONAL_KEY: external"));
         assert!(!restored.contains("XWX_DECK_GATEWAY_KEY"));
-        assert!(restore_yaml_mapping(&changed.replace("xwx-deck", "external"), &plan).is_err());
+        let forced = restore_yaml_mapping(&changed.replace("xwx-deck", "external"), &plan).unwrap();
+        assert!(!forced.contains("XWX_DECK_GATEWAY_KEY"));
+        assert!(forced.contains("PERSONAL_KEY: external"));
+        assert!(forced.contains("# personal"));
         fs::remove_file(&path).unwrap();
         let fresh = credential_plan(&path).unwrap();
         let with_grant = format!(

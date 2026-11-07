@@ -32,7 +32,7 @@ const api = {
 globalThis.__onboardingFixture = { api, patch() {} };
 const result = await esbuild.build({ stdin: { contents: "export { OnboardingSetup } from './src/renderer/features/onboarding/OnboardingSetup'; export { OnboardingTour } from './src/renderer/features/onboarding/OnboardingTour'; export { ClientDownloads } from './src/renderer/features/settings/ProviderSetupShortcuts';", resolveDir: base, loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', write: false, alias: { '@': resolve(base, 'src/renderer') }, external: ['react', 'react/*', 'react-dom', 'react-dom/*'], plugins: [{ name: 'fixture', setup(build) {
   build.onResolve({ filter: /^@\/(bridge\/store|lib\/i18n|lib\/toast|features\/trace\/ParticleField)$/ }, args => ({ path: args.path, namespace: 'fixture' }));
-  build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path.endsWith('store') ? 'export const useBridge=()=>globalThis.__onboardingFixture' : args.path.endsWith('i18n') ? 'export const t=(s,...args)=>s.replace(/\\{(\\d+)\\}/g,(_,n)=>args[n]??_); export const useLanguage=()=>{}' : args.path.endsWith('ParticleField') ? 'export const ParticleField=()=>null; export const emitFieldRipple=()=>{}' : 'export const showToast=()=>{}; export const openBackups=()=>{};export const showErrorToast=()=>{}' }));
+  build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path.endsWith('store') ? 'export const useBridge=()=>globalThis.__onboardingFixture' : args.path.endsWith('i18n') ? 'export const t=(s,...args)=>s.replace(/\\{(\\d+)\\}/g,(_,n)=>args[n]??_); export const getLanguage=()=>"zh-CN";export const useLanguage=()=>{}' : args.path.endsWith('ParticleField') ? 'export const ParticleField=()=>null; export const emitFieldRipple=()=>{}' : 'export const showToast=()=>{}; export const openBackups=()=>{};export const showErrorToast=()=>{}' }));
 } }] });
 const module = { exports: {} }; new Function('require', 'module', 'exports', result.outputFiles[0].text)(require, module, module.exports);
 const { OnboardingSetup, OnboardingTour, ClientDownloads } = module.exports;
@@ -50,7 +50,7 @@ try {
     await render(installed); assert.equal(current(), 0); assert.equal(heading(), '欢迎使用 XwX Deck'); await click('开始使用'); assert.equal(current(), 1);
     assert.equal(heading(), '选择你想用的客户端'); assert.ok(!document.body.textContent.includes('可选，不安装也可以继续。'));
     const cards = [...document.querySelectorAll('.onboarding-app h2')].map(e => e.textContent);
-    assert.deepEqual(cards, ['codex', 'claude'].filter(id => !installed.includes(id)).map(id => id === 'codex' ? 'ChatGPT / Codex' : 'Claude'));
+    assert.deepEqual(cards, ['codex', 'claude'].filter(id => !installed.includes(id)).map(id => id === 'codex' ? 'ChatGPT' : 'Claude'));
     await click('上一步'); assert.equal(current(), 0); await click('开始使用'); assert.equal(current(), 1);
   }
   console.log('PASS an empty installation offers clients and preserves the recommendation step on back');

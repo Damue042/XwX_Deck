@@ -13,6 +13,10 @@ const upstream=createServer(async(req,res)=>{
  else if(req.url==='/v1/messages')response={id:'msg-1',type:'message',model:body.model,role:'assistant',content:[{type:'text',text:content},{type:'tool_use',id:'call-1',name:callName,input:{q:'fixture'}}],stop_reason:'tool_use',usage:{input_tokens:9,cache_read_input_tokens:4,cache_creation_input_tokens:2,output_tokens:7}};
  else if(req.url==='/v1/responses')response={id:'resp-1',object:'response',status:'completed',model:body.model,output:[{id:'msg-1',type:'message',role:'assistant',status:'completed',content:[{type:'output_text',text:content,annotations:[]}]}],usage:{input_tokens:13,output_tokens:7,total_tokens:20,input_tokens_details:{cached_tokens:4}}};
  else {res.writeHead(404);res.end('{}');return;}
+ if(req.url==='/v1/messages' && body.tools?.some(tool=>tool.type==='web_search_20250305')) {
+   response.content=[{type:'server_tool_use',id:'search-1',name:'web_search',input:{query:'fixture search'}},{type:'web_search_tool_result',tool_use_id:'search-1',content:[{type:'web_search_result',url:'https://example.test/source',title:'Fixture source',encrypted_content:'PRIVATE-SEARCH-RESULT'}]},{type:'text',text:content,citations:[{type:'web_search_result_location',url:'https://example.test/source',title:'Fixture source'}]}];
+   response.stop_reason='end_turn';
+ }
  if(!body.stream){res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(response));return;}
  res.writeHead(200,{'content-type':'text/event-stream'});
  if(req.url==='/v1/chat/completions'){
@@ -28,6 +32,10 @@ const upstream=createServer(async(req,res)=>{
  }else if(req.url==='/v1/responses'){
    res.write('event: response.output_text.delta\ndata: '+JSON.stringify({type:'response.output_text.delta',delta:'本地 '})+'\n\n');setTimeout(()=>res.end('event: response.completed\ndata: '+JSON.stringify({type:'response.completed',response})+'\n\n'),60);
  }else{
+  if(response.content[0]?.type==='server_tool_use') {
+    const events=[{type:'message_start',message:{...response,content:[]}},...response.content.flatMap((part,index)=>[{type:'content_block_start',index,content_block:part},{type:'content_block_stop',index}]),{type:'message_delta',delta:{stop_reason:response.stop_reason},usage:response.usage},{type:'message_stop'}];
+    res.end(events.map(event=>`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')); return;
+  }
   const events=[{type:'message_start',message:{...response,content:[]}},{type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text:content}},{type:'content_block_stop',index:0},{type:'content_block_start',index:1,content_block:response.content[1]},{type:'content_block_stop',index:1},{type:'message_delta',delta:{stop_reason:'tool_use'},usage:response.usage},{type:'message_stop'}];res.end(events.map(event=>`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
  }
 });upstream.listen(0,'127.0.0.1');await once(upstream,'listening');const base=`http://127.0.0.1:${upstream.address().port}/v1`;
@@ -82,7 +90,7 @@ try{
  ]});
  const imageMessages=calls.at(-1).body.messages;
  assert.equal(imageMessages[1].tool_call_id,'call-image');assert.equal(imageMessages[1].content,'tool image result');
- assert.deepEqual(imageMessages[2].content.map(part=>part.image_url),['low','high','auto','auto'].map(detail=>({url:toolImageUrl,detail})));
+ assert.deepEqual(imageMessages[2].content.filter(part=>part.type==='image_url').map(part=>part.image_url),['low','high','auto','auto'].map(detail=>({url:toolImageUrl,detail})));
  pass('tool-result image payload and explicit low/high/auto detail survive the actual Chat route; omitted detail defaults to auto');
  await rpc('toggleTracing',false);
  const auto='Protocol_auto';await rpc('saveProvider',{id:auto,displayName:auto,baseUrl:base,bearerToken:'key-auto',adapter:'auto',codexApiFormat:'chat-completions',codexModel:'gpt-7-future'});
@@ -100,5 +108,64 @@ try{
  await post(state,'claude',{model:'sonnet',messages:[{role:'user',content:'native messages fixture'}],max_tokens:32});assert.equal(calls.at(-1).path,'/v1/messages');assert.equal(calls.at(-1).body.model,'kimi-k3-future');
  await stopUnexecutedToolFixtures(rpc,1);
  pass('live new GPT/Kimi/Qwen models use native Responses; Claude uses native Messages; explicit service Chat and unknown connection defaults win without probing or retry');
+ for(const adapter of ['chat-completions','anthropic-messages']){
+   state=await select(adapter,'codex');
+   const parameters={type:'object',properties:{q:{type:'string'}},required:['q']};
+   const search={type:'tool_search',execution:'client',description:'Search the installed catalog',parameters};
+   const deferred=Array.from({length:551},(_,i)=>({type:'function',name:`deferred_${i}`,defer_loading:true,parameters:{type:'object',properties:{}}}));
+   const stream=await post(state,'codex',{model:'fixture-model',input:'search fixture',tools:[search,...deferred],stream:true});
+   const events=stream.split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)));
+   const searched=events.find(e=>e.type==='response.completed').response;
+   const call=searched.output.find(i=>i.type==='tool_search_call');
+   assert.equal(call.execution,'client');assert.deepEqual(call.arguments,{q:'fixture'});
+   assert.equal(Object.hasOwn(call,'name'),false);
+   assert.equal(events.filter(e=>e.type==='response.function_call_arguments.delta').length,0);
+   assert.equal(calls.at(-1).body.tools.length,1);
+   assert.deepEqual(adapter==='chat-completions'?calls.at(-1).body.tools[0].function.parameters:calls.at(-1).body.tools[0].input_schema,parameters);
+   const continued=await post(state,'codex',{model:'fixture-model',tools:[search,...deferred],input:[
+     {role:'user',content:'search fixture'},...searched.output,
+     {type:'tool_search_output',call_id:call.call_id,execution:'client',tools:[{type:'namespace',name:'plugin',tools:[{...tool,defer_loading:true}]}]},
+     {type:'function_call',call_id:'loaded-call',name:'lookup',namespace:'plugin',arguments:'{"q":"read"}'},
+     {type:'function_call_output',call_id:'loaded-call',output:'real fixture result'}
+   ]});
+   assert.ok(continued.output.some(i=>i.type==='tool_search_call'));assert.equal(calls.at(-1).body.tools.length,2);
+   const messages=calls.at(-1).body.messages;
+   assert.ok(adapter==='chat-completions'?messages.some(m=>m.tool_call_id===call.call_id):messages.some(m=>m.content?.some(p=>p.type==='tool_result'&&p.tool_use_id===call.call_id)));
+   await rpc('toggleTracing',false);
+ }
+ pass('client tool search SSE round trip preserves schema, call identity and loaded namespace with 551 deferred tools on both protocols');
+ state=await select('anthropic-messages','codex');
+ const compactStream=await post(state,'codex',{model:'fixture-model',input:[{role:'user',content:'keep checkpoint phrase'},{role:'assistant',content:'completed work'},{type:'compaction_trigger'}],stream:true});
+ const checkpointEvents=compactStream.split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)));
+ const checkpoint=checkpointEvents.find(e=>e.type==='response.completed')?.response;
+ assert.equal(checkpoint.status,'completed');assert.equal(checkpoint.output[0].type,'compaction');
+ assert.equal(calls.at(-1).body.messages.at(-1).role,'user');
+ pass('streaming compaction trigger returns a terminal Responses event and ends the summary request with a user instruction');
+ const searchRequest={model:'fixture-model',input:'search the web',tools:[{type:'web_search',filters:{allowed_domains:['example.test']}}]};
+ for(const streaming of [false,true]) {
+   const result=await post(state,'codex',{...searchRequest,stream:streaming});
+   const response=streaming?result.split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6))).find(event=>event.type==='response.completed')?.response:result;
+   assert.equal(response.status,'completed');
+   const search=response.output.find(item=>item.type==='web_search_call');
+   assert.equal(search.action.sources[0].url,'https://example.test/source');
+   const message=response.output.find(item=>item.type==='message');
+   assert.equal(message.content[0].annotations[0].url,'https://example.test/source');
+   assert.equal(calls.at(-1).body.tools[0].type,'web_search_20250305');
+   assert.deepEqual(calls.at(-1).body.tools[0].allowed_domains,['example.test']);
+   assert.doesNotMatch(JSON.stringify(response),/PRIVATE-SEARCH-RESULT/);
+   assert.equal((await rpc('getState')).waitingTools,0,'server search must not leave a client tool wait');
+   await post(state,'codex',{...searchRequest,input:[{role:'user',content:'search the web'},...response.output,{role:'user',content:'continue from those sources'}]});
+   assert.ok(calls.at(-1).body.messages.some(message=>message.role==='assistant'&&JSON.stringify(message.content).includes('https://example.test/source')));
+ }
+ pass('native Anthropic web search JSON and SSE preserve domains, source citations, continuation and no client tool wait');
+ state=await select('chat-completions','codex');
+ const customStream=await post(state,'codex',{model:'fixture-model',input:'stream custom fixture',stream:true,tools:[{type:'custom',name:'rawtool',description:'fixture'}]});
+ const customEvents=customStream.split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)));
+ const customItems=customEvents.filter(event=>event.item?.type==='custom_tool_call').map(event=>event.item);
+ assert.equal(customItems.length,2);for(const item of customItems)assert.match(item.id,/^ctc_/);
+ const finalCustom=customEvents.find(event=>event.type==='response.completed').response.output.find(item=>item.type==='custom_tool_call');
+ assert.equal(finalCustom.id,customItems[0].id);assert.equal(finalCustom.call_id,customItems[0].call_id);
+ await stopUnexecutedToolFixtures(rpc,1);
+ pass('custom tool SSE announces and completes one schema-valid ctc item without changing call_id');
  child.stdin.end();const[code]=await once(child,'exit');assert.equal(code,0);console.log(JSON.stringify({passed:true,checks,sandbox:root,requests:calls.length}));
 }finally{if(child.exitCode===null)child.kill();await new Promise(resolve=>upstream.close(resolve));}

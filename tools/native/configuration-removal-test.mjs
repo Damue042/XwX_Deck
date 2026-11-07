@@ -5,6 +5,7 @@ import {createInterface} from 'node:readline';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
 import {mkdtemp,realpath,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
+import {rename} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {nativeTestBinary,clearFreshCompatibleFixture} from './test-support.mjs';
@@ -30,7 +31,7 @@ try {
  const ids=accounts.map(a=>a.id),apiId=accounts.find(a=>a.authKind==='api').id;
  const provider=(await rpc('getProviders')).connections.find(p=>p.subscriptionAccountId===apiId);
  await rpc('switchClientProvider',{client:'codex',providerId:provider.id});
- assert.deepEqual(await rpc('getConfigurationRemovalImpact',{providerIds:[],accountIds:[apiId]}),['ChatGPT / Codex']);
+ assert.deepEqual(await rpc('getConfigurationRemovalImpact',{providerIds:[],accountIds:[apiId]}),['ChatGPT']);
  const before=await readFile(join(root,'settings.json'),'utf8');await assert.rejects(rpc('removeSubscriptionAccounts',ids),/ChatGPT/);assert.equal(await readFile(join(root,'settings.json'),'utf8'),before);
  pass('selected subscription pool blocks the whole atomic removal without changing settings');
  const live=await rpc('saveProvider',{displayName:'RemovalLive',baseUrl:base,bearerToken:'local-fixture',adapter:'responses',codexModel:'fixture-model'});
@@ -43,7 +44,7 @@ try {
  assert.deepEqual((await rpc('getServiceSwitching')).codex.providerIds,[liveId,provider.id]);
  await assert.rejects(rpc('deleteProvider',liveId),/ChatGPT/);
  pass('Trace stays enabled while an unused API connection is removed; selected service remains protected');
- await mkdir(join(root,'settings.pilot-tmp'));await assert.rejects(rpc('removeSubscriptionAccounts',ids));await rm(join(root,'settings.pilot-tmp'),{recursive:true});assert.equal((await rpc('getSubscriptionAccounts')).accounts.length,2);assert.ok((await rpc('getProviders')).connections.some(p=>p.subscriptionAccountId===apiId));
+ await rename(join(root,'settings.json'),join(root,'settings-test-original.json'));await mkdir(join(root,'settings.json'));await assert.rejects(rpc('removeSubscriptionAccounts',ids));await rm(join(root,'settings.json'),{recursive:true});await rename(join(root,'settings-test-original.json'),join(root,'settings.json'));assert.equal((await rpc('getSubscriptionAccounts')).accounts.length,2);assert.ok((await rpc('getProviders')).connections.some(p=>p.subscriptionAccountId===apiId));
  pass('failed persistence restores every account registration and provider connection');
  const requestCount=requests.length;await rpc('removeSubscriptionAccounts',ids);
  assert.deepEqual((await rpc('getServiceSwitching')).codex.providerIds,[liveId]);

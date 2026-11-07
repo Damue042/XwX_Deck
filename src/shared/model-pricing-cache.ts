@@ -74,7 +74,7 @@ function normalizeRule(value: unknown): ModelPriceRule | undefined {
   // Rebuild legacy models.dev defaults from the shared documented policies;
   // a cached brand guess is not evidence of a published free write rate.
   const policy: Partial<Pick<ModelPriceRule, 'cacheWritePolicy' | 'cacheWritePolicySource'>> = value.source === 'models.dev'
-    ? (cacheWrite === undefined ? cacheWritePolicy(typeof value.providerId === 'string' ? value.providerId : '', value.tokens[0]) : {})
+    ? (cacheWrite === undefined ? cacheWritePolicy((typeof value.canonicalModelId === 'string' && value.canonicalModelId.includes('/') ? value.canonicalModelId.split('/')[0] : typeof value.providerId === 'string' ? value.providerId : ''), value.tokens[0]) : {})
     : {
       ...(cacheWritePolicyValue === undefined ? {} : { cacheWritePolicy: cacheWritePolicyValue }),
       ...(cacheWritePolicySource === undefined ? {} : { cacheWritePolicySource })

@@ -237,6 +237,7 @@ impl Updates {
         inner.state["size"] = artifact["size"].clone();
         inner.state["sha256"] = artifact["sha256"].clone();
         inner.state.as_object_mut().unwrap().remove("error");
+        inner.state.as_object_mut().unwrap().remove("background");
         inner.artifact = artifact;
         inner.manifest = manifest;
         Ok(inner.state.clone())
@@ -258,15 +259,22 @@ impl Updates {
             "idle"
         });
         inner.state.as_object_mut().unwrap().remove("percent");
+        inner.state.as_object_mut().unwrap().remove("background");
         Ok(inner.state.clone())
     }
     pub fn download(&self) -> Result<Value> {
+        self.download_with(false)
+    }
+    pub fn download_with(&self, background: bool) -> Result<Value> {
         let (artifact, generation, target, selected) = {
             let mut inner = self.inner.lock().unwrap();
             if inner.installing {
                 return Err("更新正在安装，请等待完成".into());
             }
             if inner.state["status"] == "downloading" {
+                if !background {
+                    inner.state.as_object_mut().unwrap().remove("background");
+                }
                 return Ok(inner.state.clone());
             }
             if ![Some("available"), Some("ready")].contains(&inner.state["status"].as_str())
@@ -278,6 +286,11 @@ impl Updates {
             inner.generation += 1;
             inner.state["status"] = json!("downloading");
             inner.state["percent"] = json!(0);
+            if background {
+                inner.state["background"] = json!(true);
+            } else {
+                inner.state.as_object_mut().unwrap().remove("background");
+            }
             (
                 inner.artifact.clone(),
                 inner.generation,
@@ -297,17 +310,10 @@ impl Updates {
                     return Err("下载已取消".into());
                 }
                 fs::create_dir_all(&directory).map_err(err)?;
+                let _ = fs::remove_file(&temp);
                 let url = validate_url(text(&artifact, "url"))?;
-                let response = source::client()?
-                    .redirect(reqwest::redirect::Policy::limited(5))
-                    .connect_timeout(Duration::from_secs(8))
-                    .read_timeout(Duration::from_secs(30))
-                    .build()
-                    .map_err(err)?
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(|_| "更新下载失败".to_string())?
+                let response = source::download(url, &selected)
+                    .await?
                     .error_for_status()
                     .map_err(|_| "更新下载 HTTP 错误".to_string())?;
                 validate_url(response.url().as_str())?;

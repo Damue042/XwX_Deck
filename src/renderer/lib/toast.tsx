@@ -87,7 +87,8 @@ export function clearLifecycleNotice(): void {
 export function showLifecycleNotice(notice: LifecycleNotice, key?: string, record = true): void {
   if (notice.type === 'success') clearLifecycleNotice();
   const persistent = isPersistentLifecycleNotice(notice);
-  const toastKey = key ?? (persistent ? 'runtime-lifecycle-issue' : `${notice.type}:${notice.message}`);
+  const toastKey = key ?? (notice.action === 'start-trace' ? 'trace-start-prerequisite'
+    : persistent ? 'runtime-lifecycle-issue' : `${notice.type}:${notice.message}`);
   if (persistent) { lifecycleToastKeys.add(toastKey); lifecycleNotices.set(toastKey, notice); }
   const action = (kind: LifecycleNotice['action'], label?: string) => kind ? {
     type: 'button' as const, disabled: persistent && lifecycleActionsBusy, children: label ?? noticeActionLabel(kind),

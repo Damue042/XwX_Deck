@@ -125,12 +125,15 @@ try {
   const directConfig=await readFile(join(root,'codex/config.toml'),'utf8');
   if(nativeOfficialFixture){assert.match(directConfig,/model\s*=\s*"gpt-6-luna"/);assert.ok(!/model_provider\s*=\s*"Native_Second"/.test(directConfig));const auth=JSON.parse(await readFile(join(root,'codex/auth.json'),'utf8'));assert.equal(auth.tokens.refresh_token,'isolated-native-official-refresh');}
   else {
-    // This fresh fixture keeps official login. Inactive cached provider
-    // sections may remain, but direct routing must select the official source.
+    // The UI explicitly selected Native_Second and disabled login preservation.
+    // Stop must keep that latest choice and restore its direct endpoint.
     const parsed=parseToml(directConfig);
-    assert.equal(parsed.model_provider,'openai');
+    assert.equal(parsed.model_provider,'Native_Second');
+    assert.equal(parsed.model,'pilot-model');
+    assert.equal(parsed.model_providers[parsed.model_provider].base_url,base);
     assert.equal(parsed.base_url,undefined);
-    assert.equal(parsed.model_providers?.openai?.base_url,undefined);
+    assert.equal(parsed.openai_base_url,undefined);
+    assert.equal(parsed.model_providers[parsed.model_provider].experimental_bearer_token,'isolated-test-key');
   }
   console.log(JSON.stringify({ ...report, sandbox: root, nativeHttpRequests: requests.length }, null, 2));
   if (keepOpen) {

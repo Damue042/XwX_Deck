@@ -40,7 +40,7 @@ try{
  start();await rpc('getState');await stop();
  await mkdir(join(root,'codex'),{recursive:true});await writeFile(join(root,'codex/config.toml'),'model_provider = \"openai\"\nmodel = \"deepseek-v4-pro\"\n');
  await writeFile(join(root,'subscription-accounts.json'),JSON.stringify({hostId:'urn:uuid:local-fixture',accounts:[{id:'test-account',subject:'fixture',label:'Test account',email:'fixture@example.test',clientId:'fixture-client',access:'fixture-access',refresh:'fixture-refresh',idToken:'',scopes:['resource.invoke','chatgpt.tokens.use.direct'],expires:now+3600,chatgptAccountId:'fixture-workspace'}]}));
- start();const providers=await rpc('connectSubscriptionAccount','test-account');const provider=providers.connections.find(p=>p.subscriptionAccountId==='test-account');assert.ok(provider);
+ start();await rpc('updateCodexEnhancements',{preserveOfficialLogin:false});const providers=await rpc('connectSubscriptionAccount','test-account');const provider=providers.connections.find(p=>p.subscriptionAccountId==='test-account');assert.ok(provider);
  let snapshot=await rpc('refreshSubscriptionUsage',{platform:'chatgpt'});let account=snapshot.accounts[0];assert.equal(account.quota.remainingPercent,30);assert.equal(account.quota.resetsAt,now+604800);assert.equal(account.quotaDetails.windows.length,3);assert.equal(account.quotaDetails.windows[0].windowSeconds,18000);assert.equal(account.quotaDetails.httpStatus,200);assert.ok(!JSON.stringify(snapshot).includes('never-copy'));
  pass('ChatGPT reads actual WHAM endpoint with account header and preserves every window/reset without applying model-specific quota to all models');
  await rpc('updateCodexEnhancements',{preserveOfficialLogin:false});

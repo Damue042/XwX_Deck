@@ -22,7 +22,9 @@ export interface CodexContextVariant {
 }
 
 /**
- * GPT models use the current client's default and an optional 1M override.
+ * 1M+ models expose a recommended operational context window and an explicit 1M full-context choice.
+ * Models with a client or service recommendation (for example 500K) follow that value automatically;
+ * other verified 1M+ models offer the standard 256K recommendation alongside 1M.
  * The default never freezes a client window in config.toml. The suffix is display-only:
  * config.toml and upstream requests keep the canonical model id.
  */
@@ -30,24 +32,30 @@ export function codexContextVariants(model: CodexContextCapableModel): readonly 
   const modelId = model.id.trim();
   const verifiedWindow = verifiedContextWindow(model);
   const defaultWindow = codexDefaultContextWindow(model);
-  if (!isGptModel(modelId)) {
-    return [{ modelId, label: modelId, contextWindow: null }];
-  }
+  const gpt = isGptModel(modelId);
 
   if ((verifiedWindow ?? 0) >= CODEX_EXTENDED_CONTEXT_WINDOW) {
+    const recommendedWindow = defaultWindow ?? (gpt ? undefined : CODEX_STANDARD_LONG_CONTEXT_WINDOW);
+    const recommendedContextWindow = defaultWindow === undefined && !gpt
+      ? CODEX_STANDARD_LONG_CONTEXT_WINDOW
+      : null;
     const choices: CodexContextVariant[] = [
       {
         modelId,
-        label: defaultWindow === undefined ? modelId : `${modelId}[${formatContextWindow(defaultWindow)}]`,
-        contextWindow: null
+        label: recommendedWindow === undefined ? modelId : `${modelId}[${formatContextWindow(recommendedWindow)}]`,
+        contextWindow: recommendedContextWindow
       }
     ];
-    if (defaultWindow === undefined || defaultWindow < CODEX_EXTENDED_CONTEXT_WINDOW) choices.push({
+    if (recommendedWindow === undefined || recommendedWindow < CODEX_EXTENDED_CONTEXT_WINDOW) choices.push({
         modelId,
         label: `${modelId}[${formatContextWindow(CODEX_EXTENDED_CONTEXT_WINDOW)}]`,
         contextWindow: CODEX_EXTENDED_CONTEXT_WINDOW
     });
     return choices;
+  }
+
+  if (!gpt && defaultWindow === undefined) {
+    return [{ modelId, label: modelId, contextWindow: null }];
   }
 
   return [{

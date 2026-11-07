@@ -18,17 +18,12 @@ impl Activity {
         state.requests += 1;
         Ok(Lease(self.clone()))
     }
-    pub fn begin_stop(&self, force: bool) -> Result<(), String> {
+    pub fn begin_stop(&self, _force: bool) -> Result<(), String> {
         let mut state = self.0.lock().map_err(|_| "请求状态不可用")?;
-        if !force && state.requests != 0 {
-            return Err(format!("{} 个回复正在生成或连接仍在使用。", state.requests));
-        }
-        if !force && state.tools.count() != 0 {
-            return Err(format!("{} 个工具调用仍在等待客户端执行或返回结果。请继续等待；如已放弃该任务，可明确强制停止。", state.tools.count()));
-        }
         state.closing = true;
         Ok(())
     }
+    #[cfg(test)]
     pub fn reopen(&self) {
         if let Ok(mut state) = self.0.lock() {
             state.closing = false;
@@ -57,13 +52,12 @@ impl Drop for Lease {
 mod tests {
     use super::*;
     #[test]
-    fn busy_stop_preserves_admission_and_completed_stop_closes_it() {
+    fn explicit_stop_closes_admission_even_with_active_requests() {
         let activity = Arc::new(Activity::default());
         let first = activity.enter().unwrap();
-        assert!(activity.begin_stop(false).is_err());
-        let second = activity.enter().unwrap();
+        activity.begin_stop(false).unwrap();
+        assert!(activity.enter().is_err());
         drop(first);
-        drop(second);
         activity.begin_stop(false).unwrap();
         assert!(activity.enter().is_err());
         activity.reopen();

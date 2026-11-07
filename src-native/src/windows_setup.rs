@@ -350,21 +350,75 @@ fn finish_uninstall(target: &Path) -> Result<()> {
             result.ok().map_err(|e| e.to_string())?;
         }
     }
-    let _ = owned_shortcut(target, true)?;
+    for slot in [
+        ShortcutSlot::Primary,
+        ShortcutSlot::Alternate,
+        ShortcutSlot::Desktop,
+    ] {
+        let _ = owned_shortcut(target, true, slot, true)?;
+    }
     Ok(())
 }
-fn owned_shortcut(target: &Path, remove: bool) -> Result<bool> {
+#[derive(Clone, Copy)]
+enum ShortcutSlot {
+    Primary,
+    Alternate,
+    Desktop,
+}
+impl ShortcutSlot {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Alternate => "XwX Deck (当前安装).lnk",
+            _ => "XwX Deck.lnk",
+        }
+    }
+}
+fn owned_shortcut(target: &Path, remove: bool, slot: ShortcutSlot, exact: bool) -> Result<bool> {
     use windows::Win32::{System::Com::*, UI::Shell::*};
-    use windows_core::Interface;
-    let programs = unsafe { SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None) }
+    let folder = match slot {
+        ShortcutSlot::Desktop => &FOLDERID_Desktop,
+        _ => &FOLDERID_Programs,
+    };
+    let programs = unsafe { SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None) }
         .map_err(|e| e.to_string())?;
     let programs_path = unsafe { programs.to_string() }.map_err(|e| e.to_string())?;
     unsafe {
         CoTaskMemFree(Some(programs.0.cast()));
     }
-    let shortcut = PathBuf::from(programs_path).join("XwX Deck.lnk");
-    if !shortcut.exists() {
-        return Ok(true);
+    let shortcut = PathBuf::from(programs_path).join(slot.name());
+    let previous_target = (!exact
+        && !remove
+        && registry(INSTALL_KEY, "AppId").as_deref() == Some("app.xwxdeck.desktop"))
+    .then(|| registry(INSTALL_KEY, "Path").map(|path| PathBuf::from(path).join(APP_FILE)))
+    .flatten();
+    let owned = shortcut_owned_at(
+        &shortcut,
+        target,
+        previous_target.as_deref(),
+        !exact && !remove,
+        crate::edition::legacy_setup_shortcut_target,
+    )?;
+    if remove && owned && shortcut.exists() {
+        fs::remove_file(shortcut).map_err(|e| e.to_string())?;
+    }
+    Ok(owned)
+}
+// The path-taking helper is internal so tests use only their own synthetic links;
+// worker arguments can select only the three fixed shell-folder slots above.
+fn shortcut_owned_at(
+    shortcut: &Path,
+    target: &Path,
+    previous_target: Option<&Path>,
+    allow_legacy: bool,
+    legacy: impl Fn(&Path, &str) -> bool,
+) -> Result<bool> {
+    use windows::Win32::{System::Com::*, UI::Shell::*};
+    use windows_core::Interface;
+    match fs::symlink_metadata(shortcut) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.to_string()),
+        Ok(info) if !info.is_file() || info.file_type().is_symlink() => return Ok(false),
+        _ => {}
     }
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
         .ok()
@@ -374,7 +428,7 @@ fn owned_shortcut(target: &Path, remove: bool) -> Result<bool> {
             .map_err(|e| e.to_string())?;
         let persist: IPersistFile = link.cast().map_err(|e| e.to_string())?;
         // A modified/unreadable link has no ownership proof; preserve it.
-        if unsafe { persist.Load(PCWSTR(path_wide(&shortcut).as_ptr()), STGM_READ) }.is_err() {
+        if unsafe { persist.Load(PCWSTR(path_wide(shortcut).as_ptr()), STGM_READ) }.is_err() {
             return Ok(false);
         }
         let mut path = vec![0u16; 32768];
@@ -384,19 +438,26 @@ fn owned_shortcut(target: &Path, remove: bool) -> Result<bool> {
         }
         let end = path.iter().position(|c| *c == 0).unwrap_or(path.len());
         let shortcut_target = PathBuf::from(String::from_utf16_lossy(&path[..end]));
-        let previous_target =
-            registry(INSTALL_KEY, "Path").map(|path| PathBuf::from(path).join(APP_FILE));
         if same_path(&shortcut_target, target)
-            || (!remove
-                && registry(INSTALL_KEY, "AppId").as_deref() == Some("app.xwxdeck.desktop")
-                && previous_target.is_some_and(|previous| same_path(&shortcut_target, &previous)))
+            || previous_target.is_some_and(|previous| same_path(&shortcut_target, previous))
         {
-            if remove {
-                fs::remove_file(&shortcut).map_err(|e| e.to_string())?;
-            }
             return Ok(true);
         }
-        Ok(false)
+        if !allow_legacy {
+            return Ok(false);
+        }
+        let mut arguments = vec![0u16; 32768];
+        if unsafe { link.GetArguments(&mut arguments) }.is_err() {
+            return Ok(false);
+        }
+        let end = arguments
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(arguments.len());
+        Ok(legacy(
+            &shortcut_target,
+            &String::from_utf16_lossy(&arguments[..end]),
+        ))
     })();
     unsafe {
         CoUninitialize();
@@ -513,6 +574,9 @@ pub fn worker() -> Option<i32> {
         "--check-setup-uninstall",
         "--finish-setup-uninstall",
         "--check-setup-shortcut",
+        "--check-setup-alternate-shortcut",
+        "--check-setup-desktop-shortcut",
+        "--check-setup-payload",
         "--check-legacy-setup",
         "--remove-legacy-setup",
     ] {
@@ -524,8 +588,30 @@ pub fn worker() -> Option<i32> {
                 remove_legacy(&target)
             } else if flag == "--finish-setup-uninstall" {
                 finish_uninstall(&target)
-            } else if flag == "--check-setup-shortcut" {
-                owned_shortcut(&target, false).and_then(|owned| {
+            } else if flag == "--check-setup-payload" {
+                std::env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|source| {
+                        if hash(&target)? == hash(&source)? {
+                            Ok(())
+                        } else {
+                            Err("程序内容不同".into())
+                        }
+                    })
+            } else if [
+                "--check-setup-shortcut",
+                "--check-setup-alternate-shortcut",
+                "--check-setup-desktop-shortcut",
+            ]
+            .contains(&flag)
+            {
+                let slot = match flag {
+                    "--check-setup-alternate-shortcut" => ShortcutSlot::Alternate,
+                    "--check-setup-desktop-shortcut" => ShortcutSlot::Desktop,
+                    _ => ShortcutSlot::Primary,
+                };
+                let exact = std::env::args().any(|arg| arg == "--shortcut-exact-target");
+                owned_shortcut(&target, false, slot, exact).and_then(|owned| {
                     if owned {
                         Ok(())
                     } else {
@@ -589,15 +675,21 @@ pub fn worker() -> Option<i32> {
         let backup = target.with_extension(format!("exe.previous-{}", &previous_hash[..16]));
         // Preserve the executable before NSIS removes its temporary rollback files.
         // Never replace an existing recovery copy or automatically launch an old version.
-        let mut recovery = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&backup)
-            .map_err(|e| format!("无法保留恢复备份：{e}"))?;
-        let mut previous = fs::File::open(&target).map_err(|e| e.to_string())?;
-        std::io::copy(&mut previous, &mut recovery).map_err(|e| e.to_string())?;
-        recovery.sync_all().map_err(|e| e.to_string())?;
-        drop(recovery);
+        let existing_matches = backup.exists()
+            && fs::symlink_metadata(&backup)
+                .is_ok_and(|info| info.is_file() && !info.file_type().is_symlink())
+            && hash(&backup).as_deref() == Ok(previous_hash.as_str());
+        if !existing_matches {
+            let mut recovery = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&backup)
+                .map_err(|e| format!("无法保留恢复备份：{e}"))?;
+            let mut previous = fs::File::open(&target).map_err(|e| e.to_string())?;
+            std::io::copy(&mut previous, &mut recovery).map_err(|e| e.to_string())?;
+            recovery.sync_all().map_err(|e| e.to_string())?;
+            drop(recovery);
+        }
         if hash(&backup)? != previous_hash {
             return Err("恢复备份校验失败".into());
         }
@@ -705,6 +797,78 @@ pub fn previous_error(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod legacy_tests {
+    use super::*;
+
+    fn save_link(path: &Path, target: &Path, arguments: &str) {
+        use windows::Win32::{System::Com::*, UI::Shell::*};
+        use windows_core::Interface;
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(PCWSTR(path_wide(target).as_ptr())).unwrap();
+            link.SetArguments(PCWSTR(wide(arguments).as_ptr())).unwrap();
+            link.SetWorkingDirectory(PCWSTR(path_wide(target.parent().unwrap()).as_ptr()))
+                .unwrap();
+            let persist: IPersistFile = link.cast().unwrap();
+            persist
+                .Save(PCWSTR(path_wide(path).as_ptr()), true)
+                .unwrap();
+            drop(persist);
+            drop(link);
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn shortcut_ownership_uses_synthetic_links_without_shell_folder_or_registry_writes() {
+        let root = std::env::temp_dir().join(format!(
+            "xwx-shortcut-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let link = root.join("fixture.lnk");
+        let target = root.join("current").join(APP_FILE);
+        let previous = root.join("registered").join(APP_FILE);
+        let legacy = root.join("legacy").join(APP_FILE);
+        let foreign = root.join("foreign.exe");
+        // same_path deliberately requires an existing parent for missing EXEs.
+        for path in [&target, &previous, &legacy] {
+            fs::create_dir(path.parent().unwrap()).unwrap();
+        }
+        let proof = |path: &Path, arguments: &str| path == legacy && arguments.is_empty();
+        let owned = |previous: Option<&Path>, allow_legacy| {
+            shortcut_owned_at(&link, &target, previous, allow_legacy, proof).unwrap()
+        };
+        assert!(owned(None, false)); // A free slot can be created/restored.
+        save_link(&link, &target, "");
+        assert!(owned(None, false));
+        save_link(&link, &previous, "");
+        assert!(owned(Some(&previous), true));
+        assert!(!owned(None, false)); // Uninstall cannot claim registered/legacy paths.
+        save_link(&link, &legacy, "");
+        assert!(owned(None, true));
+        assert!(!owned(None, false));
+        save_link(&link, &legacy, "--hidden");
+        assert!(!owned(None, true));
+        save_link(&link, &foreign, "");
+        let before = fs::read(&link).unwrap();
+        assert!(!owned(Some(&previous), true));
+        assert_eq!(fs::read(&link).unwrap(), before);
+        fs::write(&link, b"unreadable foreign shortcut").unwrap();
+        assert!(!owned(None, true));
+        assert_eq!(fs::read(&link).unwrap(), b"unreadable foreign shortcut");
+        fs::remove_file(link).unwrap();
+        for path in [&target, &previous, &legacy] {
+            fs::remove_dir(path.parent().unwrap()).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn legacy_product_codes_cannot_be_commands_or_partial_identifiers() {
         assert!(super::valid_product_code(

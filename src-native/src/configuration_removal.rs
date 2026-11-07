@@ -86,7 +86,7 @@ impl Pilot {
             if id.as_str().is_some_and(depends) {
                 clients.push(
                     match client.as_str() {
-                        "codex" => "ChatGPT / Codex",
+                        "codex" => "ChatGPT",
                         "claude" => "Claude",
                         _ => client,
                     }

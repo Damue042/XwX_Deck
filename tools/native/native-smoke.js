@@ -636,7 +636,7 @@
       document.querySelector('#provider-add').click(); await delay(150);
       check('reopening starts at complete service grid', document.querySelector('#configuration-services .configuration-grid') && !document.querySelector('#configuration-services .configuration-detail'));
       document.querySelector('[data-service="custom"]').click(); await delay(150);
-      check('custom form shows only name URL and key without advanced settings', !document.querySelector('.provider-advanced') && !document.querySelector('#provider-adapter') && document.querySelectorAll('#provider-editor input').length===3);
+      check('custom form has name URL and key with the accepted explicit protocol choice', !document.querySelector('.provider-advanced') && !document.querySelector('#provider-adapter') && document.querySelectorAll('#provider-editor input:not([type="hidden"]):not([aria-hidden="true"])').length===3 && document.querySelector('#provider-protocol'));
       await fill('#provider-name', 'Native_Test');
       await fill('#provider-url', context.upstream);
       await fill('#provider-key', 'isolated-test-key');
@@ -777,7 +777,6 @@
       await dismissToasts();
       document.querySelector('.rail [data-page="signal"]').click(); await delay(300);
       await window.xwxDeck.saveProvider({displayName:'Native_Second',baseUrl:context.upstream,bearerToken:'isolated-test-key',adapter:'responses',codexModel:'pilot-model'});
-      const directBeforeNativeTrace = await window.xwxDeck.getCodexConfig();
       document.querySelector('#captureBtn').click();
       await wait(() => document.querySelector('#captureBtn')?.getAttribute('aria-pressed') === 'true', 'native Trace enabled by existing dial');
       check('start Gateway through visible Trace control', (await window.xwxDeck.getState()).backgroundGatewayActive);
@@ -834,29 +833,25 @@
         clickPeriod('total');
         if(document.querySelector('#readoutLabel').textContent==='USD')document.querySelector('#tokenReadout').click();
       }
+      await window.xwxDeck.updateCodexEnhancements({preserveOfficialLogin:false});
+      const latestNativeIntent = await window.xwxDeck.getCodexConfig();
       const request = await window.__TAURI__.core.invoke('pilot_rpc', { method: 'smokeRequest', args: [false] });
       check('native window real streaming round trip', request.status === 200 && request.body.includes('response.completed'));
-      await window.__TAURI__.core.invoke('pilot_rpc',{method:'smokeRequestExit',args:[]});
-      await wait(()=>document.querySelector('[role="alertdialog"]'),'designed exit confirmation');
-      const exitDialog=document.querySelector('[role="alertdialog"]');
-      check('native application exit renders the shared designed confirmation',exitDialog.textContent.includes('恢复直连并退出') && exitDialog.textContent.includes('继续运行'));
-      const edit=document.createElement('textarea');edit.value='isolated menu selection';exitDialog.appendChild(edit);edit.focus();edit.setSelectionRange(0,8);
+      const edit=document.createElement('textarea');edit.value='isolated menu selection';edit.style='position:fixed;left:300px;top:200px;z-index:10001';document.body.appendChild(edit);edit.focus();edit.setSelectionRange(0,8);
       const bounds=edit.getBoundingClientRect();
       const menuEvent=new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:Math.min(innerWidth-10,bounds.left+10),clientY:Math.min(innerHeight-10,bounds.top+10)});
       edit.dispatchEvent(menuEvent);
-      await wait(()=>document.querySelector('.xwx-edit-menu'),'designed edit menu in modal');
+      await wait(()=>document.querySelector('.xwx-edit-menu'),'designed edit menu');
       check('native WebView context menu suppresses system menu and exposes designed edit actions',menuEvent.defaultPrevented && document.querySelector('.xwx-edit-menu').textContent.includes('复制') && document.querySelector('.xwx-edit-menu').textContent.includes('粘贴'));
       const selectAll=[...document.querySelectorAll('.xwx-edit-menu button')].find(button=>button.textContent==='全选');
       const mr=selectAll.getBoundingClientRect();
-      check('edit menu remains clickable above the confirmation modal',document.elementFromPoint(mr.x+mr.width/2,mr.y+mr.height/2)===selectAll);
+      check('edit menu remains clickable above the actual native input',document.elementFromPoint(mr.x+mr.width/2,mr.y+mr.height/2)===selectAll);
       selectAll.click();await wait(()=>!document.querySelector('.xwx-edit-menu'),'edit action closes menu');
       check('designed select all changes the actual native input selection',edit.selectionStart===0 && edit.selectionEnd===edit.value.length);
       edit.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:100,clientY:100}));
       document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
       check('Escape closes edit menu and restores the input focus',!document.querySelector('.xwx-edit-menu') && document.activeElement===edit);
-      edit.remove();[...exitDialog.querySelectorAll('button')].find(button=>button.textContent==='继续运行').click();
-      await wait(()=>!document.querySelector('[role="alertdialog"]'),'exit cancellation');
-      check('cancelled application exit retains the active Gateway',(await window.xwxDeck.getState()).tracingEnabled);
+      edit.remove();
       document.querySelector('#dashBtn').click();
       let viewer;for(let i=0;i<400;i++){viewer=await window.__TAURI__.core.invoke('pilot_rpc',{method:'smokeViewerReport',args:[]});if(viewer)break;await delay(100);}
       if(viewer?.environmentBlocks?.length&&!viewer.error)environmentBlocks.push(...viewer.environmentBlocks);
@@ -873,10 +868,12 @@
       const stopped = await window.xwxDeck.getState();
       check('stop Gateway through visible Trace control', !stopped.backgroundGatewayActive && !stopped.tracingEnabled);
       const directAfterNativeTrace = await window.xwxDeck.getCodexConfig();
-      check('direct configuration restores its exact pre-Trace route and authentication mode',
-        directAfterNativeTrace.activeBaseUrl === directBeforeNativeTrace.activeBaseUrl &&
-        directAfterNativeTrace.mode === directBeforeNativeTrace.mode &&
-        directAfterNativeTrace.authMode === directBeforeNativeTrace.authMode);
+      check('stop restores the latest explicit service model and authentication choice without rolling back to the pre-Trace snapshot',
+        directAfterNativeTrace.activeBaseUrl === context.upstream &&
+        directAfterNativeTrace.mode === 'compatible' &&
+        directAfterNativeTrace.compatible.model === 'pilot-model' &&
+        directAfterNativeTrace.authMode === latestNativeIntent.authMode &&
+        (await window.xwxDeck.getProviders()).selected.codex === 'Native_Second');
     }
     document.querySelector('.rail [data-page="signal"]').click(); await delay(300);
     document.querySelector('.rail [data-page="settings"]').click(); await delay(150);

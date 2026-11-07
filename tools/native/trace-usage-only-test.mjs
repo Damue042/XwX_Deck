@@ -152,6 +152,60 @@ try {
   assert.equal((await app.rpc('getTraceStats')).total.tokens, 0);
   assert.equal((await app.rpc('getTraceStats')).total.costUsd, 0);
   pass('retained accounting survives restart and is cleared only by the explicit 0 GB statistics option');
+  await app.rpc('setTraceStoragePolicy', {limitGB:8,autoCleanup:false,usageOnly:false});
+  const keptGateway=(await app.rpc('toggleTracing',true)).localBaseUrl;
+  await (await send(keptGateway,'preserved-old','preserved-old-private-marker')).text();
+  await wait(async()=>(await index()).sessions.length===1,'history to preserve');
+  const preservedIndex=await index(),preservedFile=preservedIndex.sessions[0].jsonlPath;
+  const preservedBytes=await readFile(preservedFile),preservedStats=await app.rpc('getTraceStats');
+  const usagePolicy=await app.rpc('setTraceStoragePolicy',{usageOnly:true});
+  assert.equal(usagePolicy.traceUsageOnly,true);assert.equal(usagePolicy.traceWarningGB,8);
+  assert.deepEqual(await index(),preservedIndex);assert.deepEqual(await readFile(preservedFile),preservedBytes);
+  assert.deepEqual(await app.rpc('getTraceStats'),preservedStats);
+  await (await send(keptGateway,'future-usage','future-usage-private-marker')).text();
+  await wait(async()=>(await app.rpc('getTraceStats')).total.tokens===preservedStats.total.tokens+15,'new accounting only');
+  assert.equal((await index()).sessions.length,1);assert.deepEqual(await readFile(preservedFile),preservedBytes);
+  assert.ok(!(await readFile(join(traces,'index.json'),'utf8')).includes('future-usage-private-marker'));
+  await app.rpc('setTraceStoragePolicy',{limitGB:1e-9,autoCleanup:true});
+  await (await send(keptGateway,'future-small-capacity','future-small-capacity-private-marker')).text();
+  await wait(async()=>(await app.rpc('getTraceStats')).total.tokens===preservedStats.total.tokens+30,'accounting with retained oversized history');
+  assert.deepEqual(await readFile(preservedFile),preservedBytes);
+  await app.rpc('setTraceStoragePolicy',{limitGB:8,autoCleanup:false});
+  const retainedStats=await app.rpc('getTraceStats');
+  await app.rpc('toggleTracing',false);await app.stop();app=startNativeRpc(root);
+  assert.equal((await app.rpc('getState')).traceUsageOnly,true);
+  assert.deepEqual(await readFile(preservedFile),preservedBytes);assert.deepEqual(await app.rpc('getTraceStats'),retainedStats);
+  pass('usage-only independently preserves old detail bytes and capacity, records only future accounting, and survives restart');
+
+  const cleanupGateway=(await app.rpc('toggleTracing',true)).localBaseUrl;
+  const heldCleanup=send(cleanupGateway,'preserved-old','held-private-marker').then(response=>response.text());
+  await wait(async()=>(await app.rpc('getState')).activeRequests>0,'held cleanup request');
+  await assert.rejects(app.rpc('setTraceStoragePolicy',{usageOnly:true,clearDetails:true}),/设置已保存.*仍在生成/);
+  assert.deepEqual(await readFile(preservedFile),preservedBytes);assert.equal((await app.rpc('getState')).traceUsageOnly,true);
+  releaseHeld();await heldCleanup;
+  await wait(async()=>(await app.rpc('getState')).activeRequests===0,'cleanup request finished');
+  const beforeCleanup=await app.rpc('getTraceStats');
+  await app.rpc('setTraceStoragePolicy',{usageOnly:true,clearDetails:true});
+  assert.equal((await index()).sessions.length,0);assert.equal((await files()).length,0);
+  assert.deepEqual(await app.rpc('getTraceStats'),beforeCleanup);
+  await app.rpc('setTraceStoragePolicy',{usageOnly:true,clearDetails:true});
+  assert.deepEqual(await app.rpc('getTraceStats'),beforeCleanup);
+  assert.equal(await readFile(join(traces,'unrelated.bin'),'utf8'),'unrelated fixture');
+  pass('explicit detail cleanup preserves all accounting and unrelated files; in-flight work keeps history intact and offers retry after completion');
+
+  const settingsBefore=await readFile(join(root,'settings.json'),'utf8');
+  for(const bad of [{usageOnly:false,clearDetails:true},{usageOnly:'yes'},{usageOnly:true,clearDetails:'yes'},{usageOnly:false,limitGB:-1}]){
+    await assert.rejects(app.rpc('setTraceStoragePolicy',bad));
+    assert.equal(await readFile(join(root,'settings.json'),'utf8'),settingsBefore);
+    assert.equal((await app.rpc('getState')).traceUsageOnly,true);
+  }
+  const fullPolicy=await app.rpc('setTraceStoragePolicy',{usageOnly:false});
+  assert.equal(fullPolicy.traceUsageOnly,false);assert.equal(fullPolicy.traceWarningGB,8);
+  await (await send(cleanupGateway,'new-full','new-full-private-marker')).text();
+  await wait(async()=>(await index()).sessions.length===1,'full details restored');
+  assert.equal((await app.rpc('getTraceStats')).total.tokens,beforeCleanup.total.tokens+15);
+  await app.rpc('toggleTracing',false);
+  pass('invalid cleanup choices write nothing; disabling usage-only restores new details without changing capacity or resurrecting deleted history');
   passed = true;
 } catch (error) {
   failure = String(error); throw error;

@@ -109,6 +109,7 @@ mod windows {
             };
         }
         use std::io::Write;
+        let _ = fs::remove_file(directory.join("ready.tmp"));
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -310,11 +311,27 @@ mod windows {
             if hash(&source)? != expected {
                 return Err("安装包已被修改".into());
             }
-            let backup = target.with_extension(format!("exe.previous-{}", &hash(&target)?[..16]));
+            let target_hash = hash(&target)?;
+            let backup = target.with_extension(format!("exe.previous-{}", &target_hash[..16]));
             if backup.exists() {
-                return Err("检测到已有更新恢复备份，请先检查".into());
+                if fs::symlink_metadata(&backup)
+                    .is_ok_and(|info| info.is_file() && !info.file_type().is_symlink())
+                    && hash(&backup).as_deref() == Ok(target_hash.as_str())
+                {
+                    let _ = fs::remove_file(&backup);
+                } else {
+                    return Err("检测到已有更新恢复备份，请先检查".into());
+                }
             }
-            fs::rename(&target, &backup).map_err(|e| e.to_string())?;
+            for attempt in 0..20 {
+                match fs::rename(&target, &backup) {
+                    Ok(()) => break,
+                    Err(e) if attempt < 19 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
             let replaced = (|| -> Result<(), String> {
                 fs::copy(&source, &target).map_err(|e| e.to_string())?;
                 if hash(&target)? != expected {

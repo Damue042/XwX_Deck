@@ -250,7 +250,94 @@ try {
   assert.equal(dom.window.document.querySelector('.dash-unpriced-report'),null);
   assert.doesNotMatch(dom.window.document.querySelector('.dash').textContent,/未计价|费用缺项|有未计价部分/);
   assert.ok([...dom.window.document.querySelectorAll('.dash-matrix tr')].every(row=>!row.lastElementChild.textContent.includes('*')));
-  assert.equal(dom.window.logicalConversationSessions([baseSession,lostSession])[0].nativeUsage.length,2,'hidden fragments count their physical requests once');
+  assert.equal(dom.window.logicalConversationSessions([baseSession,lostSession])[0].traceCount,2,'hidden fragments count their physical requests once');
+  const accountingSession = (id, source, cost, extra = {}) => ({
+    ...baseSession, id, source, clientConversationKey:id,
+    cacheHitUsage:{inputTokens:160,cacheReadTokens:60,knownRequests:1,excludedRequests:0},
+    usageByModel:{[id]:{...capturedUsage,capturedCost:{cost,complete:true}}},
+    nativeUsage:undefined, ...extra
+  });
+  const helpers = ['title','count','policy','patch','memory','utility'].map(kind =>
+    accountingSession('helper-'+kind,'claude-cli',.01,{hidden:true,auxiliary:kind,firstPrompt:''}));
+  const visible = accountingSession('visible','codex-cli',.003);
+  const attached = accountingSession('attached','codex-cli',.004,{hidden:true,auxiliary:'title',clientConversationKey:'visible',firstPrompt:''});
+  const orphan = accountingSession('orphan-agent','claude-cli',.02,{hidden:true,auxiliary:'subagent',firstPrompt:''});
+  const internal = accountingSession('maintenance','claude-cli',.03,{firstPrompt:'## Memory Writing Agent: Phase 1'});
+  const kept = accountingSession('kept-helper','claude-cli',.003,{hidden:true,auxiliary:'utility'});
+  const allCosts = [visible,attached,...helpers,orphan,internal];
+  dom.window.applyState({sessions:allCosts,usageSummaries:[kept],traces:[]});
+  dom.window.eval('tokenMatrixOpen=true;renderDashboard()');
+  assert.equal(dom.window.document.querySelector('.dash-hero-num').textContent,'$0.12');
+  assert.equal(dom.window.document.querySelector('.dash-matrix tfoot td:last-child').textContent,'$0.12');
+  assert.equal(dom.window.document.querySelector('.dash-matrix tbody').rows.length,11);
+  assert.equal(dom.window.document.querySelector('.dash-hero-stat:nth-child(2) .dash-hs-val').textContent,'11');
+  assert.equal(dom.window.document.querySelector('[data-cache-hit-rate] .dash-hs-val').textContent,'37.5%');
+  assert.equal(dom.window.document.querySelector('[data-sid="helper-utility"]'),null);
+  assert.equal(dom.window.document.querySelector('[data-sid="orphan-agent"]'),null);
+  assert.equal(dom.window.document.querySelector('[data-sid="maintenance"]'),null);
+  assert.equal(dom.window.document.querySelectorAll('.dash-table tbody tr').length,1);
+  assert.equal(dom.window.document.querySelector('[data-sid="visible"] td[data-col="cost"]').textContent,'$0.007');
+  dom.window.eval("state.dashSourceFilter='claude-cli';renderDashboard()");
+  assert.equal(dom.window.document.querySelector('.dash-hero-num').textContent,'$0.113');
+  assert.equal(dom.window.document.querySelector('.dash-matrix tbody').rows.length,9);
+  assert.ok(dom.window.currentPricingModelIds().includes('kept-helper'),'retained helper models remain in the price table');
+  dom.window.eval("state.dashSourceFilter='all'");
+  pass('all helper kinds, orphan agents, maintenance and retained usage enter totals and source filters; attached fragments count once and keep conversation labels');
+  const priceRule = (input,output) => ({modelId:'live-price-fixture',tokens:['live-price-fixture'],match:'exact',protocol:'openai',input,output,cacheRead:0,cacheWrite:0,source:'models.dev'});
+  const priceUsage = {version:2,input:1000000,output:1000000,cacheRead:0,cacheCreation:0,total:2000000};
+  const priceState = {sessions:[
+    {id:'legacy-price',source:'codex-cli',firstPrompt:'Legacy price',startedAt:baseSession.startedAt,usageByModel:{'live-price-fixture':priceUsage}},
+    {id:'frozen-price',source:'codex-cli',firstPrompt:'Frozen price',startedAt:baseSession.startedAt,usageByModel:{'live-price-fixture':{...priceUsage,capturedCost:{cost:.25,complete:true}}}}
+  ],traces:[]};
+  let servedRules = [priceRule(2,10)], priceFailure = false;
+  const priceEvents = [];
+  const live = new JSDOM(renderTapViewerHtml({mode:'live',state:priceState}),{
+    url:'http://127.0.0.1/',runScripts:'dangerously',pretendToBeVisual:true,virtualConsole,
+    beforeParse(window){
+      window.TextDecoder=TextDecoder;
+      window.CSS={escape:value=>String(value)};
+      window.matchMedia=()=>({matches:false,addEventListener(){},removeEventListener(){}});
+      window.fetch=async url=>{
+        if(url==='api/prices'){
+          if(priceFailure) throw Error('Synthetic offline');
+          return {ok:true,json:async()=>({rules:servedRules})};
+        }
+        return {ok:true,json:async()=>url==='api/theme'?{}:priceState};
+      };
+      window.EventSource=class {
+        constructor(){this.listeners={};priceEvents.push(this);}
+        addEventListener(kind,callback){this.listeners[kind]=callback;}
+        close(){}
+      };
+    }
+  });
+  try {
+    await new Promise(resolve=>setTimeout(resolve,0));
+    assert.equal(live.window.findModelPrice('live-price-fixture').input,2,'startup reads backend rules');
+    live.window.eval('tokenMatrixOpen=true;renderDashboard()');
+    assert.equal(live.window.document.querySelector('.dash-hero-num').textContent,'$12.25');
+    live.window.openPricing();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    servedRules=[priceRule(4,20)];
+    priceEvents[0].listeners.pricing();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    assert.equal(live.window.findModelPrice('live-price-fixture').input,4);
+    assert.equal(live.window.document.querySelector('.dash-hero-num').textContent,'$24.25','legacy estimates refresh; captured cost remains frozen');
+    assert.equal(live.window.document.querySelector('.pricing-table tbody tr').cells[3].textContent,'$4');
+    priceFailure=true;
+    await live.window.refreshPriceViews();
+    assert.equal(live.window.findModelPrice('live-price-fixture').input,4,'offline keeps the last good live prices');
+    const pendingPrices=[];
+    live.window.fetch=()=>new Promise(resolve=>pendingPrices.push(resolve));
+    const older=live.window.loadLivePriceRules(),newer=live.window.loadLivePriceRules();
+    pendingPrices[1]({ok:true,json:async()=>({rules:[priceRule(6,30)]})});await newer;
+    pendingPrices[0]({ok:true,json:async()=>({rules:[priceRule(1,5)]})});await older;
+    assert.equal(live.window.findModelPrice('live-price-fixture').input,6,'an older response cannot replace newer prices');
+    live.window.fetch=async()=>({ok:true,json:async()=>({rules:[]})});
+    await live.window.loadLivePriceRules();
+    assert.equal(live.window.findModelPrice('live-price-fixture'),undefined,'an empty current catalog does not resurrect bundled rules');
+  } finally {live.window.__xwxTraceDispose?.();live.window.close();}
+  pass('live prices refresh at startup and on backend events, update open tables and legacy costs, retain frozen charges and offline cache, and reject stale responses');
   const historical={...lostSession,id:'historical',hidden:false,clientConversationKey:'historical',traceCount:10,nativeUsage:undefined};
   dom.window.applyState({sessions:[historical],traces:[]});dom.window.gotoDashboard();
   assert.equal(dom.window.document.querySelector('.dash-unpriced-badge'),null);
@@ -346,7 +433,7 @@ try {
   dom.window.mergeLiveTrace({...liveRecord,id:'live-price-2',turn:2},false);
   assert.equal(liveSummary().usageByModel['provider-only-id'].capturedCost.cost,.006);
   assert.equal(liveSummary().totalTokens,330);
-  assert.equal(liveSummary().nativeUsage.length,2);
+  assert.equal(liveSummary().traceCount,2);
   dom.window.mergeLiveTrace({...liveRecord,id:'live-price-2',turn:2},false);
   assert.equal(liveSummary().usageByModel['provider-only-id'].capturedCost.cost,.006);
   dom.window.applyState(freshState());
@@ -359,7 +446,7 @@ try {
   dom.window.mergeLiveTrace(failedLive,false);
   dom.window.renderDashboard();
   assert.equal(dom.window.document.querySelector('.dash-unpriced-badge'),null);
-  assert.equal(liveSummary().nativeUsage.length,2);
+  assert.equal(liveSummary().traceCount,2);
   assert.equal(liveSummary().usageByModel['provider-only-id'].capturedCost.cost,.003);
   pass('a failed request and its duplicate preserve the known fee without a fallback badge');
 

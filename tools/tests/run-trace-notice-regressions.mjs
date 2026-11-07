@@ -153,3 +153,11 @@ const interruptedStop = lifecycle.traceStoppedNotice(true, undefined, undefined,
 assert.equal(interruptedStop.action, 'stop-trace');
 assert.doesNotMatch(interruptedStop.description, /目录已更新|重新打开客户端/);
 console.log('PASS catalog restart guidance covers successful Trace start/stop and preserves incomplete-stop recovery');
+const dependencyStopped = lifecycle.traceStoppedNotice(false, undefined, dependency);
+assert.equal(dependencyStopped.message, 'Trace 已关闭，当前第三方模型暂不可用');
+assert.equal(dependencyStopped.action, 'start-trace');
+assert.match(dependencyStopped.description, /模型选择和登录设置已保留.*重新开启 Trace/);
+assert.equal(lifecycle.traceStoppedNotice(false).message, 'Trace 已关闭');
+assert.equal(lifecycle.traceStoppedNotice(false).action, undefined);
+assert.equal(lifecycle.traceStoppedNotice(true, undefined, dependency).action, 'stop-trace');
+console.log('PASS stopped dependent routes explain unavailability, preserve choices and offer Trace without changing ordinary stop or failure actions');

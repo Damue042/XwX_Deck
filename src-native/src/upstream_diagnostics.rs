@@ -28,6 +28,25 @@ fn redact(message: &str, secrets: &[&str]) -> String {
     safe = credentials.replace_all(&safe, "$1[redacted]").into_owned();
     safe.chars().take(1024).collect()
 }
+pub(super) fn gemini_rejection(
+    status: u16,
+    bytes: &[u8],
+    read_error: Option<&str>,
+    credential: &str,
+) -> String {
+    let value = serde_json::from_slice::<Value>(bytes).ok();
+    let detail = read_error
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .as_ref()
+                .and_then(|v| v["error"]["message"].as_str())
+                .filter(|message| !message.trim().is_empty())
+                .map(|message| redact(message, &[credential]))
+        })
+        .unwrap_or_else(|| "上游未提供可读取的错误原因".into());
+    format!("Gemini 上游返回 HTTP {status}：{detail}；未自动重发")
+}
 pub(super) fn user_message(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
         "Timed out waiting for the upstream service. Please try again."
@@ -63,7 +82,7 @@ impl Log {
         json!({"version":1,"at":storage::iso(millis()),"requestId":format!("trace-{started}-{index}"),
             "upstreamOrigin":origin(endpoint),"protocol":wire,
             "connectionHash":storage::digest(provider.id.as_bytes()),"official":provider.official,"oauth":provider.oauth,
-            "elapsedMs":millis().saturating_sub(started),"connectTimeoutMs":3000,"readTimeoutMs":90000})
+            "elapsedMs":millis().saturating_sub(started),"connectTimeoutMs":3000,"firstResponseTimeoutMs":upstream_wait::FIRST_RESPONSE.as_millis() as u64,"readTimeoutMs":upstream_wait::STREAM_IDLE.as_millis() as u64})
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn transport(
@@ -108,6 +127,22 @@ impl Log {
             cause = current.source();
         }
         record["errorChain"] = json!(chain);
+        self.enqueue(record);
+    }
+    pub(super) fn first_response_timeout(
+        &self,
+        endpoint: &str,
+        provider: &Provider,
+        wire: &str,
+        started: u128,
+        index: u64,
+    ) {
+        let mut record = Self::metadata(endpoint, provider, wire, started, index);
+        record["event"] = json!("upstream_transport_error");
+        record["httpResponseReceived"] = json!(false);
+        record["timeout"] = json!(true);
+        record["phase"] = json!("first-response");
+        record["errorChain"] = json!(["Timed out waiting for the upstream first response"]);
         self.enqueue(record);
     }
     pub(super) fn http_status(
@@ -298,6 +333,23 @@ mod tests {
         ] {
             assert!(!safe.contains(secret));
         }
+    }
+    #[test]
+    fn gemini_rejection_preserves_reason_and_status_without_private_details() {
+        let message = gemini_rejection(
+            400,
+            br#"{"error":{"message":"Invalid tools[0] schema token=secret-value","details":[{"thoughtSignature":"private-signature"}]}}"#,
+            None,
+            "secret-value",
+        );
+        assert!(message.contains("HTTP 400"));
+        assert!(message.contains("Invalid tools[0] schema"));
+        assert!(!message.contains("secret-value"));
+        assert!(!message.contains("private-signature"));
+        assert!(gemini_rejection(429, b"not json", None, "").contains("HTTP 429"));
+        assert!(
+            gemini_rejection(403, b"", Some("错误详情读取中断"), "").contains("错误详情读取中断")
+        );
     }
     #[test]
     fn rotation_is_bounded_private_and_symlinks_are_not_followed() {

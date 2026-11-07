@@ -65,9 +65,12 @@ const handleRequest = async (req, res) => {
   res.end();
 };
 const server = createServer(handleRequest);
+server.on('connection', socket => socket.on('error', () => {}));
+server.on('clientError', (_err, socket) => { socket.on('error', () => {}); socket.destroy(); });
 const sockets = new WebSocketServer({ noServer: true });
-server.on('connect', (_req, socket) => socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'));
+server.on('connect', (_req, socket) => { socket.on('error', () => {}); socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); });
 server.on('upgrade', (req, socket, head) => {
+  socket.on('error', () => {});
   if (!req.url.includes('/responses')) { socket.destroy(); return; }
   sockets.handleUpgrade(req, socket, head, ws => ws.on('message', bytes => {
     const body = JSON.parse(bytes.toString());
@@ -96,11 +99,18 @@ const cleanTLS=()=>{for(const file of [caKey,serverKey])if(existsSync(file))unli
 process.once('exit',cleanTLS);
 await writeFile(join(tls,'ca.cnf'),'[req]\ndistinguished_name=dn\nx509_extensions=ca\nprompt=no\n[dn]\nCN=XwX isolated CLI fixture\n[ca]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n');
 await writeFile(join(tls,'tls.cnf'),'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n');
-function openssl(args){const result=spawnSync(process.platform==='darwin'?'/usr/bin/openssl':'openssl',args,{stdio:'ignore'});assert.equal(result.status,0,'ephemeral TLS fixture generation failed');}
+const opensslBin=process.platform==='darwin'?'/usr/bin/openssl':[
+  'openssl',
+  'C:\\Program Files\\Git\\usr\\bin\\openssl.exe',
+  'C:\\Program Files\\Git\\mingw64\\bin\\openssl.exe'
+].find(candidate=>candidate==='openssl'?spawnSync(candidate,['version'],{stdio:'ignore'}).status===0:existsSync(candidate))??'openssl';
+function openssl(args){const result=spawnSync(opensslBin,args,{stdio:'ignore'});assert.equal(result.status,0,'ephemeral TLS fixture generation failed');}
 openssl(['req','-x509','-newkey','rsa:2048','-nodes','-keyout',caKey,'-out',join(tls,'ca.pem'),'-days','1','-config',join(tls,'ca.cnf')]);
 openssl(['req','-new','-newkey','rsa:2048','-nodes','-keyout',serverKey,'-out',join(tls,'server.csr'),'-subj','/CN=127.0.0.1']);
 openssl(['x509','-req','-in',join(tls,'server.csr'),'-CA',join(tls,'ca.pem'),'-CAkey',caKey,'-CAcreateserial','-out',join(tls,'server.pem'),'-days','1','-extfile',join(tls,'tls.cnf')]);
 const controlServer=createSecureServer({key:await readFile(serverKey),cert:await readFile(join(tls,'server.pem'))},handleRequest);cleanTLS();
+controlServer.on('connection', socket => socket.on('error', () => {}));
+controlServer.on('tlsClientError', (_err, socket) => { socket?.on?.('error', () => {}); socket?.destroy?.(); });
 controlServer.listen(0,'127.0.0.1');await once(controlServer,'listening');
 const controlBase=`https://127.0.0.1:${controlServer.address().port}`;
 
@@ -162,7 +172,7 @@ try {
     assert.equal(saved.model_provider, preserve ? 'openai' : unify ? 'xwx_deck' : 'relay-a');
     if (preserve) {
       assert.equal(saved.model_providers?.openai, undefined);
-      assert.equal(saved.openai_base_url, base + '/official');
+      assert.equal(saved.openai_base_url, undefined, 'the explicit selection removes a competing root override');
       assert.equal(selected.traceRequired, true);
     } else {
       assert.equal(saved.model_providers[saved.model_provider].base_url, base + '/relay-a');
@@ -220,12 +230,11 @@ try {
   const external = managed.replace(/^openai_base_url[ \t]*=[^\r\n]*/m, `openai_base_url = "${base}/external-choice"`);
   assert.notEqual(external, managed);
   await writeFile(join(home, 'config.toml'), external);
-  await assert.rejects(app.rpc('toggleTracing', false), /外部配置变化/);
-  assert.equal((await app.rpc('getState')).backgroundGatewayActive, true);
-  await writeFile(join(home, 'config.toml'), managed);
   await app.rpc('toggleTracing', false);
+  assert.equal((await app.rpc('getState')).backgroundGatewayActive, false);
+  assert.ok(!(await readFile(join(home, 'config.toml'), 'utf8')).includes('/external-choice'));
   assert.equal(await readFile(join(home, 'auth.json'), 'utf8'), authBytes);
-  pass('toggling preservation while Trace runs keeps the listener and selection; external URL changes block restoration without changing login');
+  pass('toggling preservation keeps the listener and selection; stop overrides external route conflicts while preserving login');
   if (hasCli && !realRead) {
     await app.rpc('updateCodexEnhancements', { preserveOfficialLogin: false });
     await cliReply(['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '--json', '--ephemeral', 'Reply briefly without tools.']);
@@ -242,9 +251,9 @@ try {
   assert.equal(await readFile(join(home, 'auth.json'), 'utf8'), authBytes);
   await app.rpc('switchClientProvider', { client: 'codex', providerId: null });
   assert.equal((await config()).model_provider, 'openai');
-  assert.equal((await config()).openai_base_url, base + '/official');
+  assert.equal((await config()).openai_base_url, undefined);
   if (sourceAuth) assert.deepEqual(await readFile(sourceAuth), originalAuth);
-  pass('restart and explicit return to official preserve the account, original official URL and exact source credentials');
+  pass('restart and explicit return to official clear stale URL overrides and preserve the account and exact source credentials');
   passed = true;
   console.log(JSON.stringify({ passed, checks, installedCodex: !!hasCli, accountReadStatus: hasCli ? 'passed' : 'not-run', realAccountReadOnly: realRead, scope: 'isolated native backend; local upstream only; account/read never refreshes credentials' }));
 } finally {

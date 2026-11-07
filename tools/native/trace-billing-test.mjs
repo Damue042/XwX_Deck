@@ -130,5 +130,5 @@ try {
   const before = await sessions(); await stop(); start();
   assert.deepEqual((await sessions()).map(s => [s.id, s.usageByModel, s.nativeUsage]).sort(), before.map(s => [s.id, s.usageByModel, s.nativeUsage]).sort());
   assert.equal(count, cases.length, 'exactly one upstream call per request, no accounting replay');
-  console.log(`PASS ${cases.length} actual local billing requests: compatible both shapes/TTL, nested SSE, Responses writes, provider aliases, price applicability, backed-up historical recalculation and restart`);
+  console.log(`PASS ${cases.length} actual local billing requests: Compatible both shapes/TTL, nested SSE, Responses writes, provider aliases, price applicability, backed-up historical recalculation and restart`);
 } finally { if (child?.exitCode === null) await stop(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await rm(root, { recursive: true, force: true }); }

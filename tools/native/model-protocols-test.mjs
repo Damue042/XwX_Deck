@@ -7,7 +7,7 @@ import { canonicalOfficialModelId, expandProtocolTable, normalizeProtocolTable, 
 const root = resolve(import.meta.dirname, '../..');
 const routingCases = JSON.parse(await readFile(resolve(root, 'src/shared/protocol-routing-cases.json'), 'utf8'));
 const routingBundle = await build({ entryPoints: [resolve(root, 'src/shared/codex-protocol-policy.ts')], bundle: true, platform: 'node', format: 'esm', write: false, logLevel: 'silent' });
-const { resolveCatalogCodexProtocol, resolveClaudeModelProtocol } = await import('data:text/javascript;base64,' + Buffer.from(routingBundle.outputFiles[0].text).toString('base64'));
+const { resolveCatalogCodexProtocol, resolveClaudeModelProtocol, resolveProviderCodexProtocol, providerRequiresTrace, routeTraceNotice } = await import('data:text/javascript;base64,' + Buffer.from(routingBundle.outputFiles[0].text).toString('base64'));
 for (const item of routingCases) {
   // Catalog order is not a routing preference. Both clients must agree with Rust.
   for (const protocols of [item.protocols, [...item.protocols].reverse()]) {
@@ -17,6 +17,35 @@ for (const item of routingCases) {
   }
 }
 console.log(`PASS ${routingCases.length} shared protocol combinations: client-native priority, Responses before Chat, directory-order independence`);
+const geminiEntry = { id: 'synthetic-model', vendor: 'fixture', protocols: ['gemini'], clients: ['codex', 'claude'], catalogEndpoints: ['gemini'] };
+assert.equal(resolveProviderCodexProtocol({ adapter: 'auto', codexApiFormat: 'responses' }, geminiEntry.id, [geminiEntry]), 'gemini');
+assert.equal(resolveProviderCodexProtocol({ adapter: 'gemini', codexApiFormat: 'gemini' }, 'unlisted-model', []), 'gemini');
+assert.equal(resolveClaudeModelProtocol({ adapter: 'auto' }, geminiEntry), 'gemini');
+assert.equal(resolveClaudeModelProtocol({ adapter: 'gemini' }, { ...geminiEntry, protocols: [] }), 'gemini');
+assert.equal(providerRequiresTrace({ adapter: 'auto', codexApiFormat: 'responses' }, geminiEntry.id, [geminiEntry]), true);
+const geminiRoute = { traceRequired: true, reason: 'protocol-conversion', directSupported: false, model: geminiEntry.id, wire: 'gemini' };
+assert.equal(routeTraceNotice(geminiRoute, true), undefined);
+assert.equal(routeTraceNotice(geminiRoute, false)?.startTrace, true);
+const preservedRoute = { traceRequired: true, reason: 'preserve-official-login', directSupported: true, model: 'gpt-fixture', wire: 'responses' };
+assert.equal(routeTraceNotice(preservedRoute, false)?.startTrace, true);
+assert.equal(routeTraceNotice(preservedRoute, true), undefined);
+assert.equal(routeTraceNotice({ ...preservedRoute, traceRequired: false, reason: 'none' }, false), undefined);
+assert.equal(resolveClaudeModelProtocol({ adapter: 'auto' }, { ...geminiEntry, protocols: ['unsupported'], protocolsDeclared: true, catalogEndpoints: [] }), undefined);
+assert.equal(resolveClaudeModelProtocol({ adapter: 'auto' }, { ...geminiEntry, id: 'text-embedding-fixture' }), undefined);
+const explicitWires = ['responses', 'chat-completions', 'anthropic-messages', 'gemini'];
+for (const adapter of explicitWires) {
+  for (const protocols of [['gemini'], ['openai-responses'], ['anthropic-messages'], ['unsupported']]) {
+    const entry = { ...geminiEntry, protocols, protocolsDeclared: true };
+    const provider = { adapter, codexApiFormat: 'responses' };
+    assert.equal(resolveProviderCodexProtocol(provider, entry.id, [entry]), adapter, 'explicit native adapter wins over catalog metadata');
+    assert.equal(resolveClaudeModelProtocol(provider, entry), adapter, 'Claude and native route use the explicit adapter');
+    assert.equal(providerRequiresTrace(provider, entry.id, [entry]), adapter !== 'responses');
+  }
+}
+assert.equal(resolveProviderCodexProtocol({ adapter: 'unsupported', codexApiFormat: 'responses' }, geminiEntry.id, [geminiEntry]), undefined);
+assert.equal(resolveClaudeModelProtocol({ adapter: 'unsupported' }, geminiEntry), undefined);
+assert.equal(providerRequiresTrace({ adapter: 'unsupported', codexApiFormat: 'responses' }, geminiEntry.id, [geminiEntry]), true, 'unknown adapters must never be advertised as direct Responses');
+console.log('PASS Gemini client routing, explicit protocol, Trace requirement and unsupported-purpose boundaries');
 const table = JSON.parse(await readFile(resolve(root, 'assets/model-protocols.json'), 'utf8'));
 const modelsDev = JSON.parse(await readFile(resolve(root, 'assets/models-dev-capabilities.json'), 'utf8'));
 const normalized = normalizeProtocolTable(table);

@@ -18,13 +18,13 @@ const bridge = { booted: true, ripples: 0, modelClients: ['claude', 'codex'], ap
   { id: 'pi', label: 'Pi', enabled: true, status: 'taken', statusText: '追踪中', detail: '' }
 ] } };
 globalThis.__traceClientsFixture = bridge;
-const bundle = await esbuild.build({ stdin: { contents: "export { SignalPage } from './src/renderer/features/trace/SignalPage';", resolveDir: base }, bundle: true, platform: 'node', format: 'cjs', write: false, alias: { '@': resolve(base, 'src/renderer') }, external: ['react', 'react/*', 'react-dom', 'react-dom/*'], plugins: [{ name: 'fixture', setup(build) {
+const bundle = await esbuild.build({ stdin: { contents: "export { SignalPage } from './src/renderer/features/trace/SignalPage'; export { TraceRecoveryActions } from './src/renderer/features/shell/TraceRecoveryActions';", resolveDir: base }, bundle: true, platform: 'node', format: 'cjs', write: false, alias: { '@': resolve(base, 'src/renderer') }, external: ['react', 'react/*', 'react-dom', 'react-dom/*'], plugins: [{ name: 'fixture', setup(build) {
   build.onResolve({ filter: /^@\/(bridge\/store|lib\/i18n|lib\/toast|components\/ui\/confirm-dialog)$/ }, args => ({ path: args.path, namespace: 'fixture' }));
   build.onResolve({ filter: /^\.\/(ParticleField|ThroughputChart|AppearanceDrawer)$/ }, args => ({ path: args.path, namespace: 'fixture' }));
   build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents:
     args.path.endsWith('store') ? 'export const useBridge=()=>globalThis.__traceClientsFixture;' :
     args.path.endsWith('i18n') ? 'export const t=s=>s;export const useLanguage=()=>{};export const getLanguage=()=>"zh-CN";' :
-    args.path.endsWith('toast') ? 'export const clearLifecycleNotice=()=>{};export const showLifecycleNotice=()=>{};export const showToast=()=>{};' :
+    args.path.endsWith('toast') ? 'export const TRACE_ACTION_EVENT="trace-action";export const clearLifecycleNotice=()=>{};export const showLifecycleNotice=()=>{};export const showToast=()=>{};export const setLifecycleActionsBusy=()=>{};export const closeToast=()=>{};export const openBackups=()=>{};' :
     args.path.endsWith('confirm-dialog') ? 'export const useConfirm=()=>async()=>false;' :
     args.path.endsWith('ParticleField') ? 'export const ParticleField=()=>null;export const emitFieldRipple=()=>{globalThis.__traceClientsFixture.ripples++;};' :
     args.path.endsWith('AppearanceDrawer') ? 'import React from "react";export const AppearanceButton=({id,onClick})=>React.createElement("button",{id,onClick});export const AppearanceDrawer=()=>null;export const customBackgroundStyle=()=>({});' :
@@ -33,7 +33,7 @@ const bundle = await esbuild.build({ stdin: { contents: "export { SignalPage } f
 } }] });
 const module = { exports: {} }; new Function('require', 'module', 'exports', bundle.outputFiles[0].text)(require, module, module.exports);
 const root = createRoot(document.getElementById('root'));
-const render = active => act(async () => root.render(React.createElement(module.exports.SignalPage, { active })));
+const render = active => act(async () => root.render(React.createElement(React.Fragment,null,React.createElement(module.exports.TraceRecoveryActions),React.createElement(module.exports.SignalPage, { active }))));
 const sources = variant => [...document.querySelectorAll(`.${variant === 'idle' ? 'idle-state' : 'live-layout'} [data-client]`)].map(node => node.dataset.client);
 try {
   await render(true);
@@ -81,7 +81,8 @@ try {
   assert.equal(bridge.ripples, 0, 'page, sidebar, statistics and appearance clicks do not emit ripples');
   bridge.api.toggleTracing = async enabled => ({ ...bridge.runtime, tracingEnabled: enabled });
   bridge.api.getState = async () => bridge.runtime;
-  bridge.patch = ({ runtime }) => { bridge.runtime = runtime; return true; };
+  bridge.patch = ({ runtime }) => { bridge.runtime = runtime; root.render(React.createElement(React.Fragment,null,React.createElement(module.exports.TraceRecoveryActions),React.createElement(module.exports.SignalPage,{active:true})));return true; };
+  await render(true);
   await click('#stopCaptureBtn');
   assert.equal(bridge.ripples, 1, 'stopping Trace emits exactly one immediate ripple');
   await act(async () => new Promise(resolve => setTimeout(resolve, 300)));
@@ -97,23 +98,30 @@ try {
   let complete, requests = 0;
   bridge.api.toggleTracing = () => { requests++; return new Promise(resolve => { complete = resolve; }); };
   await click('#stopCaptureBtn');
+  assert.equal(document.querySelector('#traceTransitionBtn'), null);
+  assert.equal(document.querySelector('#stopCaptureBtn').disabled, false);
+  assert.equal(document.querySelector('#stopCaptureBtn').getAttribute('aria-label'), '开启 Trace');
   assert.equal(document.querySelector('[role="status"]'), null, 'fast transitions never flash a waiting message');
   await act(async () => new Promise(resolve => setTimeout(resolve, 2900)));
   assert.equal(document.querySelector('[role="status"]'), null, 'waiting message stays absent before three seconds');
   await act(async () => new Promise(resolve => setTimeout(resolve, 200)));
-  assert.equal(document.querySelector('[role="status"]').textContent, '正在关闭 Trace…');
+  assert.equal(document.querySelector('[role="status"]'), null);
+  assert.equal(document.querySelector('.trace-switch-status'), null);
   assert.equal(document.querySelector('.idle-state').hasAttribute('inert'), true);
-  assert.equal(document.querySelector('.live-layout').hasAttribute('inert'), true);
+  assert.equal(document.querySelector('.live-layout').hasAttribute('inert'), false);
   await click('#stopCaptureBtn');
-  assert.equal(requests, 1, 'pending operation blocks duplicate clicks');
+  assert.equal(requests, 1, 'a newer intent is queued while the current operation finishes');
   await act(async () => complete({ ...bridge.runtime, tracingEnabled: false }));
+  assert.equal(requests,2,'the queued latest intent starts without another click');
+  await act(async () => complete({ ...bridge.runtime, tracingEnabled: true }));
   await act(async () => new Promise(resolve => setTimeout(resolve, 300)));
   await render(true);
   assert.equal(document.querySelector('[role="status"]'), null);
   bridge.runtime = { ...bridge.runtime, traceTransition: 'starting' }; await render(true);
   assert.equal(document.querySelector('[role="status"]'), null);
   await act(async () => new Promise(resolve => setTimeout(resolve, 3100)));
-  assert.equal(document.querySelector('[role="status"]').textContent, '正在开启 Trace…');
+  assert.equal(document.querySelector('[role="status"]'), null);
+    assert.equal(document.querySelector('#traceTransitionBtn'), null);
   bridge.runtime = { ...bridge.runtime, traceTransition: undefined }; await render(true);
   assert.equal(document.querySelector('[role="status"]'), null);
   bridge.runtime = { ...bridge.runtime, traceTransition: 'starting' }; await render(true);
@@ -122,7 +130,7 @@ try {
   assert.equal(document.querySelector('[role="status"]'), null, 'completed transitions cancel their delayed message');
   rail.remove();
   console.log('PASS Trace ripples: start and stop emit once; page, sidebar, statistics and appearance emit none');
-  console.log('PASS delayed Trace operation and tray transitions show status, keep controls inert and permit retry after completion');
+  console.log('PASS delayed Trace operations reuse the original clickable switch without extra status labels or buttons');
   console.log('PASS actual Trace readout: known amount, tiny fee, known zero, unknown, period changes and keyboard toggle without stars or fallback text');
   console.log('PASS real Trace component: removal in idle/live, enabled stale runtime, navigation, alias restoration, generic clients, empty list');
 } finally { await act(async () => root.unmount()); dom.window.close(); delete globalThis.__traceClientsFixture; }

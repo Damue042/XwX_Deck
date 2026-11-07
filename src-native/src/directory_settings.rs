@@ -56,13 +56,6 @@ impl Pilot {
         Ok(path)
     }
     pub(super) fn update_directories(&mut self, input: &Value) -> Result<Value> {
-        if let Some(ref error) = self.settings_problem {
-            return Err(error.clone());
-        }
-        let expected = self.settings_source.lock().map_err(err)?.clone();
-        if read(&self.root.join("settings.json"))? != expected {
-            return Err("设置已被外部修改，目录未切换；请重启读取最新设置后继续".into());
-        }
         let mut paths = vec![];
         for (key, default) in [
             ("traceRoot", "traces"),
@@ -96,19 +89,8 @@ impl Pilot {
             .find(|(key, _)| *key == "traceRoot")
             .map(|(_, path)| path.clone())
             .filter(|path| *path != self.trace_root());
-        let claude = paths
-            .iter()
-            .find(|(key, _)| *key == "claudeConfigDir")
-            .map(|(_, path)| path.clone())
-            .filter(|path| *path != self.claude_dir());
-        if self.active() && (trace.is_some() || claude.is_some()) {
-            return Err("请先停止 Trace 再修改数据或客户端配置目录".into());
-        }
-        if claude.is_some() && read(&self.root.join("claude-direct.json"))?.is_some() {
-            return Err("请先恢复 Claude 官方配置再修改配置目录".into());
-        }
         let mut created = vec![];
-        let prepared = (|| -> Result<(Settings, Option<storage::Store>, String)> {
+        let prepared = (|| -> Result<Option<storage::Store>> {
             for (_, path) in &paths {
                 let mut missing = vec![];
                 for part in path.ancestors() {
@@ -143,23 +125,12 @@ impl Pilot {
                     _ => settings.claude_config_dir = path,
                 }
             }
-            let source = Self::settings_document(&settings)?;
-            if read(&self.root.join("settings.json"))? != expected {
-                return Err(
-                    "设置在目录检查期间被外部修改，未覆盖；请重启读取最新设置后继续".into(),
-                );
-            }
-            write_checked(
-                &self.root.join("settings.json"),
-                expected.as_deref().unwrap_or(""),
-                &source,
-            )?;
-            Ok((settings, store, source))
+            self.settings = settings;
+            self.persist()?;
+            Ok(store)
         })();
         match prepared {
-            Ok((settings, store, source)) => {
-                self.settings = settings;
-                *self.settings_source.lock().map_err(err)? = Some(source);
+            Ok(store) => {
                 if let Some(store) = store {
                     self.dashboard = None;
                     self.store = store;

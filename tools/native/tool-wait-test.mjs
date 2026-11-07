@@ -52,9 +52,11 @@ let state;
 async function select(adapter,client='codex',name=adapter){const registry=await rpc('saveProvider',{displayName:name,baseUrl:base,bearerToken:'SYNTHETIC-TOOL-WAIT',adapter,codexModel:'fixture'});const id=registry.connections.at(-1).id;await rpc('switchClientProvider',{client,providerId:id});state=await rpc('toggleTracing',true);return id;}
 async function post(input,{model='accept',session='tool-session',stream=false,path='/v1/responses',messages}={}){const body=messages?{model,messages,max_tokens:64,stream}:{model,input,stream};const r=await fetch(state.localBaseUrl+path,{method:'POST',headers:{'content-type':'application/json','x-session-id':session},body:JSON.stringify(body)});const text=await r.text();return{status:r.status,text,json:()=>JSON.parse(text)};}
 async function waiting(n){await wait(async()=>{const s=await rpc('getState');return s.activeRequests===0&&s.waitingTools===n;});}
-async function busy(){const bytes=await readFile(join(root,'codex/config.toml'),'utf8');await assert.rejects(rpc('toggleTracing',false),/工具调用仍在等待/);assert.equal((await rpc('getState')).tracingEnabled,true);assert.equal(await readFile(join(root,'codex/config.toml'),'utf8'),bytes);}
+// Inspect lineage without stopping it; explicit stop is verified below with a truncated tool.
+async function busy(){assert.ok((await rpc('getState')).waitingTools>0);assert.equal((await rpc('getState')).tracingEnabled,true);}
+
 try{
- await rpc('getState');await select('responses');const first=await post([task],{model:'tool'});assert.equal(first.status,200);await waiting(1);await busy();pass('JSON tool completion releases HTTP activity but ordinary stop retains Gateway and client configuration');
+ await rpc('getState');await select('responses');const first=await post([task],{model:'tool'});assert.equal(first.status,200);await waiting(1);await busy();pass('JSON tool completion releases HTTP activity while tool lineage remains observable');
  await post([task,call,result],{session:'other-session'});await waiting(1);
  await post([result]);await waiting(1);
  await post([task,{...call,arguments:'{"q":2}'},result]);await waiting(1);
@@ -74,14 +76,14 @@ try{
  // then assert success after releasing the explicitly ready upstream fixture.
  const held=post([task,call,result],{model:'hold'}).then(value=>({value}),error=>({error}));
  await wait(async()=>{const s=await rpc('getState');return s.activeRequests===1&&s.waitingTools===0&&typeof releaseHeld==='function';});
- await assert.rejects(rpc('toggleTracing',false),/回复正在生成|连接仍在使用/);releaseHeld();
- const completedHeld=await held;if(completedHeld.error)throw completedHeld.error;assert.equal(completedHeld.value.status,200);await waiting(0);pass('returned tools retire during a slow next reply while active HTTP generation still blocks ordinary stop');
+ assert.ok((await rpc('getState')).activeRequests>0);releaseHeld();
+ const completedHeld=await held;if(completedHeld.error)throw completedHeld.error;assert.equal(completedHeld.value.status,200);await waiting(0);pass('returned tools retire during a slow next reply while HTTP activity remains observable');
  await post([task],{model:'two-tools'});await waiting(2);
  assert.equal((await post([task,call,result],{model:'refused'})).status,400);await waiting(1);await busy();
  await post([task,call,result,{...call,call_id:'second-call'},{...result,call_id:'second-call'}]);await waiting(0);pass('a failed next reply retires only the returned subset and preserves the tool that still has no result');
  await post([task],{model:'tool'});await waiting(1);
  await post([task,call,result]);await waiting(0);await rpc('toggleTracing',false);pass('matching accepted tool result permits ordinary stop and restores direct routing');
- state=await rpc('toggleTracing',true);await post([task],{model:'tool',stream:true});await waiting(1);await select('responses','codex','Second_Same_Type_Provider');await post([task,call,result]);await waiting(0);await rpc('toggleTracing',false);pass('complete same-session tool lineage continues across explicit provider handoff without replay');
+ state=await rpc('toggleTracing',true);await post([task],{model:'tool',stream:true});await waiting(1);await select('responses','codex','second same-type provider');await post([task,call,result]);await waiting(0);await rpc('toggleTracing',false);pass('complete same-session tool lineage continues across explicit provider handoff without replay');
  state=await rpc('toggleTracing',true);await post([task],{model:'tool'});await waiting(1);await post([task,call,result]);await waiting(0);
  const next=[task,call,result,{role:'assistant',content:'accepted once'},{role:'user',content:'next tool task'}];await post(next,{model:'tool'});await waiting(1);await post([task,call,result]);await waiting(1);await post([...next,call,result]);await waiting(0);await rpc('toggleTracing',false);pass('a reused tool ID belongs to its new context; replaying an older completed history does not discharge it');
  for(const [adapter,client,path,stream]of[['anthropic-messages','claude','/v1/messages',false],['anthropic-messages','claude','/v1/messages',true],['chat-completions','codex','/v1/chat/completions',false],['chat-completions','codex','/v1/chat/completions',true],['chat-completions','codex','/v1/responses',true],['responses','claude','/v1/messages',false]]){
@@ -90,7 +92,7 @@ try{
    const follow=path.endsWith('/messages')?[...messages,{role:'assistant',content:[{type:'tool_use',id:call.call_id,name:call.name,input:{q:1}}]},{role:'user',content:[{type:'tool_result',tool_use_id:call.call_id,content:result.output}]}]:messages?[...messages,{role:'assistant',content:null,tool_calls:[{id:call.call_id,type:'function',function:{name:call.name,arguments:call.arguments}}]},{role:'tool',tool_call_id:call.call_id,content:result.output}]:undefined;
    await post([task,call,result],{path,messages:follow});await waiting(0);await rpc('toggleTracing',false);pass(`${adapter} → ${path} ${stream?'SSE':'JSON'} tracks actual client tool identity and accepted result`);
  }
- await select('responses');await post([task],{model:'cut',stream:true});await waiting(1);await busy();const before=requests.length;await rpc('toggleTracing',false,true);assert.equal(requests.length,before);await assert.rejects(fetch(state.localBaseUrl+'/v1/responses'));assert.doesNotMatch(await readFile(join(root,'codex/config.toml'),'utf8'),/127\.0\.0\.1:452(?:3[3-9]|4[0-2])/);pass('truncated emitted tool keeps an actionable wait; explicit force restores direct and never repeats the request');
+ await select('responses');await post([task],{model:'cut',stream:true});await waiting(1);await busy();const before=requests.length;await rpc('toggleTracing',false);assert.equal(requests.length,before);await assert.rejects(fetch(state.localBaseUrl+'/v1/responses'));assert.doesNotMatch(await readFile(join(root,'codex/config.toml'),'utf8'),/127\.0\.0\.1:442(?:3[3-9]|4[0-2])/);pass('ordinary stop interrupts a truncated tool wait, restores direct and never repeats the request');
  state=await rpc('toggleTracing',true);const ws=new WebSocket(state.localBaseUrl.replace('http:','ws:')+'/v1/responses',{headers:{'x-codex-thread-id':'ws-tool-session'}});await once(ws,'open');
  const turn=body=>new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('WebSocket timeout')),5000);const handler=raw=>{const v=JSON.parse(raw.toString());if(['response.completed','response.failed'].includes(v.type)){clearTimeout(timer);ws.off('message',handler);resolve(v.response);}};ws.on('message',handler);ws.send(JSON.stringify({type:'response.create',...body}));});
  const initial=await turn({model:'tool',input:[task]});await waiting(1);await busy();await turn({model:'accept',previous_response_id:initial.id,input:[result]});await waiting(0);pass('WebSocket terminal protects tool waiting; verified previous_response_id result restores lineage');

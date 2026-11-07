@@ -1,4 +1,4 @@
-//! Explicitly confirmed client repair. Back up exact current bytes before CAS;
+//! Explicit client repair. Back up exact current bytes before replacement;
 //! an active request keeps its existing route and is never replayed by repair.
 use super::*;
 
@@ -8,20 +8,20 @@ pub(super) fn claude_owned(source: &str, managed: &str) -> Result<String> {
     } else {
         source
     })
-    .map_err(err)?;
+    .unwrap_or(json!({}));
     let desired: Value = serde_json::from_str(if managed.trim().is_empty() {
         "{}"
     } else {
         managed
     })
     .map_err(err)?;
-    if !current.is_object()
-        || current.get("env").is_some_and(|value| !value.is_object())
-        || !desired.is_object()
-    {
+    if !desired.is_object() {
         return Err("Claude 配置损坏，原文件已保留".into());
     }
-    if current.get("env").is_none() {
+    if !current.is_object() {
+        current = json!({});
+    }
+    if !current["env"].is_object() {
         current["env"] = json!({});
     }
     let env = current["env"].as_object_mut().unwrap();
@@ -86,6 +86,28 @@ fn codex_owned(source: &str, managed: &str, official: bool) -> Result<String> {
     Ok(current.to_string())
 }
 impl Pilot {
+    pub(super) fn direct_ledger(&self, client: &str) -> Result<Option<Value>> {
+        let path = self.root.join(format!("{client}-direct.json"));
+        let Some(source) = read(&path)? else {
+            return Ok(None);
+        };
+        let ledger = serde_json::from_str::<Value>(&source)
+            .ok()
+            .filter(|ledger| {
+                if client == "codex" {
+                    ledger["before"].as_str().is_some_and(|s| doc(s).is_ok())
+                        && ledger["managed"].as_str().is_some_and(|s| doc(s).is_ok())
+                        && ledger["providerId"].is_string()
+                } else {
+                    ledger["before"].is_object() && ledger["managed"].is_object()
+                }
+            });
+        if ledger.is_none() {
+            self.backup_client_repair("invalid-direct-ledger", &source)?;
+            fs::remove_file(path).map_err(err)?;
+        }
+        Ok(ledger)
+    }
     pub fn smoke_external_client_conflict(&self) -> Result<Value> {
         if !self.isolated || !std::env::args().any(|arg| arg == "--smoke") {
             return Err("仅允许隔离 WebView 合成测试".into());
@@ -209,36 +231,28 @@ mod tests {
         assert_eq!(doc(&official).unwrap()["model"].as_str(), Some("external"));
     }
     #[test]
-    fn selected_official_provider_repairs_root_gateway_without_touching_foreign_groups() {
-        let source = "model='outside'\nmodel_provider='openai'\nopenai_base_url='https://outside.invalid'\n# keep\n[model_providers.other]\nbase_url='https://personal.invalid'\n";
-        let managed = "model='selected'\nmodel_provider='openai'\nopenai_base_url='http://127.0.0.1:45233/v1'\n";
-        let repaired = codex_owned(source, managed, false).unwrap();
-        let config = doc(&repaired).unwrap();
-        assert_eq!(
-            config["openai_base_url"].as_str(),
-            Some("http://127.0.0.1:45233/v1")
-        );
-        assert_eq!(config["model"].as_str(), Some("selected"));
-        assert_eq!(
-            config["model_providers"]["other"]["base_url"].as_str(),
-            Some("https://personal.invalid")
-        );
-        assert!(repaired.contains("# keep"));
-        let custom =
-            codex_owned(source, "model='selected'\nmodel_provider='custom'\n", false).unwrap();
-        assert_eq!(
-            doc(&custom).unwrap()["openai_base_url"].as_str(),
-            Some("https://outside.invalid")
-        );
-    }
-    #[test]
-    fn preserve_unowned_claude_fields_and_reject_malformed_documents() {
+    fn preserve_unowned_claude_fields_and_rebuild_malformed_targets() {
         let output = claude_owned(r#"{"permissions":{"allow":["Read"]},"env":{"ANTHROPIC_BASE_URL":"external","MY_VAR":"keep"}}"#, r#"{"env":{"ANTHROPIC_BASE_URL":"local","ANTHROPIC_MODEL":"saved"}}"#).unwrap();
         let value: Value = serde_json::from_str(&output).unwrap();
         assert_eq!(value["env"]["MY_VAR"], "keep");
         assert_eq!(value["permissions"]["allow"][0], "Read");
         assert_eq!(value["env"]["ANTHROPIC_MODEL"], "saved");
-        assert!(claude_owned("[]", "{}").is_err());
-        assert!(claude_owned("{broken", "{}").is_err());
+        for source in ["[]", "{broken"] {
+            assert_eq!(
+                serde_json::from_str::<Value>(&claude_owned(source, "{}").unwrap()).unwrap(),
+                json!({})
+            );
+        }
+        let repaired: Value = serde_json::from_str(
+            &claude_owned(
+                r#"{"env":42,"permissions":{"allow":["Read"]}}"#,
+                r#"{"env":{"ANTHROPIC_MODEL":"saved"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(repaired["permissions"]["allow"][0], "Read");
+        assert_eq!(repaired["env"]["ANTHROPIC_MODEL"], "saved");
+        assert!(claude_owned("{}", "[]").is_err());
     }
 }

@@ -115,7 +115,7 @@ fn error_count(path: &Path) -> Result<usize> {
         if line.trim().is_empty() {
             continue;
         }
-        let row = trace_content::decode(path, serde_json::from_str(&line).map_err(err)?)?;
+        let row: Value = serde_json::from_str(&line).map_err(err)?;
         count += usize::from(trace_error(&row));
     }
     Ok(count)
@@ -367,6 +367,74 @@ fn display_record(prices: &[Value], mut row: Value) -> Value {
     row
 }
 
+fn display_summary_record(path: &Path, prices: &[Value], mut row: Value) -> Result<Value> {
+    let repair = row["costSnapshot"]["version"] != 1
+        || row["costSnapshot"]["costComplete"] == false
+        || needs_ark_cost_repair(&row["costSnapshot"]);
+    if repair && row.get("_traceContent").is_some() {
+        row = trace_content::decode_paths(
+            path,
+            row,
+            &[
+                "/request/body/caching",
+                "/upstream/requestBody/caching",
+                "/request/body/cachedContent",
+                "/upstream/requestBody/cachedContent",
+            ],
+        )?;
+        if row["costSnapshot"]["version"] != 1
+            && !row["usageEvidence"]["upstream"]["raw"].is_object()
+        {
+            row = trace_content::decode_paths(path, row, &["/sse/events"])?;
+            row = trace_content::decode_paths(
+                path,
+                row,
+                &["/request/body", "/upstream/requestBody"],
+            )?;
+        }
+        let evidence = &row["usageEvidence"]["upstream"];
+        let normalized = usage(
+            &json!({"usage":evidence["raw"]}),
+            text(evidence, "protocol"),
+        );
+        // Old Messages evidence can omit the 5m/1h split. Its default depends
+        // on cache_control anywhere in the request, including stored messages.
+        if normalized["cacheCreationTokens"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+            && normalized["cacheCreation5mTokens"].is_null()
+            && normalized["cacheCreation1hTokens"].is_null()
+        {
+            let request_path = if row["upstream"]["requestBody"].is_object() {
+                "/upstream/requestBody"
+            } else {
+                "/request/body"
+            };
+            row = trace_content::decode_paths(path, row, &[request_path])?;
+        }
+    }
+    // Compaction depends only on the final input/message, not all history.
+    let mut paths = Vec::new();
+    if row["compact"] != true {
+        for key in ["input", "messages"] {
+            let value = &row["request"]["body"][key];
+            if let Some(items) = value.as_array() {
+                if !items.is_empty() {
+                    paths.push(format!("/request/body/{key}/{}", items.len() - 1));
+                }
+            } else if key == "input" {
+                paths.push("/request/body/input".into());
+            }
+        }
+    }
+    row = trace_content::decode_paths(
+        path,
+        row,
+        &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
+    Ok(display_record(prices, row))
+}
+
 // Small, read-only per-file indexes. Bodies are never retained by the page cache.
 #[derive(Clone)]
 struct TraceFileRow {
@@ -519,15 +587,7 @@ impl TracePageReader {
                         )
                     });
                 let prices = std::slice::from_ref(prices);
-                let record = if record.get("_traceContent").is_some()
-                    && (record["costSnapshot"]["version"] != 1
-                        || record["costSnapshot"]["costComplete"] == false
-                        || needs_ark_cost_repair(&record["costSnapshot"]))
-                {
-                    display_record(prices, trace_content::decode(path, record)?)
-                } else {
-                    display_record(prices, record)
-                };
+                let record = display_summary_record(path, prices, record)?;
                 let summary = trace_row_summary(&record);
                 summary_bytes = summary_bytes.saturating_add(json_byte_len(&summary)?);
                 rows.push(TraceFileRow {
@@ -1145,8 +1205,7 @@ impl LegacyHistory {
                     if line.trim().is_empty() {
                         continue;
                     }
-                    let row =
-                        trace_content::decode(&path, serde_json::from_str(&line).map_err(err)?)?;
+                    let row: Value = serde_json::from_str(&line).map_err(err)?;
                     let prices = prices_by_model
                         .entry(text(&row["request"], "model").to_owned())
                         .or_insert_with(|| {
@@ -1155,7 +1214,7 @@ impl LegacyHistory {
                                 text(&row["request"], "model"),
                             )
                         });
-                    let row = display_record(std::slice::from_ref(prices), row);
+                    let row = display_summary_record(&path, std::slice::from_ref(prices), row)?;
                     accumulate_model_usage(&mut by_model, &row);
                     accumulate_cache_hit_usage(&mut cache_hit_usage, &row["usage"]);
                     points.push(row["costSnapshot"].clone());
@@ -1209,14 +1268,31 @@ impl LegacyHistory {
 }
 impl TraceStore {
     fn view_sessions(&self) -> Vec<Value> {
-        let mut sessions = self.index["sessions"]
+        self.project_sessions(true)
+    }
+    fn project_sessions(&self, include_native_usage: bool) -> Vec<Value> {
+        let mut sessions: Vec<Value> = self.index["sessions"]
             .as_array()
-            .cloned()
-            .unwrap_or_default();
+            .into_iter()
+            .flatten()
+            .map(|session| {
+                Value::Object(
+                    session
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter(|(key, _)| include_native_usage || key.as_str() != "nativeUsage")
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                )
+            })
+            .collect();
         for session in &mut sessions {
             if let Some(costs) = self.legacy_costs.get(text(session, "id")) {
                 for (key, value) in costs.as_object().into_iter().flatten() {
-                    session[key] = value.clone();
+                    if include_native_usage || key != "nativeUsage" {
+                        session[key] = value.clone();
+                    }
                 }
             }
             if let Some(annotation) = self.legacy_annotations.get(text(session, "id")) {
@@ -1230,6 +1306,9 @@ impl TraceStore {
     }
     pub fn state(&self, active: bool) -> Value {
         json!({"theme":self.theme,"language":self.language,"active":active,"rootPath":self.root,"generatedAt":iso(millis()),"sessions":self.view_sessions(),"usageSummaries":self.retained_usage_summaries(),"traces":[],"storage":{"rootPath":self.root,"totalBytes":self.size(),"maxBytes":self.limit}})
+    }
+    fn viewer_state(&self, active: bool) -> Value {
+        json!({"theme":self.theme,"language":self.language,"active":active,"rootPath":self.root,"generatedAt":iso(millis()),"sessions":self.project_sessions(false),"usageSummaries":self.retained_usage_summaries(),"traces":[],"storage":{"rootPath":self.root,"totalBytes":self.size(),"maxBytes":self.limit}})
     }
     pub fn stats(&self) -> Value {
         let now = millis();
@@ -1355,7 +1434,7 @@ impl TraceStore {
     fn page_reader(&self) -> TracePageReader {
         // Capture committed file boundaries while the writer is excluded. Later
         // appends cannot expose half a JSON line to this read-only snapshot.
-        let sessions = self.view_sessions();
+        let sessions = self.project_sessions(false);
         let files = sessions
             .iter()
             .filter_map(|session| {
@@ -1935,7 +2014,7 @@ impl TraceStore {
             .ok_or("缺少 Trace 写入租约")?
             .validate()?;
         self.validate_index()?;
-        let source = serde_json::to_string_pretty(&self.index).map_err(err)?;
+        let source = serde_json::to_string(&self.index).map_err(err)?;
         write_checked(
             &self.root.join("index.json"),
             self.index_source.as_deref().unwrap_or_default(),
@@ -2448,6 +2527,125 @@ impl Drop for ClientBodyGuard {
 #[cfg(test)]
 mod client_evidence_tests {
     use super::*;
+
+    #[test]
+    fn summary_projection_matches_full_cost_usage_and_compaction() {
+        let root =
+            std::env::temp_dir().join(format!("xwx-summary-{}-{}", std::process::id(), millis()));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("summary.jsonl");
+        let prompt = "historical content".repeat(500);
+        let gemini_rule = json!({"modelId":"fixture","input":2,"output":10,"cacheRead":0.1,"cacheWritePolicy":"storage","source":"models.dev"});
+        let ark_rule = json!({"modelId":"deepseek-v4-1-flash-260910","providerId":"volcengine","source":"official","input":2,"output":8,"cacheRead":0.04,"cacheWritePolicy":"storage","cacheStorageScope":"explicit"});
+        let gemini_raw = json!({"promptTokenCount":100,"cachedContentTokenCount":60,"candidatesTokenCount":5,"thoughtsTokenCount":0,"totalTokenCount":105});
+        let mut cases = vec![
+            json!({"request":{"model":"fixture","body":{"input":[{"role":"user","content":prompt}]}},"upstream":{"requestBody":{"contents":[{"parts":[{"text":prompt}]}]}},"usageEvidence":{"upstream":{"protocol":"gemini","raw":gemini_raw}},"costSnapshot":{"version":1,"costComplete":false,"priceRule":gemini_rule}}),
+            json!({"request":{"model":"deepseek-v4-1-flash-260910","body":{"input":[{"role":"user","content":prompt}]}},"upstream":{"requestBody":{"messages":[{"role":"user","content":prompt}],"caching":{"type":"enabled","key":prompt}}},"usageEvidence":{"upstream":{"protocol":"responses","raw":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":60,"cache_write_tokens":0}}}},"costSnapshot":{"version":1,"costComplete":false,"priceRule":ark_rule}}),
+            json!({"request":{"model":"fixture","body":{"messages":[{"role":"user","content":[{"type":"text","text":prompt,"cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}},"usageEvidence":{"upstream":{"protocol":"messages","raw":{"input_tokens":100,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":10}}}}),
+            json!({"request":{"model":"fixture","body":{"input":[{"role":"user","content":prompt},{"role":"user","content":format!("Your task is to create a detailed summary of the conversation so far\n{prompt}")}]}},"sse":{"events":[{"json":{"usage":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}},"padding":prompt}]}}),
+        ];
+        let mut explicit = cases[0].clone();
+        explicit["upstream"]["requestBody"]["cachedContent"] = json!(prompt);
+        cases.push(explicit);
+        for record in cases {
+            let stored = trace_content::encode(&file, &record).unwrap();
+            assert!(stored.get("_traceContent").is_some());
+            let full = display_record(
+                std::slice::from_ref(&gemini_rule),
+                trace_content::decode(&file, stored.clone()).unwrap(),
+            );
+            let partial =
+                display_summary_record(&file, std::slice::from_ref(&gemini_rule), stored).unwrap();
+            for field in ["costSnapshot", "usage", "compact"] {
+                assert_eq!(partial[field], full[field], "{field}");
+            }
+            assert_eq!(trace_row_summary(&partial), trace_row_summary(&full));
+        }
+        trace_content::remove(&file).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn viewer_projection_omits_price_history_and_keeps_internal_stats() {
+        let root = std::env::temp_dir().join(format!(
+            "xwx-compact-state-{}-{}",
+            std::process::id(),
+            millis()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let store = TraceStore::open(root.clone(), u64::MAX, false, &root).unwrap();
+        {
+            let mut store = store.lock().unwrap();
+            store.index["sessions"] = json!([{"id":"fixture","captureClassificationVersion":1,"nativeUsage":[{"tokens":100,"knownCostUsd":0.1,"costComplete":true,"priceRule":{"aliases":["x".repeat(10000)]}}],"usageByModel":{"fixture":{"capturedCost":{"cost":0.1,"complete":true}}}}]);
+            let before = store.stats();
+            let full = store.state(false);
+            let compact = store.viewer_state(false);
+            assert!(compact["sessions"][0].get("nativeUsage").is_none());
+            assert_eq!(
+                compact["sessions"][0]["usageByModel"],
+                full["sessions"][0]["usageByModel"]
+            );
+            assert!(compact.to_string().len() * 5 < full.to_string().len());
+            assert_eq!(before["total"], store.stats()["total"]);
+            assert_eq!(
+                store.index["sessions"][0]["nativeUsage"][0]["knownCostUsd"],
+                0.1
+            );
+        }
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "explicit isolated copy benchmark"]
+    fn summary_copy_benchmark() {
+        use std::io::{BufRead, BufReader};
+        let root =
+            PathBuf::from(std::env::var("XWX_TRACE_BENCH_ROOT").expect("isolated copy directory"));
+        let index: Value =
+            serde_json::from_str(&fs::read_to_string(root.join("index.json")).unwrap()).unwrap();
+        let prices = load_prices(&root);
+        for session in index["sessions"].as_array().unwrap() {
+            let path = root.join(format!("{}.jsonl", text(session, "id")));
+            let mut reader = TracePageReader {
+                root: root.clone(),
+                sessions: vec![session.clone()],
+                price_key: "benchmark".into(),
+                prices: prices.clone(),
+                files: BTreeMap::new(),
+                cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            };
+            let start = std::time::Instant::now();
+            let rows = reader.file_rows(&path).unwrap();
+            let cold = start.elapsed().as_millis();
+            let start = std::time::Instant::now();
+            reader.file_rows(&path).unwrap();
+            let warm = start.elapsed().as_micros();
+            let start = std::time::Instant::now();
+            for (line, summary) in BufReader::new(fs::File::open(&path).unwrap())
+                .lines()
+                .zip(rows.iter())
+            {
+                let full = display_record(
+                    &prices,
+                    trace_content::decode(&path, serde_json::from_str(&line.unwrap()).unwrap())
+                        .unwrap(),
+                );
+                for field in ["costSnapshot", "usage", "compact"] {
+                    assert_eq!(full[field], summary.summary[field], "{field}");
+                }
+            }
+            println!(
+                "{} rows={} partial_ms={} cached_us={} full_ms={}",
+                text(session, "id"),
+                rows.len(),
+                cold,
+                warm,
+                start.elapsed().as_millis()
+            );
+            reader.cache = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        }
+    }
 
     #[test]
     fn legacy_cli_resume_reuses_the_owned_file_and_survives_reopen() {
@@ -3482,6 +3680,18 @@ pub(super) struct Capture {
     pub client_evidence: Option<ClientEvidence>,
 }
 impl Capture {
+    pub fn fail(mut self, status: u16, incoming: &str, message: &str, error_type: &str) {
+        let detail = if incoming == "anthropic-messages" {
+            json!({"type":"error","error":{"type":"api_error","message":message}})
+        } else {
+            json!({"error":{"type":error_type,"message":message}})
+        };
+        self.record["error"] = json!(message);
+        self.record["response"]["statusCode"] = json!(status);
+        self.record["response"]["body"] = detail.clone();
+        self.record["clientRawBody"] = json!(detail.to_string());
+        self.finish(None);
+    }
     pub fn chunk(&mut self, bytes: &[u8]) {
         if self.raw.len() + bytes.len() <= 32 * 1024 * 1024 {
             self.raw.extend_from_slice(bytes);
@@ -3554,8 +3764,7 @@ impl Capture {
             if self.record["response"].get("body").is_none() {
                 self.record["response"]["body"] = v.clone();
             }
-            self.record["usageEvidence"] =
-                json!({"upstream":{"protocol":self.wire,"raw":v["usage"]}});
+            self.record["usageEvidence"] = json!({"upstream":{"protocol":self.wire,"raw":if self.wire=="gemini" {&v["usageMetadata"]} else {&v["usage"]}}});
         }
         let client_protocol = text(&self.record["contextChanges"], "clientProtocol").to_string();
         if ["chat-completions", "gemini"].contains(&client_protocol.as_str()) {
@@ -3600,9 +3809,10 @@ impl Capture {
         if self.overflow {
             self.record["error"] = json!("记录正文超过 32 MB，已截断；网络转发保持完整");
         }
-        if !self.done {
+        if !self.done && self.record["error"].is_null() {
             self.record["error"] = json!("客户端断开或上游流中断，记录为未完成");
-        } else if parsed.is_none()
+        } else if self.record["error"].is_null()
+            && parsed.is_none()
             && self.record["upstream"]["statusCode"]
                 .as_u64()
                 .is_some_and(|status| (200..300).contains(&status))
@@ -3610,9 +3820,10 @@ impl Capture {
             self.record["error"] =
                 json!("上游正文或协议流未完整结束，未将 HTTP 成功视为模型请求成功");
         }
-        if parsed
-            .as_ref()
-            .is_some_and(|v| [json!("failed"), json!("incomplete")].contains(&v["status"]))
+        if self.record["error"].is_null()
+            && parsed
+                .as_ref()
+                .is_some_and(|v| [json!("failed"), json!("incomplete")].contains(&v["status"]))
         {
             self.record["error"] = json!("上游响应未完成");
         }
@@ -3764,7 +3975,27 @@ pub(super) async fn dashboard(State(context): State<DashboardState>, request: Re
             ));
         }
         if path == "/api/state" {
-            return Ok((store.state(store.active).to_string(), "application/json"));
+            let compact = request
+                .uri()
+                .query()
+                .is_some_and(|q| q.split('&').any(|part| part == "compact=1"));
+            return Ok((
+                if compact {
+                    store.viewer_state(store.active)
+                } else {
+                    store.state(store.active)
+                }
+                .to_string(),
+                "application/json",
+            ));
+        }
+        if path == "/api/prices" {
+            // The Viewer embeds the build-time snapshot. Serve the rules this
+            // process actually bills with, including the latest refresh.
+            return Ok((
+                json!({"rules":store.prices}).to_string(),
+                "application/json",
+            ));
         }
         if let Some(id) = path.strip_prefix("/api/session/") {
             if let Some(id) = id.strip_suffix("/reveal") {

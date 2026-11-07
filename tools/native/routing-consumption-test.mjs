@@ -160,8 +160,8 @@ try {
     external.env.ANTHROPIC_AUTH_TOKEN = 'external-newer-key';
     const externalText = JSON.stringify(external);
     await writeFile(configPath, externalText);
-    await assert.rejects(app.rpc('switchClientProvider', { client: 'claude', providerId: official.id }), /外部/);
-    assert.equal(await readFile(configPath, 'utf8'), externalText);
+    await app.rpc('switchClientProvider', { client: 'claude', providerId: official.id });
+    assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), original);
   });
   await test('model-change-active-websocket', async app => {
     const state = await select(app), ws = await open(state, 'model-thread');
@@ -265,7 +265,7 @@ try {
     const first = await post(app, state, 'original session marker');
     const tools = [{ type: 'image_generation', quality: 'low' }, { type: 'namespace', name: 'image_gen', tools: [{ type: 'function', name: 'render', parameters: { type: 'object' } }] }];
     await post(app, state, 'image requested', first.id, 'launch-model', { tools });
-    assert.deepEqual(calls.at(-1).body.tools, tools, 'native GPT image tools must reach the selected upstream');
+    assert.deepEqual(calls.at(-1).body.tools, tools, 'Compatible GPT image tools must reach the selected upstream');
     const denied = await fetch(state.localBaseUrl + '/v1/responses', { method: 'POST', headers: { 'content-type': 'application/json', 'x-codex-thread-id': 'same-thread' }, body: JSON.stringify({ model: 'launch-model', input: 'image denied upstream', tools }) });
     assert.equal(denied.status, 422); assert.match(await denied.text(), /upstream fixture image unavailable/);
     await app.rpc('updateCodexEnhancements',{preserveOfficialLogin:false});
@@ -282,7 +282,7 @@ try {
     await app.rpc('toggleTracing', false);
     assert.equal((await app.rpc('getProviders')).selected.codex, 'second');
     const direct = await readFile(join(root, 'trace-provider-restart-image-chain/codex/config.toml'), 'utf8');
-    assert.ok(!direct.includes(url)); assert.ok(direct.includes(base)); assert.ok(direct.includes('new-model'));
+    assert.ok(!direct.includes(url)); assert.ok(!direct.includes('openai_base_url')); assert.ok(direct.includes('new-model'));
     await assert.rejects(readFile(join(root, 'trace-provider-restart-image-chain/gateway-recovery.json')), { code: 'ENOENT' });
     await assert.rejects(fetch(url + '/v1/responses'), 'listener must be closed');
     await app.stop(); app = startNativeRpc(join(root, 'trace-provider-restart-image-chain'));

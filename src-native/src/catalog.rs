@@ -81,6 +81,23 @@ fn official_deepseek(provider: &Provider) -> bool {
         .and_then(|url| url.host_str().map(str::to_owned))
         .is_some_and(|host| host.eq_ignore_ascii_case("api.deepseek.com"))
 }
+// Codex falls back to "none" when a model has levels but no default. Pick the
+// declared default, else the nearest enabled tier to medium, so a model that
+// cannot disable thinking never receives an unsupported "none".
+fn default_reasoning_level(levels: &Value, declared: Option<&str>) -> Option<String> {
+    let efforts: Vec<&str> = levels
+        .as_array()?
+        .iter()
+        .filter_map(|level| level["effort"].as_str())
+        .collect();
+    if let Some(default) = declared.filter(|default| efforts.contains(default)) {
+        return Some(default.to_owned());
+    }
+    ["medium", "high", "low", "xhigh", "max", "minimal"]
+        .into_iter()
+        .find(|wanted| efforts.contains(wanted))
+        .map(str::to_owned)
+}
 fn codex_reasoning_levels(row: &Value, provider: &Provider) -> Vec<Value> {
     let mut levels: Vec<String> = row["reasoningLevels"]
         .as_array()
@@ -116,6 +133,30 @@ fn codex_reasoning_levels(row: &Value, provider: &Provider) -> Vec<Value> {
             })
         })
         .collect()
+}
+fn gemini_reasoning_controls(row: &Value) -> (Vec<&'static str>, Option<String>) {
+    let model = text(row, "id");
+    let mut levels = super::gemini_outbound::thinking_levels(model).to_vec();
+    // Explicit endpoint restrictions remain authoritative. Reference metadata
+    // cannot expand the bridge's supported controls to unknown model variants.
+    if row["reasoning"] == false && row["capabilitySources"]["reasoning"] != "fallback" {
+        levels.clear();
+    }
+    if row["capabilitySources"]["reasoningLevels"] == "provider" {
+        if let Some(declared) = row["reasoningLevels"].as_array() {
+            levels.retain(|level| declared.iter().any(|value| value == *level));
+        }
+    }
+    let default = row["defaultReasoningLevel"]
+        .as_str()
+        .filter(|default| levels.contains(default))
+        .or_else(|| {
+            super::gemini_outbound::default_thinking_level(model)
+                .filter(|default| levels.contains(default))
+        })
+        .or_else(|| levels.first().copied())
+        .map(str::to_owned);
+    (levels, default)
 }
 pub(super) fn with_service_metadata(mut entry: Value, raw: &Value) -> Value {
     metadata::attach(&mut entry, raw);
@@ -175,7 +216,7 @@ pub(super) fn identity(p: &Provider) -> String {
     )
 }
 fn protocols(row: &Value) -> Vec<Value> {
-    fn parse(value: &Value) -> Vec<Value> {
+    fn parse(value: &Value, relay_endpoint_types: bool) -> Vec<Value> {
         let mut out = vec![];
         for raw in value
             .as_array()
@@ -201,6 +242,8 @@ fn protocols(row: &Value) -> Vec<Value> {
                     "anthropic-messages"
                 }
                 "gemini" | "generate-content" | "generatecontent" => "gemini",
+                // New API style relays list Chat as the plain "openai" endpoint type.
+                "openai" if relay_endpoint_types => "chat-completions",
                 _ => continue,
             };
             let value = json!(name);
@@ -211,7 +254,7 @@ fn protocols(row: &Value) -> Vec<Value> {
         out
     }
     // Native endpoints describe paths served without a relay conversion.
-    let native = parse(&row["native_endpoints"]);
+    let native = parse(&row["native_endpoints"], false);
     if !native.is_empty() {
         return native;
     }
@@ -220,8 +263,9 @@ fn protocols(row: &Value) -> Vec<Value> {
         "protocols",
         "supported_endpoint_types",
         "supported_endpoints",
+        "endpoint_types",
     ] {
-        for value in parse(&row[key]) {
+        for value in parse(&row[key], key == "endpoint_types") {
             if !out.contains(&value) {
                 out.push(value);
             }
@@ -335,6 +379,20 @@ fn enrich(entry: Value, remote: &Value) -> Value {
     enrich_with_capabilities(entry, remote, models)
 }
 
+fn endpoint_clients(kind: &str) -> Value {
+    let mut clients = extension::catalog_clients(kind);
+    if kind == "gemini" {
+        if let Some(values) = clients.as_array_mut() {
+            for client in ["codex", "claude"] {
+                if !values.iter().any(|value| value == client) {
+                    values.push(json!(client));
+                }
+            }
+        }
+    }
+    clients
+}
+
 fn enrich_models(entries: impl IntoIterator<Item = Value>, remote: &Value) -> Vec<Value> {
     let index = model_metadata::ReferenceIndex::new(remote);
     entries
@@ -347,6 +405,11 @@ fn enrich_models(entries: impl IntoIterator<Item = Value>, remote: &Value) -> Ve
 }
 
 fn enrich_with_capabilities(mut entry: Value, remote: &Value, models: Value) -> Value {
+    // Older Gemini-only caches predate the Responses bridge. Upgrade only the
+    // previously assigned client set, never an explicit empty/foreign set.
+    if entry["catalogEndpoints"] == json!(["gemini"]) && entry["clients"] == json!(["excel"]) {
+        entry["clients"] = endpoint_clients("gemini");
+    }
     // Imported model IDs and older caches may predate client membership.
     // Keep explicit memberships, including an intentionally empty list.
     if !entry["clients"].is_array() {
@@ -355,7 +418,7 @@ fn enrich_with_capabilities(mut entry: Value, remote: &Value, models: Value) -> 
             .and_then(|endpoints| endpoints.first())
             .and_then(Value::as_str)
             .unwrap_or("");
-        entry["clients"] = extension::catalog_clients(kind);
+        entry["clients"] = endpoint_clients(kind);
     }
     let id = text(&entry, "id").to_owned();
     let official = official_entry(&id, false).cloned().unwrap_or(Value::Null);
@@ -571,6 +634,20 @@ fn merge(entries: impl IntoIterator<Item = Value>) -> Vec<Value> {
     merged.into_values().collect()
 }
 
+fn find_native_model<'a>(native: &'a Value, id: &str) -> Option<&'a Value> {
+    let rows = native["models"].as_array()?;
+    rows.iter()
+        .find(|row| row["slug"].as_str() == Some(id))
+        .or_else(|| {
+            let bare = id.rsplit('/').next().unwrap_or(id);
+            rows.iter().find(|row| {
+                row["slug"]
+                    .as_str()
+                    .is_some_and(|slug| slug.eq_ignore_ascii_case(bare))
+            })
+        })
+}
+
 pub(super) struct Catalog {
     pub root: PathBuf,
     pub codex_home: PathBuf,
@@ -587,12 +664,25 @@ impl Catalog {
             .and_then(|source| serde_json::from_str::<Value>(&source).ok())
             .unwrap_or(Value::Null);
         for entry in &mut entries {
-            let exact = native["models"]
-                .as_array()
-                .and_then(|rows| rows.iter().find(|row| row["slug"] == entry["id"]));
+            if model_wire(p, Some(entry), "responses") == "gemini" {
+                let (levels, default) = gemini_reasoning_controls(entry);
+                entry["reasoningLevels"] = json!(levels);
+                entry
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("defaultReasoningLevel");
+                if let Some(default) = default {
+                    entry["defaultReasoningLevel"] = json!(default);
+                }
+            }
+            let exact = find_native_model(&native, text(entry, "id"));
             entry["codexContextWindow"] = json!(codex_window(entry, exact));
-            entry["codexCompatibility"] =
-                compatibility::resolve(entry, exact, &entry_wire(p, Some(entry), "responses"));
+            entry["codexCompatibility"] = compatibility::gateway_resolve(
+                entry,
+                exact,
+                &entry_wire(p, Some(entry), "responses"),
+                self.trace_enabled,
+            );
             entry["codexContextWindowSource"] = json!(if entry["recommendedContextWindow"]
                 .as_u64()
                 .is_some_and(|n| n > 0)
@@ -669,6 +759,13 @@ impl Catalog {
             .build()
             .map_err(err)?;
         let endpoints = extension::catalog_endpoints(p).unwrap_or_else(|| {
+            if p.adapter == "gemini" {
+                return vec![(
+                    "gemini",
+                    format!("{}/models", p.base_url.trim_end_matches('/')),
+                    "models",
+                )];
+            }
             vec![(
                 "",
                 format!("{}/models", Pilot::api_root(&p.base_url)),
@@ -676,20 +773,53 @@ impl Catalog {
             )]
         });
         let requests=endpoints.iter().map(|(kind,url,collection)|{let client=&client;async move {
-            let mut request=client.get(url).header("accept","application/json").header("X-Magpie-Prices","1");
-            if !p.bearer_token.is_empty(){request=if p.adapter=="anthropic-messages" {request.header("x-api-key",&p.bearer_token).header("anthropic-version","2023-06-01")}else{request.bearer_auth(&p.bearer_token)};}
+            let base_url = reqwest::Url::parse(url).map_err(|_| "模型目录地址无效".to_string())?;
+            let mut page_url = base_url.clone();
+            let mut seen = std::collections::HashSet::new();
+            let mut result = vec![];
+            let mut total_bytes = 0usize;
+            let mut pages = 0usize;
+            loop {
+            pages += 1;
+            let mut request=client.get(page_url.clone()).header("accept","application/json").header("X-Magpie-Prices","1");
+            if !p.bearer_token.is_empty(){request=if p.adapter=="gemini" {request.header("x-goog-api-key",&p.bearer_token)}else if p.adapter=="anthropic-messages" {request.header("x-api-key",&p.bearer_token).header("anthropic-version","2023-06-01")}else{request.bearer_auth(&p.bearer_token)};}
             let response=request.send().await.map_err(|_|"目录网络请求失败".to_string())?;
             let status=response.status();if !status.is_success(){return Err(format!("{kind} HTTP {}",status.as_u16()));}
             let bytes=response.bytes().await.map_err(err)?;if bytes.len()>8*1024*1024{return Err("模型目录超过 8 MB".into());}
             let body:Value=serde_json::from_slice(&bytes).map_err(|_|"模型目录 JSON 无效".to_string())?;
+            total_bytes += bytes.len();
+            if total_bytes > 8 * 1024 * 1024 { return Err("模型目录分页总量超过 8 MB".into()); }
             let rows=body[*collection].as_array().ok_or("模型目录格式无效")?;
-            let result=rows.iter().filter_map(|r|r["id"].as_str().or_else(||r["name"].as_str()).map(|id| {
-                let id=if *kind=="gemini"{id.trim_start_matches("models/")}else{id};let declared=protocols(r);
+            if result.len() + rows.len() > 10000 { return Err("模型目录超过条目上限".into()); }
+            let page=rows.iter().filter_map(|r|r["id"].as_str().or_else(||r["name"].as_str()).map(|id| {
+                let id=if *kind=="gemini"{id.strip_prefix("models/").unwrap_or(id)}else{id};let declared=protocols(r);
                 let defaults=match *kind {"anthropic"=>json!(["anthropic-messages"]),"gemini"=>json!(["gemini"]),"openai"=>json!(["openai-responses","chat-completions"]),_=>json!([if p.codex_api_format=="responses"{"openai-responses"}else{p.codex_api_format.as_str()}])};
-                let mut entry = json!({"id":id,"vendor":r["owned_by"].as_str().unwrap_or(&p.display_name),"protocols":if declared.is_empty(){defaults}else{json!(declared)},"protocolsDeclared":!declared.is_empty(),"catalogEndpoints":if kind.is_empty(){json!([])}else{json!([kind])},"clients":extension::catalog_clients(kind)});
+                let mut entry = json!({"id":id,"vendor":r["owned_by"].as_str().unwrap_or(&p.display_name),"protocols":if declared.is_empty(){defaults}else{json!(declared)},"protocolsDeclared":!declared.is_empty(),"catalogEndpoints":if kind.is_empty(){json!([])}else{json!([kind])},"clients":endpoint_clients(kind)});
+                if *kind == "gemini" {
+                    // Google lists embedding/image models at the same endpoint.
+                    // An explicit method list must actually offer generation.
+                    if r["supportedGenerationMethods"].as_array().is_some_and(|methods| !methods.iter().any(|method| method == "generateContent" || method == "streamGenerateContent")) {
+                        entry["clients"] = json!([]);
+                    }
+                }
                 metadata::attach(&mut entry,r);
                 entry
-            })).collect::<Vec<_>>();Ok::<_,String>(result)
+            })).collect::<Vec<_>>();
+            result.extend(page);
+            if *kind != "gemini" { break; }
+            let token = match body.get("nextPageToken") {
+                None | Some(Value::Null) => break,
+                Some(Value::String(token)) if token.is_empty() => break,
+                Some(Value::String(token)) if token.len() <= 4096 => token,
+                _ => return Err("模型目录分页标识无效".into()),
+            };
+            if pages >= 16 || !seen.insert(token.clone()) { return Err("模型目录分页未完成，原缓存保留".into()); }
+            // A page token can change only the query of the same trusted endpoint.
+            // It can never introduce a new origin/path or receive copied credentials.
+            page_url = base_url.clone();
+            page_url.query_pairs_mut().append_pair("pageToken", token);
+            }
+            Ok::<_,String>(result)
         }});
         let results = futures_util::future::join_all(requests).await;
         let mut entries = vec![];
@@ -750,24 +880,36 @@ impl Catalog {
         let native = read(&self.codex_home.join("models_cache.json"))?
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .unwrap_or(Value::Null);
-        let models=rows.iter().enumerate().filter(|(_,r)|!metadata::unavailable(r)&&!metadata::non_conversational(r)&&!r["catalogEndpoints"].as_array().is_some_and(|a|a.len()==1&&a[0]=="gemini"))
+        let models=rows.iter().enumerate().filter(|(_,r)|!metadata::unavailable(r)&&!metadata::non_conversational(r)&&r["clients"].as_array().is_some_and(|clients| clients.iter().any(|client| client == "codex")))
         .filter(|(_, r)| trace_enabled || matches!(model_wire(p, Some(r), "responses").as_str(), "responses" | "openai-responses"))
         .map(|(i,r)|{
-            let exact=native["models"].as_array().and_then(|a|a.iter().find(|e|e["slug"]==r["id"]));
+            let exact=find_native_model(&native, text(r, "id"));
             let context=codex_window(r, exact);let vision=if r["capabilitySources"]["vision"]=="fallback"{exact.is_some_and(|e|e["supports_image_detail_original"]==true)}else{r["vision"]==true};
             let mut row=exact.cloned().unwrap_or_else(||json!({"shell_type":"shell_command","base_instructions":"You are a coding agent. Follow the user instructions, use the provided tools carefully, and report the completed result clearly.","apply_patch_tool_type":"freeform","default_verbosity":"medium","truncation_policy":{"mode":"tokens","limit":10000},"experimental_supported_tools":[]}));
             row["slug"]=r["id"].clone();row["display_name"]=r["id"].clone();row["description"]=r["vendor"].clone();row["visibility"]=json!("list");row["supported_in_api"]=json!(true);row["priority"]=json!(i);
-            row["context_window"]=json!(context);row["max_context_window"]=json!(r["contextWindow"].as_u64().unwrap_or(context).max(context));row.as_object_mut().unwrap().remove("auto_compact_token_limit");for (key,value) in compatibility::resolve(r,exact,&entry_wire(p,Some(r),"responses"))["values"].as_object().unwrap() {row[key]=value.clone();}
+            row["context_window"]=json!(context);row["max_context_window"]=json!(r["contextWindow"].as_u64().unwrap_or(context).max(context));row.as_object_mut().unwrap().remove("auto_compact_token_limit");for (key,value) in compatibility::gateway_resolve(r,exact,&entry_wire(p,Some(r),"responses"),trace_enabled)["values"].as_object().unwrap() {row[key]=value.clone();}
             row["input_modalities"]=if vision{json!(["text","image"])}else{json!(["text"])};row["supports_image_detail_original"]=json!(vision);
-            if exact.is_none() || r["reasoningLevels"].is_array() || (r["reasoning"] == false && r["capabilitySources"]["reasoning"] != "fallback") {
+            let gemini = model_wire(p, Some(r), "responses") == "gemini";
+            if gemini {
+                let (levels, _) = gemini_reasoning_controls(r);
+                row["supported_reasoning_levels"] = json!(levels.into_iter().map(|effort| json!({"effort":effort,"description":format!("{effort} reasoning effort")})).collect::<Vec<_>>());
+            } else if exact.is_none() || r["reasoningLevels"].is_array() || (r["reasoning"] == false && r["capabilitySources"]["reasoning"] != "fallback") {
                 row["supported_reasoning_levels"] = json!(codex_reasoning_levels(r, p));
             }
-            let default = r["defaultReasoningLevel"].as_str().or_else(|| exact.and_then(|native| native["default_reasoning_level"].as_str()));
+            let gemini_default = if gemini { gemini_reasoning_controls(r).1 } else { None };
+            let default = if gemini { gemini_default.as_deref() } else { r["defaultReasoningLevel"].as_str().or_else(|| exact.and_then(|native| native["default_reasoning_level"].as_str())) };
             row.as_object_mut().unwrap().remove("default_reasoning_level");
-            if let Some(default) = default.filter(|default| row["supported_reasoning_levels"].as_array().is_some_and(|levels| levels.iter().any(|level| level["effort"] == *default))) {
+            if let Some(default) = default_reasoning_level(&row["supported_reasoning_levels"], default) {
                 row["default_reasoning_level"] = json!(default);
             }
-            if exact.is_none() || r["capabilitySources"]["reasoning"] != "fallback" {
+            if gemini {
+                row["supports_reasoning_summary_parameter"] = json!(false);
+                // Codex 0.144 gates the whole reasoning object on this legacy
+                // field. Enable effort transport without requesting summaries;
+                // Codex 0.155 uses the separate parameter capability above.
+                row["supports_reasoning_summaries"] = json!(!gemini_reasoning_controls(r).0.is_empty());
+                row["default_reasoning_summary"] = json!("none");
+            } else if exact.is_none() || r["capabilitySources"]["reasoning"] != "fallback" {
                 row["supports_reasoning_summary_parameter"]=json!(r["reasoning"]==true);row["default_reasoning_summary"]=json!(if r["reasoning"]==true{"auto"}else{"none"});
             }
             for key in ["comp_hash","max_output_tokens","supports_websockets","availability_nux","multi_agent_version","tool_mode","upgrade","use_responses_lite"] {row.as_object_mut().unwrap().remove(key);}
@@ -927,7 +1069,7 @@ impl Pilot {
         // user's selected service/model remains in the application registry.
         if !self.active() {
             if self.settings.selected["codex"] == current.id {
-                self.write_direct(false)?;
+                self.refresh_codex_direct()?;
             }
             if self.settings.selected["claude"] == current.id {
                 self.write_claude_direct(false)?;
@@ -991,11 +1133,28 @@ fn cached_entry(root: &Path, p: &Provider, model: &str) -> Option<Value> {
 }
 
 pub(super) fn output_limit(root: &Path, p: &Provider, model: &str) -> Option<u64> {
-    let entry = cached_entry(root, p, model)?;
-    if !["codex", "models.dev"].contains(&entry["capabilitySources"]["maxOutputTokens"].as_str()?) {
-        return None;
+    // Read the current reference first: a provider catalog can still contain
+    // yesterday's limit while metadata has already refreshed.
+    if let Ok(remote) = model_metadata::cached_capabilities(root) {
+        if let Some(limit) = model_metadata::resolve(&remote, "modelsDev", model)["maxOutputTokens"]
+            .as_u64()
+            .filter(|limit| *limit > 0)
+        {
+            return Some(limit);
+        }
     }
-    entry["maxOutputTokens"].as_u64().filter(|limit| *limit > 0)
+    if let Some(entry) = cached_entry(root, p, model) {
+        if ["codex", "models.dev"].contains(
+            &entry["capabilitySources"]["maxOutputTokens"]
+                .as_str()
+                .unwrap_or(""),
+        ) {
+            if let Some(limit) = entry["maxOutputTokens"].as_u64().filter(|limit| *limit > 0) {
+                return Some(limit);
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn wire(root: &Path, p: &Provider, model: Option<&str>, incoming: &str) -> String {
@@ -1020,6 +1179,8 @@ pub(super) fn preferred_wire(protocols: &Value, incoming: &str) -> Option<&'stat
         Some("anthropic-messages")
     } else if supported("chat-completions") {
         Some("chat-completions")
+    } else if supported("gemini") {
+        Some("gemini")
     } else {
         None
     }
@@ -1033,6 +1194,9 @@ fn entry_wire(p: &Provider, entry: Option<&Value>, incoming: &str) -> String {
     };
     if let Some(e) = entry {
         if e["protocolsDeclared"] != true {
+            if e["catalogEndpoints"] == json!(["gemini"]) {
+                return "gemini".into();
+            }
             if e["catalogEndpoints"].as_array().is_some_and(|a| {
                 !a.is_empty()
                     && !a.iter().any(|v| v == "openai")
@@ -1064,6 +1228,45 @@ fn model_wire(p: &Provider, entry: Option<&Value>, incoming: &str) -> String {
 #[cfg(test)]
 mod client_contract_tests {
     use super::*;
+    #[test]
+    fn relay_endpoint_types_declare_chat_only_models() {
+        assert_eq!(
+            protocols(&json!({"endpoint_types":["openai"]})),
+            [json!("chat-completions")]
+        );
+        assert_eq!(
+            protocols(&json!({"endpoint_types":["openai","openai_responses","anthropic"]})),
+            [
+                json!("chat-completions"),
+                json!("openai-responses"),
+                json!("anthropic-messages")
+            ]
+        );
+        assert!(protocols(&json!({"endpoint_types":["openai_embeddings"]})).is_empty());
+    }
+    #[test]
+    fn reasoning_default_prefers_declared_then_nearest_enabled_tier() {
+        let levels = |efforts: &[&str]| {
+            json!(efforts
+                .iter()
+                .map(|effort| json!({"effort":effort}))
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(
+            default_reasoning_level(&levels(&["low", "high", "max"]), None).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            default_reasoning_level(&levels(&["none", "low", "medium"]), None).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            default_reasoning_level(&levels(&["low", "high"]), Some("low")).as_deref(),
+            Some("low")
+        );
+        assert_eq!(default_reasoning_level(&levels(&["none"]), None), None);
+        assert_eq!(default_reasoning_level(&levels(&[]), None), None);
+    }
     #[test]
     fn official_index_preserves_first_exact_and_canonical_records() {
         let rows = official_protocol_registry().as_array().unwrap();
@@ -1156,6 +1359,272 @@ mod client_contract_tests {
         }
         assert_eq!(preferred_wire(&json!([]), "responses"), None);
         assert_eq!(preferred_wire(&json!(["unknown"]), "responses"), None);
+    }
+    #[test]
+    fn gemini_membership_merges_endpoints_and_upgrades_only_owned_old_membership() {
+        for reverse in [false, true] {
+            let mut entries = vec![
+                json!({"id":"same-model","protocols":["gemini"],"catalogEndpoints":["gemini"],"clients":["excel"]}),
+                json!({"id":"same-model","protocols":["openai-responses"],"catalogEndpoints":["openai"],"clients":["codex","claude"]}),
+            ];
+            if reverse {
+                entries.reverse();
+            }
+            let rows = merge(entries);
+            assert_eq!(rows.len(), 1);
+            for client in ["codex", "claude", "excel"] {
+                assert!(rows[0]["clients"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(client)));
+            }
+        }
+        let legacy = enrich(
+            json!({"id":"old","protocols":["gemini"],"catalogEndpoints":["gemini"],"clients":["excel"]}),
+            &Value::Null,
+        );
+        for client in ["codex", "claude"] {
+            assert!(legacy["clients"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(client)));
+        }
+        let excluded = enrich(
+            json!({"id":"old","protocols":["gemini"],"catalogEndpoints":["gemini"],"clients":[]}),
+            &Value::Null,
+        );
+        assert_eq!(excluded["clients"], json!([]));
+        assert_eq!(
+            entry_wire(&Provider::default(), Some(&legacy), "responses"),
+            "gemini"
+        );
+    }
+    #[test]
+    fn gemini_effort_catalog_matches_model_controls_and_preserves_other_protocols() {
+        let p = Provider {
+            adapter: "auto".into(),
+            ..Provider::default()
+        };
+        let root = std::env::temp_dir().join(format!(
+            "xwx-effort-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let catalog = Catalog {
+            root: root.clone(),
+            codex_home: home.clone(),
+            imported: Value::Null,
+            selected: String::new(),
+            trace_enabled: true,
+            defer_publication: false,
+        };
+        let mut rows = vec![
+            json!({"id":"gemini-3.1-pro-preview","protocols":["gemini"],"clients":["codex"],"reasoning":true}),
+            json!({"id":"gemini-4-argon","protocols":["gemini"],"clients":["codex"],"reasoning":true,"reasoningLevels":["none","medium","high","max"],"defaultReasoningLevel":"none"}),
+            json!({"id":"gemini-unknown","protocols":["gemini"],"clients":["codex"],"reasoning":true,"reasoningLevels":["high"]}),
+            json!({"id":"gpt-fixture","protocols":["openai-responses"],"clients":["codex"],"reasoning":true,"reasoningLevels":["low","high"],"defaultReasoningLevel":"high"}),
+            json!({"id":"claude-fixture","protocols":["anthropic-messages"],"clients":["codex"],"reasoning":true,"reasoningLevels":["low","medium","high","max"],"defaultReasoningLevel":"max"}),
+        ];
+        for row in &mut rows {
+            row["protocolsDeclared"] = json!(true);
+        }
+        for _ in 0..2 {
+            let rows = catalog.client_defaults(&p, rows.clone());
+            assert_eq!(rows[0]["reasoningLevels"], json!(["low", "medium", "high"]));
+            assert_eq!(rows[1]["reasoningLevels"], json!(["low", "medium", "high"]));
+            assert_eq!(rows[2]["reasoningLevels"], json!([]));
+            catalog.publish_codex_catalog(&p, &rows, true).unwrap();
+            let value: Value = serde_json::from_str(
+                &std::fs::read_to_string(home.join(crate::edition::config::CATALOG_FILE)).unwrap(),
+            )
+            .unwrap();
+            for (index, expected) in [
+                (0, json!(["low", "medium", "high"])),
+                (1, json!(["low", "medium", "high"])),
+                (2, json!([])),
+                (3, json!(["low", "high"])),
+                (4, json!(["low", "medium", "high", "max"])),
+            ] {
+                let published = &value["models"][index];
+                let levels = published["supported_reasoning_levels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v["effort"].clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(json!(levels), expected);
+            }
+            assert_eq!(value["models"][0]["default_reasoning_level"], "high");
+            assert_eq!(value["models"][1]["default_reasoning_level"], "medium");
+            assert_eq!(value["models"][0]["supports_reasoning_summaries"], true);
+            assert_eq!(
+                value["models"][0]["supports_reasoning_summary_parameter"],
+                false
+            );
+            assert_eq!(value["models"][0]["default_reasoning_summary"], "none");
+            assert_eq!(value["models"][3]["default_reasoning_level"], "high");
+            assert_eq!(value["models"][4]["default_reasoning_level"], "max");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn gemini_effort_endpoint_restrictions_and_defaults_remain_authoritative() {
+        for (declared, expected, default) in [
+            (json!([]), json!([]), None),
+            (json!(["high"]), json!(["high"]), Some("high")),
+            (json!(["none", "low", "max"]), json!(["low"]), Some("low")),
+        ] {
+            let row = json!({"id":"gemini-4-argon","reasoning":true,"reasoningLevels":declared,"defaultReasoningLevel":"none","capabilitySources":{"reasoningLevels":"provider"}});
+            let (levels, selected) = gemini_reasoning_controls(&row);
+            assert_eq!(json!(levels), expected);
+            assert_eq!(selected.as_deref(), default);
+        }
+        assert!(gemini_reasoning_controls(&json!({"id":"gemini-4-argon","reasoning":false,"capabilitySources":{"reasoning":"provider"}})).0.is_empty());
+        assert_eq!(gemini_reasoning_controls(&json!({"id":"gemini-4-argon","reasoning":false,"capabilitySources":{"reasoning":"fallback"}})).0, ["low","medium","high"]);
+    }
+    #[test]
+    fn gemini_publication_requires_gateway_and_does_not_advertise_effort_controls() {
+        let root = std::env::temp_dir().join(format!(
+            "xwx-gemini-catalog-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let catalog = Catalog {
+            root: root.clone(),
+            codex_home: home.clone(),
+            imported: Value::Null,
+            selected: String::new(),
+            trace_enabled: false,
+            defer_publication: false,
+        };
+        let p = Provider {
+            id: "fixture".into(),
+            adapter: "auto".into(),
+            codex_api_format: "responses".into(),
+            ..Provider::default()
+        };
+        let rows = vec![
+            json!({"id":"gemini-native-fixture","protocols":["gemini"],"protocolsDeclared":true,"catalogEndpoints":["gemini"],"clients":["codex","claude"],"reasoning":true,"reasoningLevels":["medium","high"],"defaultReasoningLevel":"medium"}),
+            json!({"id":"native-responses-fixture","protocols":["openai-responses"],"protocolsDeclared":true,"clients":["codex"]}),
+            json!({"id":"excluded","protocols":["gemini"],"protocolsDeclared":true,"clients":[]}),
+        ];
+        let path = home.join(crate::edition::config::CATALOG_FILE);
+        let native_cache = home.join("models_cache.json");
+        std::fs::write(&native_cache, json!({"models":[{"slug":"gemini-native-fixture","supports_reasoning_summaries":true,"supports_reasoning_summary_parameter":true,"supported_reasoning_levels":[{"effort":"high"}],"default_reasoning_level":"high"}]}).to_string()).unwrap();
+        for trace in [false, true, false] {
+            catalog.publish_codex_catalog(&p, &rows, trace).unwrap();
+            let value: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let models = value["models"].as_array().unwrap();
+            assert_eq!(models.len(), if trace { 2 } else { 1 });
+            assert!(models
+                .iter()
+                .any(|row| row["slug"] == "native-responses-fixture"));
+            if trace {
+                let gemini = models
+                    .iter()
+                    .find(|row| row["slug"] == "gemini-native-fixture")
+                    .unwrap();
+                assert_eq!(gemini["supported_reasoning_levels"], json!([]));
+                assert!(gemini.get("default_reasoning_level").is_none());
+                assert_eq!(gemini["supports_reasoning_summary_parameter"], false);
+                assert_eq!(gemini["supports_reasoning_summaries"], false);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(native_cache).unwrap();
+        std::fs::remove_dir(home).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+    #[tokio::test]
+    async fn gemini_catalog_reads_native_pages_without_leaking_bearer_credentials() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed = requests.clone();
+        let app = axum::Router::new().route("/proxy/v1beta/models", axum::routing::get(move |uri:axum::http::Uri, headers:axum::http::HeaderMap| {
+            let observed = observed.clone();
+            async move {
+                assert_eq!(headers.get("x-goog-api-key").unwrap(), "synthetic-gemini-only");
+                assert!(headers.get("authorization").is_none());
+                let page = observed.fetch_add(1, Ordering::SeqCst);
+                let body = if page == 0 {
+                    assert!(uri.query().is_none());
+                    json!({"models":[
+                        {"name":"models/first-fixture","supportedGenerationMethods":["generateContent"]},
+                        {"name":"models/embedding-fixture","supportedGenerationMethods":["embedContent"]}
+                    ],"nextPageToken":"next/one?"})
+                } else {
+                    assert_eq!(uri.query(), Some("pageToken=next%2Fone%3F"));
+                    json!({"models":[{"name":"models/second-fixture","supportedGenerationMethods":["generateContent","streamGenerateContent"]}]})
+                };
+                Response::builder().header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let root = std::env::temp_dir().join(format!(
+            "xwx-gemini-directory-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let catalog = Catalog {
+            root: root.clone(),
+            codex_home: root.join("codex"),
+            imported: Value::Null,
+            selected: String::new(),
+            trace_enabled: false,
+            defer_publication: false,
+        };
+        let p = Provider {
+            id: "native-directory-fixture".into(),
+            base_url: format!("http://{addr}/proxy/v1beta"),
+            bearer_token: "synthetic-gemini-only".into(),
+            adapter: "gemini".into(),
+            codex_api_format: "gemini".into(),
+            ..Provider::default()
+        };
+        let result = catalog.connection_catalog(&p, true).await;
+        server.abort();
+        let entries = result.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let rows = entries.as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for id in ["first-fixture", "second-fixture"] {
+            let row = rows.iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(row["protocols"], json!(["gemini"]));
+            for client in ["codex", "claude"] {
+                assert!(row["clients"].as_array().unwrap().contains(&json!(client)));
+            }
+            assert_eq!(row["reasoningLevels"], json!([]));
+        }
+        assert_eq!(
+            rows.iter()
+                .find(|row| row["id"] == "embedding-fixture")
+                .unwrap()["clients"],
+            json!([])
+        );
+        std::fs::remove_file(catalog.cache_path(&p)).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
     #[test]
     fn instruction_templates_survive_client_publication() {
@@ -1583,6 +2052,26 @@ mod client_contract_tests {
                 ..provider.clone()
             };
             assert_eq!(output_limit(&root, &changed, "model"), None);
+        }
+        // A relay catalog without a limit falls back to the bundled reference
+        // limit for a known model, and stays unknown for an unknown one.
+        write(
+            &file,
+            &json!({"connectionId":identity(&provider),"entries":[{"id":"claude-opus-4-6"}]})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(output_limit(&root, &provider, "claude-opus-4-6").is_some_and(|n| n > 8192));
+        assert_eq!(
+            output_limit(&root, &provider, "gemini-4-argon"),
+            Some(65536)
+        );
+        assert_eq!(output_limit(&root, &provider, "unknown-relay-model"), None);
+        write(&file, &json!({"connectionId":identity(&provider),"entries":[{"id":"fresh-budget","maxOutputTokens":8192,"capabilitySources":{"maxOutputTokens":"models.dev"}}]}).to_string()).unwrap();
+        let reference = root.join("model-capabilities-cache.json");
+        for limit in [32768, 65536] {
+            write(&reference, &json!({"version":1,"modelsDev":[{"modelId":"fresh-budget","canonicalModelId":"fixture/fresh-budget","capability":{"maxOutputTokens":limit}}]}).to_string()).unwrap();
+            assert_eq!(output_limit(&root, &provider, "fresh-budget"), Some(limit));
         }
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -577,6 +577,14 @@ fn cc_entry(
     )
 }
 fn read_cc(path: &Path) -> Result<Vec<ImportItem>> {
+    struct TempDir(Option<PathBuf>);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if let Some(dir) = &self.0 {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
     let mut out = vec![];
     if path
         .extension()
@@ -589,18 +597,61 @@ fn read_cc(path: &Path) -> Result<Vec<ImportItem>> {
         {
             return Err("CC Switch 数据库超过 128 MB 上限".into());
         }
-        let db = Connection::open_with_flags(
+        let mut temp_guard = TempDir(None);
+        let mut db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|_| "无法只读打开 CC Switch 数据库")?;
         db.busy_timeout(Duration::from_secs(1)).map_err(err)?;
-        db.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
-            .map_err(|failure| {
-                if failure.sqlite_error().is_some_and(|code| code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK) {
-                    "CC Switch 数据库有未完成的事务，请先打开 CC Switch 完成恢复后重新检测；原库未修改".to_owned()
-                } else { "CC Switch 数据库暂不可读，请关闭占用后重新检测；原库未修改".to_owned() }
-            })?;
+        if let Err(failure) = db.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+        {
+            if failure
+                .sqlite_error()
+                .is_some_and(|code| code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
+            {
+                let dir = std::env::temp_dir().join(format!(
+                    "xwx-cc-import-{}-{}",
+                    std::process::id(),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ));
+                fs::create_dir_all(&dir).map_err(err)?;
+                temp_guard.0 = Some(dir.clone());
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("cc-switch.db");
+                let temp_db = dir.join(name);
+                fs::copy(path, &temp_db).map_err(|_| {
+                    "CC Switch 数据库有未完成的事务，请先打开 CC Switch 完成恢复后重新检测"
+                })?;
+                for suffix in ["-journal", "-wal"] {
+                    let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
+                    if sidecar.is_file() {
+                        let _ = fs::copy(&sidecar, dir.join(format!("{name}{suffix}")));
+                    }
+                }
+                db = Connection::open_with_flags(
+                    &temp_db,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(|_| {
+                    "CC Switch 数据库有未完成的事务，请先打开 CC Switch 完成恢复后重新检测"
+                })?;
+                db.busy_timeout(Duration::from_secs(1)).map_err(err)?;
+                db.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+                    .map_err(|_| {
+                        "CC Switch 数据库有未完成的事务，请先打开 CC Switch 完成恢复后重新检测"
+                            .to_owned()
+                    })?;
+                let _ = db.execute_batch("PRAGMA query_only = ON;");
+            } else {
+                return Err("CC Switch 数据库暂不可读，请关闭占用后重新检测".into());
+            }
+        }
         let transaction = db
             .unchecked_transaction()
             .map_err(|_| "CC Switch 数据库暂不可读")?;
@@ -853,6 +904,22 @@ fn read_client(path: &Path, source: &str, isolated_root: Option<&Path>) -> Resul
         if !settings.is_object() {
             return Err("Claude 配置格式不受支持，原文件已保留".into());
         }
+        let env = &settings["env"];
+        let base_url = field(env, &["ANTHROPIC_BASE_URL"]);
+        let token = field(env, &["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]);
+        let cloud_auth = [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ]
+        .iter()
+        .any(|k| env[*k] == "1" || env[*k] == true);
+        if base_url.contains("/_xwx/")
+            || token == "xwx-local-gateway"
+            || (base_url.is_empty() && token.is_empty() && !cloud_auth)
+        {
+            return Ok(vec![]);
+        }
         let raw = json!({"source":source,"settings":settings});
         return Ok(vec![cc_entry(
             "claude",
@@ -1066,7 +1133,8 @@ fn read_additional_client(path: &Path, source: &str) -> Result<Vec<ImportItem>> 
                 }
             }
         }
-        _ => out.push(skipped(source, &value, "原生 Gemini 协议暂不支持导入")),
+        "gemini-cli" => out.push(skipped(source, &value, "原生 Gemini 协议暂不支持导入")),
+        _ => {}
     }
     Ok(out)
 }
@@ -1236,18 +1304,24 @@ impl Pilot {
         ];
         // Reuse exactly the paths used by model setup and recovery, including
         // each client's directory overrides and JSONC preference.
-        for id in client_wiring::CLIENTS
-            .iter()
-            .filter(|id| client_wiring::automatic_client(id))
-        {
+        for id in [
+            "opencode",
+            "mimo-code",
+            "pi",
+            "crush",
+            "droid",
+            "codebuddy-code",
+            "workbuddy",
+            "qwen-code",
+        ] {
             for path in self.wiring_paths(id)?.into_iter().filter(|path| {
                 path.extension()
                     .is_some_and(|ext| ext == "json" || ext == "jsonc")
-                    && !(["pi", "codebuddy-code"].contains(id)
+                    && !(["pi", "codebuddy-code"].contains(&id)
                         && path.file_name().is_some_and(|name| name == "settings.json"))
             }) {
                 specs.push(SourceSpec {
-                    source: (*id).into(),
+                    source: id.into(),
                     path: path.to_string_lossy().into(),
                 });
             }
@@ -1348,7 +1422,7 @@ impl Pilot {
                     "cc-switch" => "CC Switch",
                     "claude" => "Claude",
                     "xwx-deck" => "旧版 XwX Deck",
-                    "codex" | "codex-auth" => "ChatGPT / Codex",
+                    "codex" | "codex-auth" => "ChatGPT",
                     "opencode" => "OpenCode",
                     "mimo-code" => "MiMo Code",
                     "pi" => "Pi",

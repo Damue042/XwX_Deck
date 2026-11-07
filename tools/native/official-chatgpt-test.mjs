@@ -93,15 +93,19 @@ try {
   assert.match((await reading).error, /登录已变化/); await writeFile(authPath, originalAuth); mode = 'ok';
   pass('network read leaves state responsive and rejects a late result after the official login changes');
   await rpc('switchClientProvider', { client: 'codex', providerId: null });
+  // Canonical official selection removes stale URLs; restore this isolated endpoint for network fixtures.
+  await writeFile(join(root, 'codex/config.toml'), config);
   const catalog = await rpc('fetchModels', { expectedProviderId: null, refresh: true }); assert.ok(catalog.some(row => row.id === 'model-b'));
   await rpc('updateCodexConfig', { expectedProviderId: null, officialModel: 'model-b', modelContextWindow: 64000 });
   assert.match(await readFile(join(root, 'codex/config.toml'), 'utf8'), /model = "model-b"/);
-  const state = await rpc('toggleTracing', true);
   for (const model of ['model-a', 'model-b']) {
     const saved = await rpc('updateCodexConfig', { expectedProviderId: null, officialModel: model, modelContextWindow: null });
     assert.equal(saved.officialModel, model);
+    await writeFile(join(root, 'codex/config.toml'), config.replace('model-a', model));
+    const state = await rpc('toggleTracing', true);
     const response = await fetch(state.localBaseUrl + '/v1/responses', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: saved.officialModel, input: 'What is 2 + 2?', stream: true, store: false }) });
     assert.equal(response.status, 200); assert.match(await response.text(), /response.completed/);
+    await rpc('toggleTracing', false);
   }
   await rpc('toggleTracing', false); assert.deepEqual(models, ['model-a', 'model-b']);
   assert.equal(await readFile(authPath, 'utf8'), originalAuth);

@@ -145,10 +145,10 @@ export function SettingsPage({ active }: Props): React.ReactElement {
       }
       if (limitValue === runtime?.traceWarningGB && !runtime?.traceStorageNotice) return;
       await saveStorage({ limitGB: limitValue });
-      await bridge.refreshStats();
     } finally {
       limitCommitPending.current = false;
     }
+    await bridge.refreshStats();
   }, [bridge.refreshStats, limitValid, limitValue, runtime?.traceWarningGB, runtime?.traceStorageNotice, saveStorage, storageLimitGB]);
 
   const toggleUsageOnly = React.useCallback(async () => {
@@ -169,10 +169,10 @@ export function SettingsPage({ active }: Props): React.ReactElement {
         if (!proceed.confirmed) return;
         await saveStorage({ usageOnly: true, ...(proceed.checked ? { clearDetails: true } : {}) });
       }
-      await bridge.refreshStats();
     } finally {
       limitCommitPending.current = false;
     }
+    await bridge.refreshStats();
   }, [savingStorage, usageOnly, storageLimitGB, saveStorage, confirmChecked, bridge.refreshStats]);
 
   const limitControl = editingLimit ? (
@@ -225,17 +225,9 @@ export function SettingsPage({ active }: Props): React.ReactElement {
     />
   );
   const changeDir = React.useCallback(async (kind: 'trace' | 'logs') => {
-    let resumeTrace = false;
     try {
       const selected = await bridge.api.chooseDirectory({ kind });
       if (!selected) return;
-      if (kind === 'trace' && (runtime?.tracingEnabled || runtime?.backgroundGatewayActive)) {
-        if (!await confirm({ title: t('暂停 Trace 并更改目录？'),
-          body: t('Deck 会自动暂停转发并更改目录，完成后恢复原来的 Trace 开关。进行中的请求可能中断。'),
-          confirmText: t('暂停并更改'), cancelText: t('取消') })) return;
-        await bridge.api.toggleTracing(false, true);
-        resumeTrace = runtime.tracingEnabled;
-      }
       const next = await bridge.api.updateTraceDirectories(
         kind === 'trace'
           ? { traceRoot: selected }
@@ -251,17 +243,8 @@ export function SettingsPage({ active }: Props): React.ReactElement {
       );
     } catch (error) {
       showErrorToast(t('修改目录失败'), error);
-    } finally {
-      if (resumeTrace) {
-        try {
-          const restored = await bridge.api.toggleTracing(true);
-          setRuntime(restored); bridge.patch({ runtime: restored });
-        } catch (error) {
-          showErrorToast(t('目录操作已结束，重新开启 Trace 未完成'), error);
-        }
-      }
     }
-  }, [bridge.api, bridge.patch, confirm, runtime?.tracingEnabled, runtime?.backgroundGatewayActive]);
+  }, [bridge.api, bridge.patch]);
 
   const saveStartup = React.useCallback(async (enabled: boolean) => {
     if (busyStartup) return;

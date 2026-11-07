@@ -18,6 +18,7 @@ const checks=[];const errors=[];
 try {
   const page=await browser.newPage();
   page.on('pageerror',error=>errors.push(String(error)));
+  page.on('console',msg=>{if(msg.type()==='error')errors.push(msg.text())});
   await page.route('http://127.0.0.1/**',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:html}));
   await page.goto('http://127.0.0.1/');
   for(const width of [780,1040,1440]) for(const language of ['zh-CN','en']) {
@@ -31,6 +32,10 @@ try {
       return {headersSingleLine:[...wrap.querySelectorAll('th[data-col]')].filter(cell=>getComputedStyle(cell).display!=='none').every(cell=>getComputedStyle(cell).whiteSpace==='nowrap'&&cell.scrollWidth<=cell.clientWidth),fits:wrap.scrollWidth<=wrap.clientWidth+2,singleLine:rows.every(row=>row.getBoundingClientRect().height<=50&&row.querySelector('.dash-first-line').getBoundingClientRect().height<=20&&row.querySelector('.dash-time').children.length===1),numericComplete:[...wrap.querySelectorAll('td[data-col="tokens"],td[data-col="cost"],td[data-col="requests"]')].every(cell=>cell.scrollWidth<=cell.clientWidth),noLive:!wrap.innerText.includes('LIVE')&&!wrap.querySelector('.dash-first-meta'),errors:wrap.querySelectorAll('.dash-status.err').length,titleClips:rows.every(row=>row.querySelector('.dash-first-title').scrollWidth>row.querySelector('.dash-first-title').clientWidth),modelNoWrap:[...wrap.querySelectorAll('.dash-model')].every(cell=>getComputedStyle(cell).whiteSpace==='nowrap'&&cell.title.length>100)};
     });
     assert.deepEqual(layout,{headersSingleLine:true,fits:true,singleLine:true,numericComplete:true,noLive:true,errors:1,titleClips:true,modelNoWrap:true},`${width}px ${language}`);
+    if(width===1040){
+      const widths=await page.evaluate(()=>Object.fromEntries(['first','model'].map(id=>[id,Math.round(document.querySelector('th[data-col="'+id+'"]').getBoundingClientRect().width)])));
+      assert.deepEqual(widths,{first:208,model:96},'Default desktop budget goes to the session before the model');
+    }
     checks.push(`TR08: single line, full numbers, title/model truncation, no LIVE and inline error at ${width}px ${language}`);
     await page.locator('[data-toggle-matrix]').click();
     assert.equal(await page.locator('.dash-hero-num').textContent(),'$0.024');
@@ -45,6 +50,46 @@ try {
     checks.push(`CO03: normal known fees, no top warning or fallback badge, and actual filter/fee-toggle interaction at ${width}px ${language}`);
 
   }
+  // Use the actual pointer resizer, saved storage, reload and reset controls.
+  await page.setViewportSize({width:1040,height:900});
+  await page.evaluate(()=>{applyViewerPreferences({language:'zh-CN'});state.dashSourceFilter='all';gotoDashboard()});
+  await page.locator('.dash-table tbody tr').first().waitFor();
+  const columnWidth=async id=>page.locator('th[data-col="'+id+'"]').evaluate(cell=>Math.round(cell.getBoundingClientRect().width));
+  const handle=page.locator('[data-col-resize="model"]');const box=await handle.boundingBox();
+  await page.mouse.move(box.x+box.width/2,box.y+box.height/2);await page.mouse.down();await page.mouse.move(box.x+box.width/2+144,box.y+box.height/2,{steps:6});await page.mouse.up();
+  assert.equal(await columnWidth('model'),240,'Dragged model width is not automatically shrunk');
+  const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem(DASH_COL_STORAGE_KEY)));assert.deepEqual(saved,{model:240});
+  await page.reload();await page.locator('.dash-table tbody tr').first().waitFor();await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.equal(await columnWidth('model'),240,'Reload preserves the deliberate resized width');
+  await page.locator('[data-col-resize="model"]').dblclick();
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem(DASH_COL_STORAGE_KEY))),{});
+  assert.equal(await columnWidth('model'),96,'Reset returns the model to the new responsive default');assert.equal(await columnWidth('first'),208);
+  checks.push('TR08: actual pointer resize persists across reload; double-click resets only that override to the responsive default');
+  await page.evaluate(()=>localStorage.setItem(DASH_COL_STORAGE_KEY,JSON.stringify({first:280,model:240})));
+  await page.reload();await page.locator('.dash-table tbody tr').first().waitFor();await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.equal(await columnWidth('first'),280);assert.equal(await columnWidth('model'),240);
+  const preserved=await page.evaluate(()=>JSON.parse(localStorage.getItem(DASH_COL_STORAGE_KEY)));assert.deepEqual(preserved,{first:280,model:240});
+  await page.locator('[data-col-resize="model"]').dblclick();assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem(DASH_COL_STORAGE_KEY))),{first:280});assert.equal(await columnWidth('first'),280);
+  checks.push('TR08: explicit session and model overrides both survive fitting; resetting one keeps the other unchanged');
+  // Old manual widths below the new automatic title budget must not migrate.
+  // A viewport just above the compact breakpoint avoids unrelated slack expansion.
+  await page.setViewportSize({width:992,height:900});
+  await page.evaluate(()=>localStorage.setItem(DASH_COL_STORAGE_KEY,JSON.stringify({first:140})));
+  await page.reload();await page.locator('.dash-table tbody tr').first().waitFor();await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.equal(await columnWidth('first'),140);assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem(DASH_COL_STORAGE_KEY))),{first:140});
+  const oldModelWidth=await columnWidth('model'),oldHandle=await page.locator('[data-col-resize="model"]').boundingBox();
+  await page.mouse.move(oldHandle.x+oldHandle.width/2,oldHandle.y+oldHandle.height/2);await page.mouse.down();await page.mouse.move(oldHandle.x+oldHandle.width/2+240-oldModelWidth,oldHandle.y+oldHandle.height/2,{steps:6});await page.mouse.up();
+  assert.equal(await columnWidth('first'),140);assert.equal(await columnWidth('model'),240);
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem(DASH_COL_STORAGE_KEY))),{first:140,model:240});
+  await page.reload();await page.locator('.dash-table tbody tr').first().waitFor();await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.equal(await columnWidth('first'),140);assert.equal(await columnWidth('model'),240);
+  await page.locator('[data-col-resize="model"]').dblclick();await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.equal(await columnWidth('first'),140);assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem(DASH_COL_STORAGE_KEY))),{first:140});
+  checks.push('TR08: old manual 140px session width survives load, another column resize, saved reload and the other-column reset without migrating to 160px');
+  await page.setViewportSize({width:1040,height:900});
+  await page.evaluate(()=>localStorage.removeItem(DASH_COL_STORAGE_KEY));await page.reload();await page.locator('.dash-table tbody tr').first().waitFor();
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   if(process.env.XWX_DASHBOARD_TEST_SCREENSHOT) await page.screenshot({path:process.env.XWX_DASHBOARD_TEST_SCREENSHOT});
   assert.deepEqual(errors,[]);
   const report={passed:true,checks,errors,scope:'Production Viewer HTML, synthetic session summaries, Chromium; native WebKit and physical OS actions are separate'};

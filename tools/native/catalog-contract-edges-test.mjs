@@ -33,7 +33,7 @@ async function turn(beforeFinish){const accepted=new Promise(resolve=>received=r
 try{
  await app.rpc('saveProvider',provider);await app.rpc('switchClientProvider',{client:'codex',providerId:provider.id});await writeFile(join(root,'model-capabilities-cache.json'),JSON.stringify({version:1,modelsDev:rows().filter(row=>row.id!=='contract-model').map(row=>({modelId:row.id,canonicalModelId:'owner/'+row.id,capability:{reasoning:true,levels:row.supported_reasoning_levels.map(level=>level.effort),defaultLevel:row.default_reasoning_level}}))}));await models();
  const menu=JSON.parse(await readFile(join(root,'codex/xwx-deck-model-catalog.json'),'utf8')).models;
- for(const id of ['invalid-default','unadvertised-default','empty-default']){try{assert.equal(menu.find(m=>m.slug===id).default_reasoning_level,undefined,id);pass(id+' cannot publish an invalid or unadvertised Codex default effort');}catch(error){failures.push(error.message);}}
+ for(const [id,expected] of [['invalid-default','low'],['unadvertised-default','low'],['empty-default',undefined]]){try{assert.equal(menu.find(m=>m.slug===id).default_reasoning_level,expected,id);pass(id+' replaces an invalid or unadvertised Codex default with an advertised effort, never none');}catch(error){failures.push(error.message);}}
  assert.equal(menu.find(m=>m.slug==='valid-default').default_reasoning_level,'low');pass('a valid advertised default effort remains unchanged');
  try{
   code=404;await app.rpc('validateProvider',{providerId:provider.id,model:'contract-model'});assert.equal((await models()).find(m=>m.id==='contract-model').runtimeRetired,true);

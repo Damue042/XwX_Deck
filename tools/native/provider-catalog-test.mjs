@@ -1,14 +1,14 @@
+import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
-import {createServer} from 'node:http';
-import {createHash} from 'node:crypto';import {once} from 'node:events';
+import {createServer} from 'node:http';import {once} from 'node:events';
 import {mkdtemp,realpath,readFile,writeFile,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';import {join} from 'node:path';
 import {startNativeRpc} from './rpc-test-session.mjs';
 const root=await mkdtemp(join(await realpath(tmpdir()),'xwx-provider-catalog-'));
-let stage=0,status=200,onlyRetired=false;const requests=[],checks=[];
+let stage=0,status=200,paperFailure=false,onlyRetired=false;const requests=[],checks=[];
 const models=()=>({data:[
  {id:'deepseek-r1-250120',name:'deepseek-r1',version:'250120',status:'Shutdown',token_limits:{context_window:98304,max_input_token_length:65536,max_output_token_length:16384,max_reasoning_token_length:32768},modalities:{input_modalities:['text'],output_modalities:['text']},features:{tools:{function_calling:true},structured_outputs:{json_schema:false,json_object:false},cache:{prefix_cache:true}}},
- ...onlyRetired?[]:[{id:'gpt-5-provider-fixture',name:'Service display name',version:'1',status:'Published',created:1738595139,token_limits:{context_window:stage?64000:128000,max_input_token_length:64000,max_output_token_length:4096},modalities:{input_modalities:stage?['text']:['text','image'],output_modalities:['text']},features:{tools:{function_calling:false},structured_outputs:{json_schema:false,json_object:true}},reasoning:false,temperature:false,reasoning_levels:[]},
+ ...onlyRetired?[]:[{id:'gpt-5-provider-fixture',name:'Service display name',version:'1',status:'Published',created:1738595139,token_limits:{context_window:stage?64000:128000,max_input_token_length:64000,max_output_token_length:4096},modalities:{input_modalities:stage?['text']:['text','image'],output_modalities:stage?['video']:['text']},features:{tools:{function_calling:false},structured_outputs:{json_schema:false,json_object:true}},reasoning:false,temperature:false,reasoning_levels:[]},
  {id:'provider-missing-fields',status:'Retiring',context_window:-5,vision:null,tool_calling:'true',max_output_tokens:0},
  {id:'gpt-5-provider-effort',reasoning_levels:['high'],default_reasoning_level:'high'},
  {id:'gpt-5-provider-no-effort',reasoning:true,reasoning_levels:[]},
@@ -21,7 +21,7 @@ const models=()=>({data:[
  {id:'vision-chat',modalities:{input_modalities:['text','image'],output_modalities:['text']},task_type:['VisualQuestionAnswering','TextGeneration']}]
 ]});
 const server=createServer(async(req,res)=>{
- if(req.url.endsWith('/models')){requests.push(req.url);res.setHeader('content-type','application/json');if(status!==200){res.statusCode=status;res.end('{"error":"SYNTHETIC-SECRET"}');return;}res.end(JSON.stringify(models()));return;}
+ if(req.url.endsWith('/models')){requests.push(req.url);res.setHeader('content-type','application/json');if(status!==200){res.statusCode=status;res.end('{"error":"SYNTHETIC-SECRET"}');return;}if(req.url.startsWith('/anthropic')){res.statusCode=paperFailure?503:404;res.end('{}');return;}if(req.url.startsWith('/gemini')){res.statusCode=404;res.end('{}');return;}res.end(JSON.stringify(models()));return;}
  let raw='';for await(const c of req)raw+=c;const body=JSON.parse(raw);requests.push({path:req.url,model:body.model});res.setHeader('content-type','application/json');res.end(JSON.stringify({choices:[{message:{role:'assistant',content:'4'}}]}));
 });server.listen(0,'127.0.0.1');await once(server,'listening');
 let app=startNativeRpc(root);const pass=s=>{checks.push(s);console.log('PASS '+s)};
@@ -35,7 +35,7 @@ try{
  assert.equal(live.displayName,'Service display name');assert.equal(live.contextWindow,999999);assert.equal(live.vision,false);assert.equal(live.reasoning,true);assert.equal(live.toolCalling,true);assert.equal(live.structuredOutput,true);assert.equal(live.temperature,true);assert.equal(live.maxOutputTokens,10000);assert.equal(live.maxInputTokens,777777);assert.deepEqual(live.outputModalities,['text']);assert.equal(live.capabilitySources.contextWindow,'models.dev');assert.equal(live.capabilitySources.toolCalling,'models.dev');assert.deepEqual(live.reasoningLevels,[]);
  const missing=entries.find(m=>m.id==='provider-missing-fields');assert.equal(missing.contextWindow,333000);assert.equal(missing.vision,true);assert.equal(missing.toolCalling,true);assert.equal(missing.capabilitySources.contextWindow,'models.dev');assert.equal(missing.lifecycleStatus,'Retiring');assert.equal(entries.find(m=>m.id==='status-unknown').lifecycleStatus,undefined);
  assert.equal(entries.find(m=>m.id==='gpt-5-provider-effort').reasoningLevels,undefined);assert.equal(entries.find(m=>m.id==='gpt-5-provider-effort').defaultReasoningLevel,undefined);assert.equal(entries.find(m=>m.id==='gpt-5-provider-no-effort').reasoningLevels,undefined);
- pass('reference capabilities override conflicting relay declarations; raw facts and lifecycle remain available for filtering');
+ pass('references override conflicting relay fields, including false/empty values; raw facts and lifecycle remain available for filtering');
  await app.rpc('switchClientProvider',{client:'codex',providerId:'catalog-service'});
  await app.rpc('toggleTracing',true);
  const generated=()=>readFile(join(root,'codex/xwx-deck-model-catalog.json'),'utf8').then(JSON.parse);
@@ -71,6 +71,6 @@ try{
  await writeFile(autoCachePath,JSON.stringify(explicitCache));
  assert.deepEqual((await app.rpc('fetchProviderModels',{providerId:'auto-catalog',refresh:false}))[0].clients,[]);
  pass('cached model entries missing client membership regain the native contract; explicitly empty memberships remain unchanged');
- onlyRetired=true;entries=await app.rpc('fetchProviderModels',{providerId:'catalog-service',refresh:true});assert.equal(entries.length,1);assert.deepEqual((await generated()).models,[]);pass('all-retired directory succeeds as an empty client menu and does not resurrect an older live model');
+ onlyRetired=true;paperFailure=false;entries=await app.rpc('fetchProviderModels',{providerId:'catalog-service',refresh:true});assert.equal(entries.length,1);assert.deepEqual((await generated()).models,[]);pass('all-retired directory succeeds as an empty client menu and does not resurrect an older live model');
  console.log(JSON.stringify({passed:true,checks,networkRequests:requests.length,scope:'synthetic service + actual native RPC/client publication'}));
 }finally{await app.stop();server.closeAllConnections();await new Promise(r=>server.close(r));await rm(root,{recursive:true,force:true});}

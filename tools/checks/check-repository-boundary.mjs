@@ -117,7 +117,7 @@ check(tauri.identifier === 'app.xwxdeck.desktop', 'native application ID must re
 check(tauri.productName === 'XwX Deck' && tauri.version === pkg.version, 'native product/version must match package');
 check(contract.identity?.dataNamespace === 'xwx-deck' && contract.identity?.appId === tauri.identifier, 'public data/application identity must match');
 check(/DATA_DIRECTORY\s*:\s*&str\s*=\s*"xwx-deck"/.test(editionConfig) && editionHost.includes('config::DATA_DIRECTORY'), 'native default data roots must retain the public namespace');
-check(contract.identity?.gatewayPort === 45233 && /GATEWAY_PORT\s*:\s*u16\s*=\s*45233/.test(editionConfig) && core.includes('crate::edition::config::GATEWAY_PORT') && core.includes('bind_gateway_listener(gateway_listen_port(self.isolated))'), 'Gateway must retain the fixed independent public port');
+check(contract.identity?.gatewayPort === 45233 && /GATEWAY_PORT\s*:\s*u16\s*=\s*45233/.test(editionConfig) && core.includes('crate::edition::config::GATEWAY_PORT') && core.includes('let preferred_port = gateway_listen_port(self.isolated);') && core.includes('bind_gateway_listener(if upstream_uses_port'), 'Gateway must prefer the independent public port and use an alternate listener when necessary');
 check(/name\s*=\s*"xwx-deck-native"/u.test(cargo), 'native binary identity must remain public');
 for (const feature of ['configurationSync', 'toolsPage', 'conversationDiagnostics', 'excelToMarkdown']) check(contract.features?.[feature] === false, `release contract must disable ${feature}`);
 check(contract.providerFramework?.defaultConnections?.length === 0, 'release contract must not seed connections');

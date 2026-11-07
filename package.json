@@ -29,7 +29,7 @@
     "test": "npm run check:quality",
     "test:built": "npm run test:public-history && npm run test:theme && npm run test:history-confirm && npm run test:trace-notices && npm run test:shared-core && npm run test:release-manifest && npm run test:folder-window-cleanup",
     "test:public-history": "node tools/tests/public-history-test.mjs",
-    "test:shared-core": "node tools/shared-core/trace-cache-rate-test.mjs && node tools/shared-core/models-dev-unification-test.mjs && node tools/shared-core/parity-test.mjs",
+    "test:shared-core": "node tools/shared-core/trace-cache-rate-test.mjs && node tools/shared-core/trace-usage-test.mjs && node tools/shared-core/models-dev-unification-test.mjs && node tools/shared-core/parity-test.mjs",
     "test:trace-notices": "node tools/tests/run-trace-notice-regressions.mjs && node tools/tests/run-bridge-order-regressions.mjs",
     "test:history-confirm": "node tools/tests/run-history-confirm-regressions.mjs",
     "test:theme": "node tools/tests/run-theme-regressions.mjs",

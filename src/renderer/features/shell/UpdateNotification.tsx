@@ -44,6 +44,7 @@ export function announceAvailableUpdate(
 export function UpdateNotification(): null {
   const bridge = useBridge();
   const notifiedSignature = React.useRef('');
+  const wasDownloading = React.useRef(false);
   const update = bridge.updateState;
 
   React.useEffect(() => {
@@ -63,6 +64,22 @@ export function UpdateNotification(): null {
     if (!version || update.status === 'available') return;
     closeToast(`xwx-deck-update-${version}`);
   }, [update?.status, update?.targetVersion]);
+
+  React.useEffect(() => {
+    if (update?.status === 'downloading' && !update.background) {
+      wasDownloading.current = true;
+      return;
+    }
+    if (wasDownloading.current && update?.status === 'error') {
+      wasDownloading.current = false;
+      showToast('更新下载失败', 'error', undefined, {
+        description: updateFailureDescription(update.error),
+        timeout: 12_000
+      });
+    } else if (update?.status !== 'downloading') {
+      wasDownloading.current = false;
+    }
+  }, [update?.background, update?.error, update?.status]);
 
   return null;
 }

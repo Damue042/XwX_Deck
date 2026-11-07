@@ -1,9 +1,46 @@
-import { legacyCatalogProtocol } from './edition';
+import { automaticAdapters, legacyCatalogProtocol } from './edition';
 import type { ModelCatalogEntry } from './model-catalog';
-import type { ProviderConnection } from './providers';
+import type { ClientRouteRequirement, ProviderConnection, TraceRequirementReason } from './providers';
 
-export type CodexProtocol = 'responses' | 'chat-completions' | 'anthropic-messages';
+export function snapshotRouteRequirement(snapshot: {
+  readonly traceRequired?: boolean;
+  readonly traceRequirementReason?: TraceRequirementReason;
+  readonly directSupported?: boolean;
+  readonly model?: string;
+  readonly wire?: string;
+}, model: string): ClientRouteRequirement | undefined {
+  if (typeof snapshot.traceRequired !== 'boolean' || !snapshot.traceRequirementReason
+    || (snapshot.model !== undefined && snapshot.model !== model)) return undefined;
+  return { traceRequired: snapshot.traceRequired, reason: snapshot.traceRequirementReason,
+    directSupported: snapshot.directSupported === true, model, wire: snapshot.wire ?? '' };
+}
+
+/** A native protocol can still use a Gateway by the owner's identity policy. */
+export function routeTraceNotice(route: ClientRouteRequirement | undefined, traceEnabled: boolean) {
+  if (!route?.traceRequired || traceEnabled) return undefined;
+  if (route.reason === 'preserve-official-login' && route.directSupported) return {
+    label: '保留官方登录',
+    description: '当前开启了“保留官方登录”，第三方请求需要通过 Deck 转发。\n如需直连，可在模型页关闭“保留官方登录”。',
+    startTrace: true,
+  };
+  if (route.reason === 'subscription-authentication') return {
+    label: '需 Trace', description: '此连接需要 Deck 提供认证，请开启 Trace 后使用。', startTrace: true,
+  };
+  if (route.reason === 'protocol-conversion') return {
+    label: '需 Trace', description: '此模型与客户端使用的协议不同，需要开启 Trace 在本地转换请求。', startTrace: true,
+  };
+  return undefined;
+}
+
+export type CodexProtocol = 'responses' | 'chat-completions' | 'anthropic-messages' | 'gemini';
 type ProtocolConnection = Pick<ProviderConnection, 'codexApiFormat'> & Partial<Pick<ProviderConnection, 'adapter' | 'subscriptionAccountId' | 'codexNativeOfficial' | 'codexNativeAuth'>>;
+function explicitProtocol(adapter: string | undefined): CodexProtocol | undefined {
+  return adapter === 'responses' || adapter === 'chat-completions' || adapter === 'anthropic-messages' || adapter === 'gemini'
+    ? adapter : undefined;
+}
+function unknownAdapter(adapter: ProviderConnection['adapter'] | undefined): boolean {
+  return !!adapter && !explicitProtocol(adapter) && adapter !== 'auto' && !automaticAdapters.includes(adapter);
+}
 
 /** Use the same precedence as the Gateway's model route, including automatic providers. */
 export function providerRequiresTrace(
@@ -20,7 +57,10 @@ export function resolveProviderCodexProtocol(
   provider: ProtocolConnection | undefined,
   modelId: string,
   catalog: readonly ModelCatalogEntry[] = []
-): CodexProtocol {
+): CodexProtocol | undefined {
+  const explicit = explicitProtocol(provider?.adapter);
+  if (explicit) return explicit;
+  if (unknownAdapter(provider?.adapter)) return undefined;
   const entry = catalog.find(model => model.id === modelId);
   const fallback = provider?.codexApiFormat ?? 'responses';
   if (!entry) return fallback;
@@ -31,7 +71,9 @@ export function resolveProviderCodexProtocol(
   // the connection default applies only when those are unknown.
   if (entry.catalogEndpoints) {
     if (entry.catalogEndpoints.length > 0 && !entry.catalogEndpoints.includes('openai')) {
-      return entry.catalogEndpoints.includes('anthropic') ? 'anthropic-messages' : fallback;
+      if (entry.catalogEndpoints.includes('anthropic')) return 'anthropic-messages';
+      if (entry.catalogEndpoints.includes('gemini')) return 'gemini';
+      return fallback;
     }
     return officialOpenAiProtocol(entry) ?? fallback;
   }
@@ -47,14 +89,15 @@ export function resolveCatalogCodexProtocol(entry: ModelCatalogEntry, fallback: 
   if (protocols.has('openai-responses')) return 'responses';
   if (protocols.has('anthropic-messages')) return 'anthropic-messages';
   if (protocols.has('chat-completions')) return 'chat-completions';
+  if (protocols.has('gemini')) return 'gemini';
   return fallback;
 }
 
-export type ClaudeModelProtocol = 'anthropic-messages' | 'responses' | 'chat-completions';
+export type ClaudeModelProtocol = 'anthropic-messages' | 'responses' | 'chat-completions' | 'gemini';
 
 /**
  * How a Claude client reaches this model. Messages is native; Responses and
- * Chat Completions go through the local Gateway's Messages bridge (needs Trace).
+ * Chat Completions and Gemini go through the local Gateway's bridge (needs Trace).
  * Undefined: the model cannot serve a Claude conversation.
  */
 export function resolveClaudeModelProtocol(
@@ -62,16 +105,18 @@ export function resolveClaudeModelProtocol(
   entry: ModelCatalogEntry
 ): ClaudeModelProtocol | undefined {
   if (isKnownNonConversationalModel(entry.id)) return undefined;
+  const explicit = explicitProtocol(provider?.adapter);
+  if (explicit) return explicit;
+  if (unknownAdapter(provider?.adapter)) return undefined;
   const protocols = new Set(entry.protocols);
   const official = new Set(entry.officialProtocols ?? []);
   if (
     protocols.has('anthropic-messages')
     || (!entry.protocolsDeclared && official.has('anthropic-messages'))
   ) return 'anthropic-messages';
-  // A Messages-only connection has no OpenAI endpoint to bridge to.
-  if (provider?.adapter === 'anthropic-messages') return undefined;
   if (protocols.has('openai-responses')) return 'responses';
   if (protocols.has('chat-completions')) return 'chat-completions';
+  if (protocols.has('gemini') || entry.catalogEndpoints?.length === 1 && entry.catalogEndpoints[0] === 'gemini') return 'gemini';
   if (entry.protocolsDeclared || protocols.size) return undefined;
   // 兼容服务's OpenAI directory does not say which OpenAI protocol a model
   // speaks. Like Codex: the official API's published protocols decide, else

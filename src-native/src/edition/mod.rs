@@ -1,4 +1,8 @@
 use crate::*;
+#[cfg(target_os = "windows")]
+pub(crate) fn legacy_setup_shortcut_target(_path: &std::path::Path, _arguments: &str) -> bool {
+    false
+}
 pub(crate) mod config;
 pub(crate) struct Startup;
 impl Startup {

@@ -181,19 +181,55 @@ pub(super) fn encode(log: &Path, record: &Value) -> Result<Value> {
     Ok(stored)
 }
 
-pub(super) fn decode(log: &Path, mut record: Value) -> Result<Value> {
+pub(super) fn decode(log: &Path, record: Value) -> Result<Value> {
+    decode_selected(log, record, |_| true, true)
+}
+
+// Resolve only references intersecting the requested JSON paths. Inline fields
+// need no SQLite connection; selected chunks retain the full integrity checks.
+pub(super) fn decode_paths(log: &Path, record: Value, paths: &[&str]) -> Result<Value> {
+    decode_selected(
+        log,
+        record,
+        |pointer| {
+            paths.iter().any(|path| {
+                pointer == *path
+                    || pointer
+                        .strip_prefix(path)
+                        .is_some_and(|s| s.starts_with('/'))
+                    || path
+                        .strip_prefix(pointer)
+                        .is_some_and(|s| s.starts_with('/'))
+            })
+        },
+        false,
+    )
+}
+
+fn decode_selected(
+    log: &Path,
+    mut record: Value,
+    selected: impl Fn(&str) -> bool,
+    complete: bool,
+) -> Result<Value> {
     let Some(metadata) = record.get(MARKER) else {
         return Ok(record);
     };
     if metadata["version"] != 1 {
         return Err("Trace 正文引用版本无效".into());
     }
-    let refs = metadata["refs"]
+    let refs: Vec<_> = metadata["refs"]
         .as_object()
         .ok_or("Trace 正文引用无效")?
-        .clone();
-    let db = open(log, false).map_err(|error| format!("Trace 正文库无法读取：{error}"))?;
+        .iter()
+        .filter(|(pointer, _)| selected(pointer))
+        .map(|(pointer, hash)| (pointer.clone(), hash.clone()))
+        .collect();
+    let mut db = None;
     for (pointer, hash) in refs {
+        if db.is_none() {
+            db = Some(open(log, false).map_err(|error| format!("Trace 正文库无法读取：{error}"))?);
+        }
         let hash = hash
             .as_str()
             .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -203,6 +239,8 @@ pub(super) fn decode(log: &Path, mut record: Value) -> Result<Value> {
             .filter(|slot| slot.is_null())
             .ok_or("Trace 正文引用位置无效")?;
         let (length, compressed): (i64, Vec<u8>) = db
+            .as_ref()
+            .unwrap()
             .query_row(
                 "SELECT bytes,zstd FROM content WHERE hash=?1",
                 [hash],
@@ -222,11 +260,21 @@ pub(super) fn decode(log: &Path, mut record: Value) -> Result<Value> {
             return Err("Trace 正文块校验失败，原文件已保留".into());
         }
         *slot = serde_json::from_slice(&bytes).map_err(err)?;
+        record[MARKER]["refs"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&pointer);
     }
-    record
-        .as_object_mut()
-        .ok_or("Trace 记录无效")?
-        .remove(MARKER);
+    if complete
+        || record[MARKER]["refs"]
+            .as_object()
+            .is_some_and(|refs| refs.is_empty())
+    {
+        record
+            .as_object_mut()
+            .ok_or("Trace 记录无效")?
+            .remove(MARKER);
+    }
     Ok(record)
 }
 
@@ -338,6 +386,31 @@ mod tests {
         assert_eq!(encode(&fixture.0, &record).unwrap(), record);
         assert_eq!(decode(&fixture.0, record.clone()).unwrap(), record);
         assert!(!path(&fixture.0).exists());
+    }
+
+    #[test]
+    fn partial_reads_skip_unrelated_missing_chunks_and_keep_selected_integrity() {
+        let fixture = Fixture::new();
+        let record = json!({"request":{"body":{"input":["body".repeat(1000)],"cachedContent":"cache".repeat(1000)}}});
+        let stored = encode(&fixture.0, &record).unwrap();
+        let input_hash = stored[MARKER]["refs"]["/request/body/input/0"]
+            .as_str()
+            .unwrap();
+        open(&fixture.0, true)
+            .unwrap()
+            .execute("DELETE FROM content WHERE hash=?1", [input_hash])
+            .unwrap();
+        let partial =
+            decode_paths(&fixture.0, stored.clone(), &["/request/body/cachedContent"]).unwrap();
+        assert_eq!(
+            partial["request"]["body"]["cachedContent"],
+            record["request"]["body"]["cachedContent"]
+        );
+        assert!(partial[MARKER]["refs"]
+            .get("/request/body/cachedContent")
+            .is_none());
+        assert!(decode(&fixture.0, partial).is_err());
+        assert!(decode_paths(&fixture.0, stored, &["/request/body/input"]).is_err());
     }
 
     #[test]

@@ -16,7 +16,66 @@ fn reconcile_tool_arguments(item: &mut Value, sent: &str) -> Result<()> {
     item["arguments"] = json!(sent);
     Ok(())
 }
-use futures_util::StreamExt;
+fn check_gemini_parallel_tools(
+    context: &protocol::ToolContext,
+    seen: &mut std::collections::BTreeSet<u64>,
+    delta: &Value,
+) -> Result<()> {
+    if !context.gemini_single_tool {
+        return Ok(());
+    }
+    for call in delta["choices"][0]["delta"]["tool_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        seen.insert(call["index"].as_u64().ok_or("Gemini 工具调用序号无效")?);
+        if seen.len() > 1 {
+            return Err(
+                "Gemini 返回并行工具调用，但本次请求只允许单个工具；未执行或丢弃工具".into(),
+            );
+        }
+    }
+    Ok(())
+}
+fn next_sse_block(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let boundary = [
+        pending
+            .windows(2)
+            .position(|window| window == b"\n\n")
+            .map(|end| (end, 2)),
+        pending
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|end| (end, 4)),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|(end, _)| *end)?;
+    Some(pending.drain(..boundary.0 + boundary.1).collect())
+}
+fn finish_gemini_stream(stream: &gemini_outbound::Stream, pending: &[u8]) -> Result<Value> {
+    let tail = std::str::from_utf8(pending).map_err(|_| "Gemini SSE 末尾编码不完整")?;
+    if tail
+        .lines()
+        .any(|line| !line.trim().is_empty() && !line.starts_with(':'))
+    {
+        return Err("Gemini SSE 数据帧未完整结束，回复未完成".into());
+    }
+    // Keep generated call IDs from the same incremental parser. Re-parsing
+    // creates a different ID when the upstream omitted its own native ID.
+    stream.finish()
+}
+fn sse_json(wire: &str, data: &str) -> Result<Option<Value>> {
+    if data.trim().is_empty() || data.trim() == "[DONE]" {
+        return Ok(None);
+    }
+    match serde_json::from_str(data) {
+        Ok(value) => Ok(Some(value)),
+        Err(_) if wire == "gemini" => Err("Gemini SSE JSON 损坏，回复未完成".into()),
+        Err(_) => Ok(None),
+    }
+}
 fn frame(event: &str, value: Value, raw: &mut Vec<u8>) -> axum::body::Bytes {
     let bytes = format!("event: {event}\ndata: {value}\n\n");
     raw.extend_from_slice(bytes.as_bytes());
@@ -24,6 +83,13 @@ fn frame(event: &str, value: Value, raw: &mut Vec<u8>) -> axum::body::Bytes {
 }
 fn delta(wire: &str, value: &Value) -> String {
     match wire {
+        "gemini" => value["candidates"][0]["content"]["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["thought"] != true)
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
         "chat-completions" => value["choices"][0]["delta"]["content"]
             .as_str()
             .unwrap_or("")
@@ -47,10 +113,17 @@ fn delta(wire: &str, value: &Value) -> String {
 pub(super) fn claude(
     response: reqwest::Response,
     mut capture: storage::Capture,
-    context: protocol::ToolContext,
+    response_context: ResponseContext,
+    body: Value,
     model: String,
     mut cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Response {
+    let ResponseContext {
+        tools: context,
+        provider,
+        root,
+        session,
+    } = response_context;
     let wire = capture.wire.clone();
     let upstream_sse = response
         .headers()
@@ -58,33 +131,32 @@ pub(super) fn claude(
         .and_then(|s| s.to_str().ok())
         .is_some_and(|s| s.contains("text/event-stream"));
     let stream = async_stream::stream! {
-          let mut client_raw=vec![];let mut upstream=response.bytes_stream();let mut raw=vec![];let mut pending=vec![];let mut sent=String::new();let mut started=false;let mut text_open=false;
+          let mut client_raw=vec![];let mut upstream=response.bytes_stream();let mut raw=vec![];let mut pending=vec![];let mut sent=String::new();let mut started=false;let mut text_open=false;let mut gemini=gemini_outbound::Stream::for_context(&context);
           loop {
-              let next=tokio::select!{_ = cancel.changed()=>{yield Ok::<_,std::io::Error>(frame("error",json!({"type":"error","error":{"type":"api_error","message":"Gateway 已停止，响应未完成"}}),&mut client_raw));return;},next=upstream.next()=>next};
+              let next=tokio::select!{_ = cancel.changed()=>{capture.record["error"]=json!("Gateway 已停止，响应未完成");yield Ok::<_,std::io::Error>(frame("error",json!({"type":"error","error":{"type":"api_error","message":"Gateway 已停止，响应未完成"}}),&mut client_raw));return;},next=upstream_wait::next(&mut upstream)=>next};
               let Some(next)=next else{break;};
-              let bytes=match next {Ok(bytes)=>bytes,Err(_)=>{yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":"上游响应流中断"}}),&mut client_raw));return;}};
+              let bytes=match next {Ok(bytes)=>bytes,Err(error)=>{capture.record["error"]=json!(error.to_string());yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":error.to_string()}}),&mut client_raw));return;}};
               if raw.len()+bytes.len()>32*1024*1024{yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":"转换响应超过 32 MB 上限"}}),&mut client_raw));return;}
-              capture.chunk(&bytes);raw.extend_from_slice(&bytes);
+              if wire!="gemini"{capture.chunk(&bytes);}raw.extend_from_slice(&bytes);
               if !upstream_sse{continue;}
               pending.extend_from_slice(&bytes);
               loop {
-                  let delimiter=pending.windows(2).position(|w|w==b"\n\n").map(|p|(p,2)).or_else(||pending.windows(4).position(|w|w==b"\r\n\r\n").map(|p|(p,4)));
-                  let Some((end,length))=delimiter else{break;};
-                  let block=pending.drain(..end+length).collect::<Vec<_>>();
+                  let Some(block)=next_sse_block(&mut pending) else{break;};
                   let block=match std::str::from_utf8(&block){Ok(s)=>s,Err(_)=>{yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":"上游 SSE 不是有效 UTF-8"}}),&mut client_raw));return;}};
                   let data=block.lines().filter_map(|l|l.strip_prefix("data:").map(str::trim_start)).collect::<Vec<_>>().join("\n");
-                  let Ok(value)=serde_json::from_str::<Value>(&data) else{continue;};
+                  let value=match sse_json(&wire,&data){Ok(Some(value))=>value,Ok(None)=>continue,Err(error)=>{yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":error}}),&mut client_raw));return;}};
                   if value["type"]=="error"||value["error"].is_object(){yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":"上游返回错误，响应未完成"}}),&mut client_raw));return;}
+                  if wire=="gemini"{if let Err(error)=gemini.push(&value){yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":error}}),&mut client_raw));return;}}
                   let chunk=delta(&wire,&value);if chunk.is_empty(){continue;}
                   if !started{started=true;yield Ok(frame("message_start",json!({"type":"message_start","message":{"id":format!("msg_stream_{}",millis()),"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}),&mut client_raw));}
                   if !text_open{text_open=true;yield Ok(frame("content_block_start",json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),&mut client_raw));}
                   sent.push_str(&chunk);yield Ok(frame("content_block_delta",json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":chunk}}),&mut client_raw));
               }
           }
-          let parsed=if upstream_sse {std::str::from_utf8(&raw).map_err(err).and_then(|s|protocol::collapse_sse(s,&wire,&model))}else{serde_json::from_slice::<Value>(&raw).map_err(err)};
+          let parsed=if upstream_sse && wire=="gemini"{finish_gemini_stream(&gemini,&pending)}else if upstream_sse {std::str::from_utf8(&raw).map_err(err).and_then(|s|protocol::collapse_sse(s,&wire,&model))}else{serde_json::from_slice::<Value>(&raw).map_err(err)};
           let upstream=match parsed{Ok(v)=>v,Err(_)=>{yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":"上游响应无法解析"}}),&mut client_raw));return;}};
           if let Err(e)=protocol::validate_response(&upstream,&wire){yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":e}}),&mut client_raw));return;}
-          let response=match wire.as_str(){"chat-completions"=>protocol::chat_response(&upstream,&context),"anthropic-messages"=>protocol::messages_response(&upstream,&context),_=>upstream.clone()};
+          let response=match wire.as_str(){"gemini"=>match gemini_outbound::response(&upstream,&context){Ok(value)=>value,Err(error)=>{yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":error}}),&mut client_raw));return;}},"chat-completions"=>protocol::chat_response(&upstream,&context),"anthropic-messages"=>protocol::messages_response(&upstream,&context),_=>upstream.clone()};
           let value=protocol::responses_message(&response);
           let full=value["content"].as_array().into_iter().flatten().filter(|v|v["type"]=="text").filter_map(|v|v["text"].as_str()).collect::<Vec<_>>().join("");
           if !full.starts_with(&sent){yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":"上游最终文本与流不一致"}}),&mut client_raw));return;}
@@ -99,10 +171,16 @@ pub(super) fn claude(
               yield Ok(frame("content_block_delta",json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":item["input"].to_string()}}),&mut client_raw));
               yield Ok(frame("content_block_stop",json!({"type":"content_block_stop","index":index}),&mut client_raw));
           }
+          if wire=="gemini" {
+              if *cancel.borrow(){yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":"Gateway 已停止，响应未完成"}}),&mut client_raw));return;}
+              let scoped=gemini_continuation::scoped_session(text(&capture.record,"source"),"anthropic-messages",&session);
+              let saved=gemini_outbound::signature_records(&upstream,&response).and_then(|records|gemini_continuation::save(&root,&provider,&scoped,text(&body,"model"),&body,&response,&records));
+              if let Err(error)=saved{yield Ok(frame("error",json!({"type":"error","error":{"type":"api_error","message":error}}),&mut client_raw));return;}
+          }
           capture.record["response"]["body"]=value.clone();
           yield Ok(frame("message_delta",json!({"type":"message_delta","delta":{"stop_reason":value["stop_reason"],"stop_sequence":null},"usage":value["usage"]}),&mut client_raw));
           yield Ok(frame("message_stop",json!({"type":"message_stop"}),&mut client_raw));
-          capture.record["clientRawBody"]=json!(String::from_utf8_lossy(&client_raw));capture.finish(Some(upstream));
+          capture.record["clientRawBody"]=json!(String::from_utf8_lossy(&client_raw));capture.finish(Some(if wire=="gemini"{gemini_outbound::sanitize(&upstream)}else{upstream}));
        };
     Response::builder()
         .status(200)
@@ -202,10 +280,19 @@ impl ResponseEvents {
         if text(&state, "id").is_empty() {
             return vec![];
         }
+        // Search arguments are an object in Responses, not string deltas.
+        // Restore the client search call once the upstream call is complete.
+        if spec["type"] == "tool_search" {
+            return vec![];
+        }
         let key = format!("tool:{index}");
         let exists = self.slots.iter().any(|(k, _, _)| k == &key);
         let custom = spec["type"] == "custom";
-        let id = format!("fc_{}", text(&state, "id"));
+        let id = format!(
+            "{}_{}",
+            if custom { "ctc" } else { "fc" },
+            text(&state, "id")
+        );
         let mut item = json!({"id":id,"type":if custom{"custom_tool_call"}else{"function_call"},"status":"in_progress","call_id":state["id"],"name":spec["name"]});
         if spec["namespace"].as_str().is_some_and(|n| !n.is_empty()) {
             item["namespace"] = spec["namespace"].clone();
@@ -261,19 +348,20 @@ pub(super) fn responses(
         let initial=json!({"id":events.id,"object":"response","model":body["model"],"status":"in_progress","output":[],"error":null});
         yield Ok::<_,std::io::Error>(events.emit("response.created",json!({"response":initial}),&mut client_raw));
         yield Ok(events.emit("response.in_progress",json!({"response":initial}),&mut client_raw));
-        let mut upstream=response.bytes_stream();let mut raw=vec![];let mut pending=vec![];
+        let mut upstream=response.bytes_stream();let mut raw=vec![];let mut pending=vec![];let mut gemini=gemini_outbound::Stream::for_context(&context);let mut gemini_tool_indices=std::collections::BTreeSet::new();
         loop {
-            let next=tokio::select!{_ = cancel.changed()=>{yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"gateway_stopped","message":"Gateway 已停止，响应未完成"}}}),&mut client_raw));return;},next=upstream.next()=>next};
-            let Some(next)=next else{break};let bytes=match next{Ok(b)=>b,Err(_)=>{yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"upstream_stream_error","message":"上游响应流中断，未自动重发任务"}}}),&mut client_raw));return;}};
+            let next=tokio::select!{_ = cancel.changed()=>{capture.record["error"]=json!("Gateway 已停止，响应未完成");yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"gateway_stopped","message":"Gateway 已停止，响应未完成"}}}),&mut client_raw));return;},next=upstream_wait::next(&mut upstream)=>next};
+            let Some(next)=next else{break};let bytes=match next{Ok(b)=>b,Err(error)=>{capture.record["error"]=json!(error.to_string());yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"upstream_stream_error","message":error.to_string()}}}),&mut client_raw));return;}};
             if raw.len()+bytes.len()>32*1024*1024{yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"response_too_large","message":"转换响应超过上限"}}}),&mut client_raw));return;}
-            capture.chunk(&bytes);raw.extend_from_slice(&bytes);if !sse{continue;}pending.extend_from_slice(&bytes);
-            loop {
-                let delimiter=pending.windows(2).position(|w|w==b"\n\n").map(|p|(p,2)).or_else(||pending.windows(4).position(|w|w==b"\r\n\r\n").map(|p|(p,4)));
-                let Some((end,length))=delimiter else{break};let block=pending.drain(..end+length).collect::<Vec<_>>();
+            if wire!="gemini"{capture.chunk(&bytes);}raw.extend_from_slice(&bytes);if !sse{continue;}pending.extend_from_slice(&bytes);
+            while let Some(block)=next_sse_block(&mut pending) {
                 let Ok(block)=std::str::from_utf8(&block) else{yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"invalid_stream","message":"上游流编码无效"}}}),&mut client_raw));return;};
-                let data=block.lines().filter_map(|l|l.strip_prefix("data:").map(str::trim_start)).collect::<Vec<_>>().join("\n");let Ok(value)=serde_json::from_str::<Value>(&data) else{continue;};
+                let data=block.lines().filter_map(|l|l.strip_prefix("data:").map(str::trim_start)).collect::<Vec<_>>().join("\n");
+                let value=match sse_json(&wire,&data){Ok(Some(value))=>value,Ok(None)=>continue,Err(error)=>{yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"invalid_gemini_stream","message":error}}}),&mut client_raw));return;}};
                 if value["type"]=="error" || value["error"].is_object(){yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"upstream_error","message":"上游返回错误，任务未完成"}}}),&mut client_raw));return;}
-                if wire=="chat-completions" {
+                let value=if wire=="gemini"{match gemini.push(&value){Ok(value)=>value,Err(error)=>{yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"invalid_gemini_stream","message":error}}}),&mut client_raw));return;}}}else{value};
+                if wire=="gemini"{if let Err(error)=check_gemini_parallel_tools(&context,&mut gemini_tool_indices,&value){yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"parallel_tool_contract","message":error}}}),&mut client_raw));return;}}
+                if wire=="chat-completions" || wire=="gemini" {
                     for event in events.visible(false,text(&value["choices"][0]["delta"],"content"),&mut client_raw){yield Ok(event);}
                     for event in events.visible(true,text(&value["choices"][0]["delta"],"reasoning_content"),&mut client_raw){yield Ok(event);}
                     for call in value["choices"][0]["delta"]["tool_calls"].as_array().into_iter().flatten(){for event in events.tool(call["index"].as_u64().unwrap_or(0)as usize,text(call,"id"),text(&call["function"],"name"),text(&call["function"],"arguments"),&context,&mut client_raw){yield Ok(event);}}
@@ -287,10 +375,10 @@ pub(super) fn responses(
                 }
             }
         }
-        let parsed=if sse{std::str::from_utf8(&raw).map_err(err).and_then(|s|protocol::collapse_sse(s,&wire,text(&body,"model")))}else{serde_json::from_slice::<Value>(&raw).map_err(err)};
+        let parsed=if sse && wire=="gemini"{finish_gemini_stream(&gemini,&pending)}else if sse{std::str::from_utf8(&raw).map_err(err).and_then(|s|protocol::collapse_sse(s,&wire,text(&body,"model")))}else{serde_json::from_slice::<Value>(&raw).map_err(err)};
         let upstream=match parsed{Ok(v)=>v,Err(e)=>{yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"incomplete_stream","message":e}}}),&mut client_raw));return;}};
         if let Err(e)=protocol::validate_response(&upstream,&wire){yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"invalid_response","message":e}}}),&mut client_raw));return;}
-        let mut value=if wire=="chat-completions"{protocol::chat_response(&upstream,&context)}else{protocol::messages_response(&upstream,&context)};value["id"]=json!(events.id);
+        let mut value=if wire=="gemini"{match gemini_outbound::response(&upstream,&context){Ok(value)=>value,Err(error)=>{yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"invalid_gemini_response","message":error}}}),&mut client_raw));return;}}}else if wire=="chat-completions"{protocol::chat_response(&upstream,&context)}else{protocol::messages_response(&upstream,&context)};value["id"]=json!(events.id);
         let mut ordered=vec![];let mut final_items=value["output"].as_array().cloned().unwrap_or_default();
         for (key,start,sent) in events.slots.clone() {
             let pos=final_items.iter().position(|item|if key=="text"{item["type"]=="message"}else if key=="reasoning"{item["type"]=="reasoning"}else{item["call_id"]==start["call_id"]});
@@ -315,7 +403,7 @@ pub(super) fn responses(
         for item in final_items {
             let index=ordered.len();let mut start=item.clone();
             start["status"]=json!("in_progress");
-            match text(&item,"type") { "message"=>start["content"]=json!([]),"reasoning"=>start["summary"]=json!([]),"function_call"=>start["arguments"]=json!(""),"custom_tool_call"=>start["input"]=json!(""),_=>{} }
+            match text(&item,"type") { "message"=>start["content"]=json!([]),"reasoning"=>start["summary"]=json!([]),"function_call"=>start["arguments"]=json!(""),"custom_tool_call"=>start["input"]=json!(""),"tool_search_call"=>start["arguments"]=json!({}),_=>{} }
             yield Ok(events.emit("response.output_item.added",json!({"output_index":index,"item":start}),&mut client_raw));
             let thought=item["type"]=="reasoning";
             if item["type"]=="message" || thought {
@@ -340,10 +428,16 @@ pub(super) fn responses(
             }
             yield Ok(events.emit("response.output_item.done",json!({"output_index":index,"item":item}),&mut client_raw));ordered.push(item);
         }
-        value["output"]=json!(ordered);capture.record["response"]["body"]=value.clone();
+        value["output"]=json!(ordered);
+        if wire=="gemini" {
+            if *cancel.borrow(){yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"gateway_stopped","message":"Gateway 已停止，响应未完成"}}}),&mut client_raw));return;}
+            let saved=gemini_outbound::signature_records(&upstream,&value).and_then(|records|gemini_continuation::save_history(&root,&provider,(text(&capture.record,"source"),"responses",&session),text(&body,"model"),&body,&value,&records));
+            if let Err(error)=saved{yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"continuation_state_error","message":error}}}),&mut client_raw));return;}
+        }
+        capture.record["response"]["body"]=value.clone();
         if let Err(e)=continuation::save(&root,&provider,&session,&body,&value,text(&capture.record["request"],"clientModel")){capture.record["contextChanges"]["cacheWarning"]=json!(e);}
         yield Ok(events.emit(if value["status"]=="completed"{"response.completed"}else{"response.incomplete"},json!({"response":value}),&mut client_raw));
-        capture.record["clientRawBody"]=json!(String::from_utf8_lossy(&client_raw));capture.finish(Some(upstream));
+        capture.record["clientRawBody"]=json!(String::from_utf8_lossy(&client_raw));capture.finish(Some(if wire=="gemini"{gemini_outbound::sanitize(&upstream)}else{upstream}));
     };
     Response::builder()
         .status(200)
@@ -356,6 +450,74 @@ pub(super) fn responses(
 #[cfg(test)]
 mod argument_tests {
     use super::*;
+    #[test]
+    fn gemini_bad_json_cannot_be_skipped_before_a_valid_terminal() {
+        let stop = json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]}).to_string();
+        let parse = |frames: &[&str]| -> Result<Value> {
+            let mut stream = gemini_outbound::Stream::default();
+            for frame in frames {
+                if let Some(value) = sse_json("gemini", frame)? {
+                    stream.push(&value)?;
+                }
+            }
+            stream.finish()
+        };
+        assert!(parse(&["{broken-json", &stop]).is_err());
+        assert!(parse(&["", "  ", "[DONE]", &stop]).is_ok());
+        assert!(sse_json("chat-completions", "{broken-json")
+            .unwrap()
+            .is_none());
+        let mut comments = b": keepalive\n\n".to_vec();
+        let frame = next_sse_block(&mut comments).unwrap();
+        let data = std::str::from_utf8(&frame)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sse_json("gemini", &data).unwrap().is_none());
+    }
+    #[test]
+    fn gemini_stream_keeps_generated_call_ids_and_rejects_partial_tail() {
+        let mut stream = gemini_outbound::Stream::default();
+        let delta = stream.push(&json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"id":1}}}]},"finishReason":"STOP"}]})).unwrap();
+        let upstream = finish_gemini_stream(&stream, b": keepalive").unwrap();
+        let response =
+            gemini_outbound::response(&upstream, &protocol::ToolContext::default()).unwrap();
+        assert_eq!(
+            response["output"][0]["call_id"],
+            delta["choices"][0]["delta"]["tool_calls"][0]["id"]
+        );
+        assert!(finish_gemini_stream(&stream, b"data: {\"candidates\":").is_err());
+    }
+    #[test]
+    fn sse_frames_preserve_split_utf8_and_mixed_delimiter_order() {
+        let first = "data: {\"text\":\"你好\"}\r\n\r\n".as_bytes();
+        let split = first.iter().position(|byte| *byte >= 0x80).unwrap() + 1;
+        let mut pending = first[..split].to_vec();
+        assert!(next_sse_block(&mut pending).is_none());
+        pending.extend_from_slice(&first[split..]);
+        pending.extend_from_slice(b"data: {\"last\":true}\n\n");
+        assert_eq!(next_sse_block(&mut pending).unwrap(), first);
+        assert_eq!(
+            next_sse_block(&mut pending).unwrap(),
+            b"data: {\"last\":true}\n\n"
+        );
+        assert!(pending.is_empty());
+    }
+    #[test]
+    fn single_tool_contract_rejects_second_index_before_tool_events() {
+        let mut context = protocol::ToolContext::default();
+        context.gemini_single_tool = true;
+        let mut seen = std::collections::BTreeSet::new();
+        let first = json!({"choices":[{"delta":{"tool_calls":[{"index":0}]}}]});
+        check_gemini_parallel_tools(&context, &mut seen, &first).unwrap();
+        check_gemini_parallel_tools(&context, &mut seen, &first).unwrap();
+        let second = json!({"choices":[{"delta":{"tool_calls":[{"index":1}]}}]});
+        assert!(check_gemini_parallel_tools(&context, &mut seen, &second).is_err());
+        context.gemini_single_tool = false;
+        check_gemini_parallel_tools(&context, &mut seen, &second).unwrap();
+    }
     #[test]
     fn semantic_tool_equality_preserves_emitted_bytes_but_rejects_changed_values() {
         let raw = "{\"z\":1, \"a\":\"value\"}";

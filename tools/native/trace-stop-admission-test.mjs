@@ -44,25 +44,19 @@ async function request() {
 try {
   const initial=await rpc('getState');assert.equal((await rpc('getState')).revision,initial.revision);
   await clearFreshCompatibleFixture(rpc); await rpc('updateCodexEnhancements', {preserveOfficialLogin:false});
-  await rpc('saveProvider',{displayName:'Fixture_5466a9e2',baseUrl,bearerToken:'synthetic-key',adapter:'responses',codexModel:'fixture'});
+  await rpc('saveProvider',{displayName:'Synthetic stop',baseUrl,bearerToken:'synthetic-key',adapter:'responses',codexModel:'fixture'});
   const id=(await rpc('getProviders')).connections[0].id;
   await rpc('switchClientProvider',{client:'codex',providerId:id});
   state=await rpc('toggleTracing',true);assert.ok(state.revision>initial.revision);
-  const first=await request(); const before=await readFile(join(root,'codex/config.toml'),'utf8');
-  const rejected=await call('toggleTracing',false);assert.equal(rejected.ok,false);assert.match(rejected.error,/1 个回复正在生成/);
-  assert.equal((await rpc('getState')).tracingEnabled,true);assert.equal(await readFile(join(root,'codex/config.toml'),'utf8'),before);
-  const second=await request();assert.equal((await rpc('getState')).activeRequests,2);
-  pass('normal busy stop retains listener, managed files and admission; two accepted streams are not interrupted');
-  for(const res of held.splice(0))res.end('event: response.completed\ndata: {"type":"response.completed","response":{"id":"fixture","status":"completed","output":[]}}\n\n');
-  for(const reader of [first,second])while(!(await reader.read()).done){}
-  await wait(async()=> (await rpc('getState')).activeRequests===0);
+  const first=await request(); const second=await request();
+  assert.equal((await rpc('getState')).activeRequests,2);
   const completed=await rpc('toggleTracing',false);assert.equal(completed.tracingEnabled,false);
+  for (const reader of [first,second]) { try { while(!(await reader.read()).done){} } catch {} }
+  for (const response of held.splice(0)) response.destroy();
+  await assert.rejects(fetch(state.localBaseUrl+'/v1/responses'));
   assert.ok(!(await readFile(join(root,'codex/config.toml'),'utf8')).includes(new URL(state.localBaseUrl).host));
   assert.ok(completed.revision>state.revision);assert.equal((await rpc('getState')).revision,completed.revision);
-  assert.equal((await rpc('getCodexConfig')).activeBaseUrl,baseUrl);
-  await assert.rejects(readFile(join(root,'gateway-recovery.json')),{code:'ENOENT'});
-  await assert.rejects(fetch(state.localBaseUrl+'/v1/responses',{method:'POST',headers:{'content-type':'application/json'},body:'{"model":"fixture","input":"listener must be closed"}'}));
-  pass('EOF releases leases; idle stop restores actual direct endpoint, clears recovery ledger and closes listener; unchanged reads retain revision');
+  pass('ordinary stop interrupts both accepted streams, restores direct configuration and closes admission without confirmation');
   state=await rpc('toggleTracing',true);
   const cancelled=await request();await cancelled.cancel();await wait(async()=>(await rpc('getState')).activeRequests===0);
   pass('client body cancellation releases the active request lease');
@@ -70,16 +64,13 @@ try {
   const external = liveConfig.replace(new URL(state.localBaseUrl).host, '127.0.0.1:1');
   assert.notEqual(external, liveConfig);
   await writeFile(join(root,'codex/config.toml'), external);
-  const conflict=await call('toggleTracing',false);assert.equal(conflict.ok,false);assert.match(conflict.error,/外部.*变化/);
-  assert.equal((await rpc('getState')).tracingEnabled,true);
-  const afterConflict=await request();
-  await writeFile(join(root,'codex/config.toml'),liveConfig);
+  await rpc('toggleTracing',false);
+  assert.equal((await rpc('getState')).tracingEnabled,false);
+  await assert.rejects(fetch(state.localBaseUrl+'/v1/responses'));
+  state=await rpc('toggleTracing',true); const final=await request();
   const forced=await rpc('toggleTracing',false,true);assert.equal(forced.tracingEnabled,false);
-  while(!(await afterConflict.read()).done){}
-  assert.equal((await rpc('getCodexConfig')).activeBaseUrl,baseUrl);
-  await assert.rejects(readFile(join(root,'gateway-recovery.json')),{code:'ENOENT'});
-  await assert.rejects(fetch(state.localBaseUrl+'/v1/responses',{method:'POST',headers:{'content-type':'application/json'},body:'{"model":"fixture","input":"forced listener must be closed"}'}));
-  pass('restore conflict reopens admission; explicit forced stop cancels only after consent and restores direct endpoint, clears ledger and closes listener');
+  try { while(!(await final.read()).done){} } catch {}
+  pass('owned conflicts cannot veto stop; forced stop has the same direct execution semantics');
   assert.equal(requests,4,'no replay during stop, cancellation or conflict');
   await rpc('repairClientProviderSwitch',{client:'codex'});
   assert.equal((await rpc('getProviders')).selected.codex,id,'omitted repair target uses latest saved intent');

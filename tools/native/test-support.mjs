@@ -20,8 +20,10 @@ export function assertFreshCompatible(registry) {
 export async function stopUnexecutedToolFixtures(rpc, expectedCount) {
   assert.ok(expectedCount > 0);
   assert.equal((await rpc('getState')).waitingTools, expectedCount);
-  await assert.rejects(rpc('toggleTracing', false), /工具调用仍在等待/);
-  return rpc('toggleTracing', false, true);
+  const stopped = await rpc('toggleTracing', false);
+  assert.equal(stopped.tracingEnabled, false);
+  assert.equal(stopped.waitingTools, 0);
+  return stopped;
 }
 // Fixed test CLI arguments only, never user commands.
 export async function writeCliFixture(path, body) {

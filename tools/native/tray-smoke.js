@@ -44,18 +44,17 @@
     await rpc('smokeManagerWindow','show');
     const response=await rpc('smokeRequest');check('tray-started Gateway completes an actual local request after closing and restoring its manager',response.status===200);
     await open();view=await inspect();check('reopening changes Start to Stop from actual runtime state',view.items[0].label==='关闭 Trace');
-    await rpc('smokeTrayWindow','click-exit');await wait(()=>document.querySelector('[role=alertdialog]')?.textContent.includes('恢复直连并退出'),'custom exit confirmation');
-    check('tray Exit uses the application confirmation while Trace is active',true);
-    [...document.querySelectorAll('[role=alertdialog] button')].find(b=>b.textContent==='继续运行').click();await wait(()=>!document.querySelector('[role=alertdialog]'),'exit cancelled');
-    const afterCancel=await rpc('smokeRequest');check('cancelled tray Exit retains the running Gateway and actual requests',afterCancel.status===200&&(await window.xwxDeck.getState()).tracingEnabled);
     await open();await rpc('smokeTrayWindow','click-trace');await wait(async()=>!(await window.xwxDeck.getState()).tracingEnabled,'tray stops Trace');
     check('custom tray Stop restores the actual direct client route',(await window.xwxDeck.getCodexConfig()).activeBaseUrl===(await rpc('smokeContext')).upstream);
     await open();view=await inspect();check('stopping changes the next menu back to Start',view.items[0].label==='开启 Trace');
     await rpc('smokeTrayWindow','stale-stop');await new Promise(r=>setTimeout(r,100));check('a stale explicit Stop cannot restart Trace',!(await window.xwxDeck.getState()).tracingEnabled);
+    await open();await rpc('smokeTrayWindow','click-trace');await wait(async()=>(await window.xwxDeck.getState()).tracingEnabled,'tray restarts Trace');
+    const afterRestart=await rpc('smokeRequest');check('tray restart completes a second actual request without confirmation',afterRestart.status===200&&!document.querySelector('[role=alertdialog]'));
     check('main renderer remains healthy',window.__pilotErrors.length===0);
     if((await rpc('smokeContext')).physical){
       const entry=document.createElement('button');entry.textContent='打开托盘菜单（隔离验收）';entry.id='tray-acceptance-open';entry.style='position:fixed;left:210px;bottom:12px;z-index:10001;padding:8px;background:var(--surface);color:var(--ink);border:1px solid var(--control-border);border-radius:8px';entry.onclick=()=>void open();document.body.append(entry);
     }
-    await window.__TAURI__.core.invoke('pilot_smoke_report',{report:{suite:'windows-tray-menu',passed:true,checks,focusEvidence,nativeWebView:true,isolatedFixtures:true,errors:window.__pilotErrors}});
+    await window.__TAURI__.core.invoke('pilot_smoke_report',{report:{suite:'windows-tray-menu',passed:true,checks,focusEvidence,nativeWebView:true,isolatedFixtures:true,gatewayBase:(await window.xwxDeck.getState()).localBaseUrl,errors:window.__pilotErrors}});
+    if(!(await rpc('smokeContext')).physical){await open();void rpc('smokeTrayWindow','click-exit').catch(()=>{});}
   }catch(error){focusEvidence.push({failure:await rpc('smokeTrayWindow').catch(()=>null)});await window.xwxDeck.toggleTracing(false).catch(()=>{});await rpc('smokeTrayWindow','hide').catch(()=>{});await window.__TAURI__.core.invoke('pilot_smoke_report',{report:{suite:'windows-tray-menu',passed:false,checks,focusEvidence,error:String(error),errors:window.__pilotErrors}});}
 })();

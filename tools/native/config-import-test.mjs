@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import { mkdtemp, realpath, mkdir, writeFile, readFile, stat, readdir, rm, symlink } from 'node:fs/promises';
+import {rename} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 const root=await mkdtemp(join(await realpath(tmpdir()),'xwx-config-import-'));
@@ -48,7 +49,7 @@ try{
  check('OAuth, malformed TOML, unsupported headers and local proxy loops are explicit skips',items.filter(i=>i.status==='unsupported').length===7);
  check('existing connections are recognized without replacement',items.find(i=>i.name==='Keeper').status==='existing');
  const chosen=items.filter(i=>i.status==='new').map(i=>i.fingerprint);
- await mkdir(join(root,'settings.pilot-tmp'));const refused=await call('importConfigurations',{sources:preview.sources.map(({source,path})=>({source,path})),targetDigest:preview.targetDigest,fingerprints:chosen});check('write failure rolls back memory without partially adding providers',!refused.ok&&JSON.stringify(await rpc('getProviders'))===JSON.stringify(before));await rm(join(root,'settings.pilot-tmp'),{recursive:true});
+ await rename(join(root,'settings.json'),join(root,'settings-test-original.json'));await mkdir(join(root,'settings.json'));const refused=await call('importConfigurations',{sources:preview.sources.map(({source,path})=>({source,path})),targetDigest:preview.targetDigest,fingerprints:chosen});check('write failure rolls back memory without partially adding providers',!refused.ok&&JSON.stringify(await rpc('getProviders'))===JSON.stringify(before));await rm(join(root,'settings.json'),{recursive:true});await rename(join(root,'settings-test-original.json'),join(root,'settings.json'));
  await rpc('toggleTracing',true);const live=await rpc('getState');const liveClient=await readFile(join(root,'codex/config.toml'),'utf8');
  // Trace's remembered start/stop preference is a settings write: refresh the read-only preview.
  preview=await rpc('previewConfigurationImport');
@@ -118,5 +119,11 @@ try{
  const importedOld=await rpc('importConfigurations',{sources:automatic.sources.map(({source,path})=>({source,path})),targetDigest:automatic.targetDigest,fingerprints:[chosenOld.fingerprint]});
  check('legacy Deck imports locally without activating it or losing its model',importedOld.added.length===1&&importedOld.providers.connections.some(p=>p.displayName==='LegacyDeck'&&p.codexModel==='legacy-model')&&importedOld.providers.active.codex===imported.id);
  await stop();start();await rpc('getState');fresh=await rpc('previewConfigurationImport');check('external metadata remains after restart',['claude','codex','magpie','magpie-accounts','cc-switch','xwx-deck','opencode','pi','droid'].every(source=>fresh.sources.some(item=>item.source===source)));
+ const selective=join(root,'selective-providers.json');
+ await writeFile(selective,JSON.stringify({providers:[{name:'ChooseThis',responses:base+'/selection-one',key:'fixture-selected-key'},{name:'LeaveThis',responses:base+'/selection-two',key:'fixture-unselected-key'}]}));
+ const selectivePreview=await rpc('previewConfigurationImport',{sources:[{source:'magpie',path:selective}]});
+ const only=selectivePreview.sources[0].items.find(item=>item.status==='new'&&item.name.includes('ChooseThis'));
+ const selectedOnly=await rpc('importConfigurations',{sources:[{source:'magpie',path:selective}],targetDigest:selectivePreview.targetDigest,fingerprints:[only.fingerprint]});
+ check('one explicitly selected service imports without persisting the unchecked service from the same source',selectedOnly.added.length===1&&selectedOnly.providers.connections.some(p=>p.baseUrl===base+'/selection-one')&&!selectedOnly.providers.connections.some(p=>p.baseUrl===base+'/selection-two'));
  await stop();console.log(JSON.stringify({passed:true,checks,requestCount:requests.length,root}));
 }finally{if(child?.exitCode===null)child.kill('SIGTERM');server.closeAllConnections();server.close();}

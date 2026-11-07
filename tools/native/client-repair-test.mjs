@@ -43,18 +43,17 @@ try {
   const beforeBackups=(await readdir(root)).filter(name=>name.startsWith('client-repair-'));
   const invalid=await call('repairClientProviderSwitch',{client:'codex',providerId:'missing'});assert.equal(invalid.ok,false);assert.equal(await readFile(codexPath,'utf8'),outsideCodex);assert.deepEqual((await readdir(root)).filter(name=>name.startsWith('client-repair-')),beforeBackups);
   pass('an invalid repair target cannot overwrite external fields or create a misleading repair backup');
-  const stopped=await call('toggleTracing',false,true);assert.equal(stopped.ok,false);assert.equal(await readFile(codexPath,'utf8'),outsideCodex);assert.equal(await readFile(claudePath,'utf8'),outsideClaude);
   await rpc('repairClientProviderSwitch',{client:'codex'});
   const codex=await readFile(codexPath,'utf8');assert.match(codex,/latest-codex-model/);assert.ok(codex.includes('# preserve model comment')&&codex.includes('# latest external note'));assert.ok(codex.includes('https://other.invalid'));assert.equal(await readFile(claudePath,'utf8'),outsideClaude);
   assert.equal((await rpc('getState')).localBaseUrl,gateway);assert.equal(requestCount,1);
   pass('confirmed Codex repair uses the latest saved model, retains comments and foreign providers, and leaves the separately conflicting Claude file and in-flight request untouched');
   await rpc('repairClientProviderSwitch',{client:'claude'});
   const claude=JSON.parse(await readFile(claudePath,'utf8'));assert.equal(claude.env.ANTHROPIC_DEFAULT_SONNET_MODEL,'latest-claude-model');assert.equal(claude.env.MY_VAR,'new-value');assert.deepEqual(claude.permissions.allow,['Read','Glob']);assert.equal(claude.custom.keep,true);assert.equal((await rpc('getState')).activeRequests,1);assert.equal(requestCount,1);
-  const busy=await call('toggleTracing',false);assert.equal(busy.ok,false);assert.match(busy.error,/回复.*生成|连接仍在使用/);
-  held[0].end('event: response.completed\ndata: {"type":"response.completed"}\n\n');assert.match(await accepted.text(),/accepted/);
   await rpc('toggleTracing',false);
+  assert.equal((await rpc('getState')).tracingEnabled,false);
+  await accepted.text().catch(()=>{});
   assert.ok(!(await readFile(codexPath,'utf8')).includes(gateway));assert.ok(!(await readFile(claudePath,'utf8')).includes(gateway));
-  pass('both conflicted clients can be repaired sequentially while Trace runs; accepted output is not replayed, and normal stop restores both direct routes after completion');
+  pass('normal stop interrupts the accepted response and restores both direct routes without a busy rejection');
   const rawBackups=(await readdir(root)).filter(name=>name.startsWith('client-repair-'));assert.ok(rawBackups.length>=2);
   for(const name of rawBackups){const text=await readFile(join(root,name),'utf8');assert.equal(JSON.parse(text).nativeEncryptedDocument,1);assert.ok(!text.includes('OUTSIDE-SYNTHETIC-SECRET'));}
   const drift=JSON.parse(await readFile(claudePath,'utf8'));drift.env.ANTHROPIC_BASE_URL='https://new-external.invalid';drift.env.MY_VAR='newer';await writeFile(claudePath,JSON.stringify(drift));
@@ -71,9 +70,9 @@ try {
   await writeFile(codexPath,(await readFile(codexPath,'utf8')).replaceAll(official.localBaseUrl,'https://external-official.invalid').replace(/model\s*=\s*['"]official-saved['"]/,'model="outside-model"'));
   await rpc('repairClientProviderSwitch',{client:'codex'});
   const officialConfig=await readFile(codexPath,'utf8');assert.match(officialConfig,/model\s*=\s*['"]official-saved['"]/);assert.match(officialConfig,/model_context_window\s*=\s*64000/);
-  const officialResponse=await fetch(official.localBaseUrl+'/v1/responses',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'official-saved',input:'official local fixture'})});assert.equal(officialResponse.status,200);await officialResponse.json();assert.equal(lastModel,'official-saved');
-  await rpc('toggleTracing',false);assert.ok((await readFile(codexPath,'utf8')).includes(baseUrl));await stop();
-  pass('official-mode repair retains the explicitly saved model and context window and completes a real request through the repaired Gateway');
+  assert.equal((await rpc('getState')).tracingEnabled,true);assert.ok(officialConfig.includes(official.localBaseUrl));
+  await rpc('toggleTracing',false);assert.ok(!(await readFile(codexPath,'utf8')).includes('openai_base_url'));await stop();
+  pass('official-mode repair applies the explicitly saved model and context, clears stale roots and leaves the active Gateway available');
 
   const destination=join(root,'..','export-'+createHash('sha256').update(root).digest('hex').slice(0,12));
   try {

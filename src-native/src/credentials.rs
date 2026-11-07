@@ -58,6 +58,7 @@ pub(super) fn protected(relative: &str) -> bool {
         "claude-direct.json",
         "client-direct-vscode.json",
         "gateway-recovery.json",
+        "gemini-continuations.json",
         "desktop-ledger.json",
         "desktop-sync-ledger.json",
         "desktop-recovery.json",
@@ -77,6 +78,7 @@ pub(super) fn protected(relative: &str) -> bool {
         || relative.starts_with("client-wiring-") && relative.ends_with(".json")
         || relative.starts_with("settings-backup-") && relative.ends_with(".json")
         || relative.starts_with("gateway-recovered-") && relative.ends_with(".json")
+        || relative.starts_with("desktop-released-") && relative.ends_with(".json")
         || relative.starts_with("codex/config-backup-") && relative.ends_with(".toml")
         || relative.starts_with("codex/backup-") && relative.ends_with(".toml")
 }
@@ -1740,6 +1742,37 @@ fn platform_key_for(_service: &str, _id: &str, _create: bool) -> Result<Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn released_desktop_archive_is_sealed_and_bound_to_its_path() {
+        let root = std::env::temp_dir().join(format!(
+            "deck-released-archive-test-{}-{}",
+            std::process::id(),
+            millis()
+        ));
+        let path = root.join("desktop-released-fixture.json");
+        assert!(protected("desktop-released-fixture.json"));
+        assert!(protected(
+            "credential-migration-backups/desktop-released-fixture.json"
+        ));
+        assert!(!protected("desktop-released-fixture.txt"));
+        registry().write().unwrap().push(Scope {
+            root: root.clone(),
+            id: "synthetic-released-archive".into(),
+            service: VALIDATION_SERVICE,
+            key: Zeroizing::new(vec![7; 32]),
+            encrypt: true,
+        });
+        let original = r#"{"token":"synthetic-archive-secret"}"#;
+        let sealed = encode(&path, original).unwrap();
+        assert!(envelope(&sealed).is_some());
+        assert!(!sealed.contains("synthetic-archive-secret"));
+        assert_eq!(decode(&path, sealed.clone()).unwrap(), original);
+        assert!(decode(&root.join("desktop-released-other.json"), sealed).is_err());
+        registry()
+            .write()
+            .unwrap()
+            .retain(|scope| scope.root != root);
+    }
     #[cfg(target_os = "macos")]
     #[test]
     fn private_webcrypto_key_survives_restart_and_rejects_corruption() {

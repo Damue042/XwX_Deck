@@ -786,5 +786,150 @@
         "cacheWrite"
       ]
     }
+  },
+  {
+    "name": "gemini-large-cached-prefix",
+    "wire": "gemini",
+    "raw": {
+      "promptTokenCount": 491177,
+      "cachedContentTokenCount": 488944,
+      "candidatesTokenCount": 112,
+      "thoughtsTokenCount": 22,
+      "totalTokenCount": 491311
+    },
+    "expected": {
+      "inputTotalTokens": 491177,
+      "inputUncachedTokens": 2233,
+      "cacheReadTokens": 488944,
+      "cacheCreationTokens": 0,
+      "outputTokens": 134,
+      "reasoningTokens": 22,
+      "toolUsePromptTokens": 0,
+      "totalTokens": 491311,
+      "incompleteFields": []
+    }
+  },
+  {
+    "name": "gemini-omitted-cache-is-zero",
+    "wire": "gemini",
+    "raw": {
+      "promptTokenCount": 100,
+      "candidatesTokenCount": 20,
+      "thoughtsTokenCount": 10,
+      "totalTokenCount": 130
+    },
+    "expected": {
+      "inputTotalTokens": 100,
+      "inputUncachedTokens": 100,
+      "cacheReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "outputTokens": 30,
+      "reasoningTokens": 10,
+      "totalTokens": 130,
+      "incompleteFields": []
+    }
+  },
+  {
+    "name": "gemini-tool-prompt-and-thoughts",
+    "wire": "gemini",
+    "raw": {
+      "promptTokenCount": 100,
+      "cachedContentTokenCount": 40,
+      "candidatesTokenCount": 20,
+      "thoughtsTokenCount": 10,
+      "toolUsePromptTokenCount": 5,
+      "totalTokenCount": 135
+    },
+    "expected": {
+      "inputTotalTokens": 105,
+      "inputUncachedTokens": 65,
+      "cacheReadTokens": 40,
+      "cacheCreationTokens": 0,
+      "outputTokens": 30,
+      "reasoningTokens": 10,
+      "toolUsePromptTokens": 5,
+      "totalTokens": 135,
+      "incompleteFields": []
+    }
+  },
+  {
+    "name": "gemini-zero-optional-counters-derived",
+    "wire": "gemini",
+    "raw": {
+      "promptTokenCount": 100,
+      "candidatesTokenCount": 20,
+      "totalTokenCount": 120
+    },
+    "expected": {
+      "inputTotalTokens": 100,
+      "inputUncachedTokens": 100,
+      "cacheReadTokens": 0,
+      "outputTokens": 20,
+      "reasoningTokens": 0,
+      "toolUsePromptTokens": 0,
+      "totalTokens": 120,
+      "incompleteFields": []
+    }
+  },
+  {
+    "name": "gemini-explicit-cache-storage-unknown",
+    "wire": "gemini",
+    "request": {
+      "cachedContent": "cachedContents/fixture"
+    },
+    "raw": {
+      "promptTokenCount": 100,
+      "cachedContentTokenCount": 40,
+      "candidatesTokenCount": 20,
+      "thoughtsTokenCount": 10,
+      "totalTokenCount": 130
+    },
+    "expected": {
+      "inputTotalTokens": 100,
+      "inputUncachedTokens": 60,
+      "cacheReadTokens": 40,
+      "outputTokens": 30,
+      "totalTokens": 130,
+      "incompleteFields": [
+        "cacheWrite"
+      ]
+    }
+  },
+  {
+    "name": "gemini-invalid-cache-not-default-zero",
+    "wire": "gemini",
+    "raw": {
+      "promptTokenCount": 100,
+      "cachedContentTokenCount": null,
+      "candidatesTokenCount": 20,
+      "thoughtsTokenCount": 10,
+      "totalTokenCount": 130
+    },
+    "expected": {
+      "inputTotalTokens": 100,
+      "outputTokens": 30,
+      "totalTokens": 130,
+      "invalidFields": [
+        "cacheRead"
+      ],
+      "incompleteFields": [
+        "input",
+        "cacheRead"
+      ]
+    }
+  },
+  {
+    "name": "gemini-no-usage-remains-unknown",
+    "wire": "gemini",
+    "raw": {},
+    "expected": {
+      "incompleteFields": [
+        "input",
+        "cacheRead",
+        "cacheWrite",
+        "output",
+        "total"
+      ]
+    }
   }
 ]

@@ -22,6 +22,7 @@ assert.equal(rate([session(model(0, 10)), session(model(90, 0))]), .1, 'weight t
 assert.equal(rate([session(model(100, 0))]), 0, 'explicit zero is known');
 for (const values of [[], [session(model(0, 0))], [{ traceCount: 1 }], [session(model(10, 1, 0, { version: 1 }))], [session(model(10, 1, 0, { incompleteFields: ['cacheRead'] }))], [session(model(10, 1, 0, { incompleteFields: ['cacheWrite'] }))], [session(model(-1, 5))], [session(model(10, NaN))], [session(model(10, 5, undefined, { cacheCreation: undefined }))]]) assert.equal(rate(values), null);
 assert.equal(rate([session(model(10, 10, 0, { incompleteFields: ['output'] }))]), .5, 'output is unrelated to input cache rate');
+assert.equal(rate([session(model(40,60,0,{inputTotal:100,inputTotalComplete:true,invalidFields:['total']}))]),.6,'invalid output-inclusive total does not invalidate known input/cache counters');
 assert.equal(rate([session(model(40, 60, 0, { inputTotal: 100, inputTotalComplete: true, incompleteFields: ['cacheWrite'] }))]), .6, 'inclusive total makes unknown writes irrelevant to hit rate');
 assert.equal(rate([session(model(40, 60, 0, { inputTotal: 100, inputTotalComplete: false, incompleteFields: ['cacheWrite'] }))]), null, 'partial additive totals stay unknown');
 

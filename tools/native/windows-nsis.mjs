@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { standardWindowsArtifact } from './windows-execution-level.mjs';
@@ -41,7 +42,7 @@ export async function buildWindowsSetup({ root, binary, output, version, failure
   root = resolve(root); binary = resolve(binary); output = resolve(output);
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw Error('Windows Setup requires a numeric version.');
   const home = await windowsNsis(root);
-  const work = join(root, 'test-results/windows-setup-build', version + (failureFixture ? '-failure-' + String(failureFixture) : ''));
+  const work = await mkdtemp(join(tmpdir(), 'xwx-setup-build-'));
   await mkdir(work, { recursive: true }); await mkdir(dirname(output), { recursive: true });
   const skin = join(work, 'XwXSetupSkin.dll');
   // This small Win32 skin belongs to the NSIS installer, never the application runtime.
@@ -54,8 +55,14 @@ export async function buildWindowsSetup({ root, binary, output, version, failure
   if (configured.status) throw Error('Cannot initialize the MSVC x86 compiler.');
   const compilerEnv = { ...process.env };
   for (const line of configured.stdout.split(/\r?\n/)) { const at = line.indexOf('='); if (at > 0) compilerEnv[line.slice(0, at)] = line.slice(at + 1); }
-  await writeFile(join(work, 'skin.def'), 'LIBRARY XwXSetupSkin\nEXPORTS\nSkin=_Skin@16\nField=_Field@8\nChooseFolder=_ChooseFolder@16\nFolderOpenMilliseconds=_FolderOpenMilliseconds@0\n');
-  const compiled = spawnSync('cl.exe', ['/nologo', '/LD', '/MT', '/O2', '/std:c++17', '/utf-8', '/Brepro', '/experimental:deterministic', `/pathmap:${root}=/src`, join(root, 'tools/native/windows-setup-skin.cpp'), `/Fo${join(work, 'skin.obj')}`, `/Fe${skin}`, '/link', `/DEF:${join(work, 'skin.def')}`, 'user32.lib', 'gdi32.lib', 'comctl32.lib', 'uxtheme.lib', 'gdiplus.lib', 'ole32.lib', 'shell32.lib', 'uuid.lib'], { cwd: work, env: compilerEnv, encoding: 'utf8', windowsHide: true });
+  // Embed the same Urbanist wordmark as the app, privately loaded by the skin.
+  const resource = join(work, 'skin.rc'), compiledResource = join(work, 'skin.res');
+  const resourcePath = path => path.replaceAll('\\', '/').replaceAll('"', '\\"');
+  await writeFile(resource, `501 RCDATA "${resourcePath(join(root, 'assets/fonts/urbanist-setup-wordmark.ttf'))}"\n502 RCDATA "${resourcePath(join(root, 'assets/fonts/urbanist-OFL.txt'))}"\n`);
+  const resources = spawnSync('rc.exe', ['/nologo', '/fo', compiledResource, resource], { cwd: work, env: compilerEnv, encoding: 'utf8', windowsHide: true });
+  if (resources.error || resources.status) throw Error(resources.error?.message || resources.stdout + resources.stderr);
+  await writeFile(join(work, 'skin.def'), 'LIBRARY XwXSetupSkin\nEXPORTS\nSkin=_Skin@16\nField=_Field@8\nFailure=_Failure@8\nChooseFolder=_ChooseFolder@16\nFolderOpenMilliseconds=_FolderOpenMilliseconds@0\n');
+  const compiled = spawnSync('cl.exe', ['/nologo', '/LD', '/MT', '/O2', '/std:c++17', '/utf-8', '/Brepro', '/experimental:deterministic', `/pathmap:${root}=/src`, join(root, 'tools/native/windows-setup-skin.cpp'), `/Fo${join(work, 'skin.obj')}`, `/Fe${skin}`, '/link', compiledResource, `/DEF:${join(work, 'skin.def')}`, 'user32.lib', 'gdi32.lib', 'comctl32.lib', 'uxtheme.lib', 'gdiplus.lib', 'dwmapi.lib', 'ole32.lib', 'shell32.lib', 'uuid.lib'], { cwd: work, env: compilerEnv, encoding: 'utf8', windowsHide: true });
   await writeFile(join(work, 'skin-build.log'), (compiled.stdout || '') + (compiled.stderr || ''));
   if (compiled.error || compiled.status) throw Error(compiled.error?.message || compiled.stdout + compiled.stderr);
   let template = await readFile(join(root, 'tools/native/windows-setup.nsi'), 'utf8');

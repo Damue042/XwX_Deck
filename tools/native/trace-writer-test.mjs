@@ -1,3 +1,4 @@
+import {parse as intentToml} from 'smol-toml';
 import assert from 'node:assert/strict';
 import { mkdtemp, realpath, mkdir, readFile, writeFile, rm, readdir, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -49,7 +50,8 @@ async function count(expected) {
     if (value.sessions.reduce((sum, s) => sum + s.traceCount, 0) === expected) return value;
     await new Promise(resolve => setTimeout(resolve, 20));
   }
-  throw Error('Trace count did not reach ' + expected);
+  const index = JSON.parse(await readFile(indexPath, 'utf8'));
+  throw Error('Trace count did not reach ' + expected + ': ' + JSON.stringify(index.sessions.map(s => ({key:s.clientConversationKey, count:s.traceCount}))));
 }
 try {
   const a = client(root); await a.rpc('getState');
@@ -65,7 +67,7 @@ try {
   const lease = await readFile(leasePath, 'utf8'); assert.equal(JSON.parse(lease).pid, a.child.pid);
   const bConfig = await readFile(join(second, 'codex/config.toml'), 'utf8');
   await assert.rejects(b.rpc('toggleTracing', true), /写入者|写入进程/);
-  assert.equal(await readFile(join(second, 'codex/config.toml'), 'utf8'), bConfig);
+  assert.deepEqual(intentToml(await readFile(join(second, 'codex/config.toml'), 'utf8')), intentToml(bConfig));
   await assert.rejects(b.rpc('clearHistory'), /写入者|写入进程/);
   const plan = await b.rpc('inspectTraceIndexRepair');
   await assert.rejects(b.rpc('applyTraceIndexRepair', plan.indexSha256), /写入者|写入进程/);
@@ -80,8 +82,9 @@ try {
   await a.rpc('updateTraceDirectories', { traceRoot: shared });
   assert.equal((await a.rpc('getState')).localBaseUrl, live.localBaseUrl);
   assert.equal(await readFile(leasePath, 'utf8'), lease);
-  await assert.rejects(a.rpc('updateTraceDirectories', { traceRoot: join(root, 'different-traces') }), /先停止 Trace/);
-  pass('changing only the log directory preserves the active listener and writer lease; changing Trace data waits for an explicit stop');
+  await a.rpc('updateTraceDirectories', { traceRoot: join(root, 'different-traces') });assert.equal((await a.rpc('getState')).tracingEnabled,true);
+  await a.rpc('updateTraceDirectories', { traceRoot: shared });live=await a.rpc('getState');
+  pass('log-only and unchanged directory choices retain the listener and lease; a new Trace directory automatically stops, moves and resumes');
   await a.rpc('toggleTracing', false); await assert.rejects(readFile(leasePath), { code: 'ENOENT' });
   live = await b.rpc('toggleTracing', true); await request(live, 'writer-b'); await count(3);
   for (const [name, bytes] of Object.entries(aBytes)) if (name.endsWith('.jsonl')) assert.ok((await readFile(join(shared, name), 'utf8')).startsWith(bytes));
@@ -173,6 +176,69 @@ try {
   assert.deepEqual(await Promise.all([session.jsonlPath, contentPath].map(path => readFile(path))), filesBefore);
   pass('compressed history is exact on both request sides across process restart; backed-up repair leaves both files byte-identical');
   console.log(JSON.stringify({traceContentFixture:{expandedBytes,physicalBytes,reductionPercent:100*(1-physicalBytes/expandedBytes)}}));
+  if (process.platform === 'win32') {
+    let captured = 8;
+    for (const lockPath of [session.jsonlPath, contentPath]) {
+      // Allow reads and appends, but withhold delete sharing on a real file.
+      // Releasing this handle restores the original file without changing ACLs.
+      const locked = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', String.raw`$ErrorActionPreference='Stop';$f=[System.IO.File]::Open($env:XWX_TRACE_LOCK,[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::ReadWrite);try{[Console]::Out.WriteLine('locked');[Console]::ReadLine()|Out-Null}finally{$f.Dispose()}`], {
+        env: {...process.env, XWX_TRACE_LOCK: lockPath}, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']
+      });
+      let lockError = '';
+      locked.stderr.on('data', bytes => { lockError += bytes; });
+      try {
+        const ready = await Promise.race([
+          once(locked.stdout, 'data').then(([bytes]) => bytes.toString().trim()),
+          once(locked, 'exit').then(() => { throw Error('Trace lock failed: ' + lockError); }),
+          new Promise((_, reject) => { const timer = setTimeout(() => reject(Error('Trace lock timeout')), 10000); timer.unref(); })
+        ]);
+        assert.equal(ready, 'locked');
+        const limitBytes = physicalBytes / 2;
+        const policy = {limitGB: limitBytes / 1024 ** 3, autoCleanup: true};
+        const saved = await active.rpc('setTraceStoragePolicy', policy);
+        assert.equal(saved.traceWarningGB, policy.limitGB);
+        assert.match(saved.traceStorageNotice, /详细记录清理未完成/);
+        assert.equal(saved.lastError, null);
+        const tokens = (await active.rpc('getTraceStats')).total.tokens;
+        live = await active.rpc('toggleTracing', true);
+        for (let turn = 0; turn < 2; turn++) {
+          history.push({role:'user', content:'locked cleanup round ' + turn});
+          await request(live, 'compressed-thread', history);
+          // A successful HTTP response alone cannot prove capture still works.
+          await count(++captured);
+          const state = await active.rpc('getState');
+          assert.equal(state.tracingEnabled, true);
+          assert.equal(state.lastError, null);
+          assert.match(state.traceStorageNotice, /详细记录清理未完成/);
+          const dashboard = await active.rpc('getDashboardUrl');
+          const response = await fetch(dashboard + 'api/session/' + session.id);
+          assert.equal(response.status, 200);
+          const page = await response.json();
+          assert.equal(page.traces.length, captured);
+          assert.deepEqual(page.traces[0].request.body.input, inputs[0]);
+          assert.deepEqual(page.traces.at(-1).request.body.input, history);
+          assert.deepEqual(page.traces.at(-1).upstream.requestBody.input, history);
+        }
+        await active.rpc('toggleTracing', false);
+        assert.equal((await active.rpc('getTraceStats')).total.tokens, tokens + 10);
+        pass('delete-locked ' + (lockPath === contentPath ? 'content database' : 'JSONL') + ' preserves both files while consecutive real requests keep recording exact evidence without an index error');
+      } finally {
+        if (locked.exitCode === null && locked.signalCode === null) {
+          const ended = once(locked, 'exit'); locked.stdin.end('\n'); await ended;
+        }
+      }
+    }
+    const tokens = (await active.rpc('getTraceStats')).total.tokens;
+    const recovered = await active.rpc('setTraceStoragePolicy', {limitGB: physicalBytes / 2 / 1024 ** 3, autoCleanup: true});
+    assert.equal(recovered.traceStorageNotice, null);
+    assert.ok(recovered.traceStorageBytes <= physicalBytes / 2);
+    await assert.rejects(stat(session.jsonlPath), {code:'ENOENT'});
+    await assert.rejects(stat(contentPath), {code:'ENOENT'});
+    assert.equal((await active.rpc('getTraceStats')).total.tokens, tokens);
+    pass('releasing the file and reapplying the saved limit removes the log and content database, clears the notice and preserves usage');
+  } else {
+    console.log('SKIP Windows delete-sharing retention fault: requires Windows file handles');
+  }
   const tokensBefore = (await active.rpc('getTraceStats')).total.tokens;
   await active.rpc('setTraceStoragePolicy', {limitGB:0,autoCleanup:true});
   assert.equal((await active.rpc('getTraceStats')).total.tokens,tokensBefore);

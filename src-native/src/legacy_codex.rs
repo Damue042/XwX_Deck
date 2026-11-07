@@ -1,7 +1,6 @@
 //! Legacy Codex lifecycle journals, read from the actual Electron managers.
 //! Dead owned routes are detached without reviving the former localhost helper.
 use super::*;
-use std::net::TcpStream;
 
 fn owned_local(url: &str) -> bool {
     super::legacy_recovery::endpoint(url).is_some_and(|a| {
@@ -17,17 +16,6 @@ fn usable_direct(url: &str) -> bool {
             && u.password().is_none()
             && !owned_local(url)
     })
-}
-fn check_dead(url: &str) -> Result<()> {
-    if let Some(address) = super::legacy_recovery::endpoint(url).filter(|a| {
-        (crate::edition::config::GATEWAY_PORT..=crate::edition::config::GATEWAY_PORT + 9)
-            .contains(&a.port())
-    }) {
-        if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
-            return Err("旧版 Codex Gateway 仍在运行，请先停止旧版 Trace；现有请求未中断".into());
-        }
-    }
-    Ok(())
 }
 fn field<'a>(d: &'a DocumentMut, id: &str, key: &str) -> Option<&'a Item> {
     if id.is_empty() {
@@ -106,6 +94,7 @@ const DIRECT_PROVIDER_FIELDS: &[&str] = &[
 ];
 
 /// Keep accepted user edits outside Deck's ownership on subsequent rewrites.
+#[cfg(test)]
 pub(super) fn rebase_external_direct_fields(
     baseline: &mut DocumentMut,
     current: &DocumentMut,
@@ -195,8 +184,14 @@ impl Pilot {
         if source.len() > 16 * 1024 * 1024 {
             return Err("旧 Codex 账本过大，已保留".into());
         }
-        let record: Value =
-            serde_json::from_str(&source).map_err(|_| "旧 Codex 账本损坏，原内容已保留")?;
+        let record: Value = match serde_json::from_str(&source) {
+            Ok(record) => record,
+            Err(_) => {
+                self.archive_legacy_codex(name, &source)?;
+                self.consume_legacy_codex(name, &source)?;
+                return Ok(None);
+            }
+        };
         if !record["version"]
             .as_u64()
             .is_some_and(|v| versions.contains(&v))
@@ -234,7 +229,6 @@ impl Pilot {
             {
                 return Err("旧 Codex 暂停账本的直连信息无效，未恢复死亡地址".into());
             }
-            check_dead(text(&record, "originalBaseUrl"))?;
             let provider = if record["version"] == 1 {
                 "xwx_deck"
             } else {
@@ -263,10 +257,8 @@ impl Pilot {
                     .unwrap_or("");
                 let original = text(&record, "originalBaseUrl");
                 let direct = text(&record, "directBaseUrl");
-                if actual == original && owned_local(original) {
+                if (actual == original && owned_local(original)) || owned_local(actual) {
                     patch(&mut document, id, key, Some(&value(direct)));
-                } else if owned_local(actual) {
-                    return Err("旧 Codex 暂停字段的本地地址被外部修改，原内容已保留".into());
                 }
                 // Both an already bypassed route and a new external choice are
                 // retained. Never reintroduce originalBaseUrl after old exit.
@@ -385,14 +377,18 @@ impl Pilot {
                 self.consume_legacy_codex(name, &source)?;
                 return Ok(None);
             }
-            return Err("新旧 Codex 直连账本同时存在，原配置与记录已保留".into());
+            self.archive_legacy_codex(name, &source)?;
+            self.consume_legacy_codex(name, &source)?;
+            return Ok(None);
         }
         let staged = self.root.join("codex-direct-config-state.json");
         if let Some(existing) = read(&staged)? {
             let existing: Value =
                 serde_json::from_str(&existing).map_err(|_| "Codex 迁移账本损坏，已保留")?;
             if existing["publicSourceSha256"] != hash {
-                return Err("新旧 Codex 直连账本同时存在，原配置与记录已保留".into());
+                self.archive_legacy_codex(name, &source)?;
+                self.consume_legacy_codex(name, &source)?;
+                return Ok(None);
             }
             return Ok(Some(source));
         }
@@ -553,15 +549,12 @@ impl Pilot {
             {
                 baseline.remove(key);
             }
-            if let Some(actual) = next
+            if next
                 .get(key)
                 .and_then(Item::as_str)
                 .filter(|s| owned_local(s))
+                .is_some()
             {
-                check_dead(actual)?;
-                if semantic(next.get(key)) != semantic(written.get(key)) {
-                    return Err("旧 Codex 根路由已被外部修改，未覆盖".into());
-                }
                 patch(&mut next, "", key, baseline.get(key));
             }
         }
@@ -581,14 +574,6 @@ impl Pilot {
                 .and_then(Item::as_str)
                 .unwrap_or("")
                 .to_string();
-            if owned_local(&actual) {
-                check_dead(&actual)?;
-                if semantic(provider_field(&next, id, "base_url"))
-                    != semantic(provider_field(&written, id, "base_url"))
-                {
-                    return Err(format!("旧 Codex {id} 本地路由已被外部修改，未覆盖"));
-                }
-            }
             if owned_local(&old) || (owned_local(&actual) && !usable_direct(&old)) {
                 let matches: Vec<_> = definitions
                     .iter()
@@ -691,7 +676,9 @@ impl Pilot {
             let existing: Value =
                 serde_json::from_str(&existing).map_err(|_| "新 Codex 直连账本损坏，未覆盖")?;
             if existing["legacySourceSha256"] != hash {
-                return Err("新旧 Codex 直连账本同时存在，原配置与记录已保留".into());
+                self.archive_legacy_codex(name, &source)?;
+                self.consume_legacy_codex(name, &source)?;
+                return Ok(());
             }
         }
         self.archive_legacy_codex(name, &source)?;

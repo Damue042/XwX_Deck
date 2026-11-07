@@ -37,6 +37,9 @@ pub(super) fn adapter_supported(_adapter: &str) -> bool {
 pub(super) fn default_protocol(_adapter: &str) -> &str {
     "responses"
 }
+pub(super) fn disable_response_builtins(_p: &Provider, _wire: &str) -> bool {
+    false
+}
 pub(super) fn endpoint(_p: &Provider, _wire: &str) -> Option<String> {
     None
 }

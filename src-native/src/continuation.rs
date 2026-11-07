@@ -65,10 +65,18 @@ fn checkpoint(item: &Value) -> Result<Option<Value>> {
         json!({"role":"user","content":format!("Continue from this context checkpoint without repeating completed work:\n{text}")}),
     ))
 }
+fn is_history_item(item: &Value) -> bool {
+    item["type"] != "compaction_trigger"
+}
+
 fn portable(input: &Value) -> Result<(Vec<Value>, bool)> {
     let mut out = vec![];
     let mut complete = true;
     for mut item in items(input) {
+        // A trigger controls this request; it is never conversation history.
+        if !is_history_item(&item) {
+            continue;
+        }
         if let Some(checkpoint) = checkpoint(&item)? {
             out.push(checkpoint);
             continue;
@@ -95,6 +103,13 @@ fn portable(input: &Value) -> Result<(Vec<Value>, bool)> {
 fn official_input(input: Vec<Value>) -> Result<Vec<Value>> {
     let mut output = vec![];
     for mut item in input {
+        // Earlier bridge versions emitted fc_ IDs for custom calls. Repair the
+        // item identifier only; call_id remains the tool-result pairing key.
+        if item["type"] == "custom_tool_call" {
+            if let Some(id) = text(&item, "id").strip_prefix("fc_") {
+                item["id"] = json!(format!("ctc_{id}"));
+            }
+        }
         if item["type"] != "reasoning" {
             output.push(item);
             continue;
@@ -141,7 +156,26 @@ pub(super) fn strict_responses(body: &Value) -> Result<Value> {
     }
     Ok(body)
 }
+
+// `output.encrypted_content` is a native ChatGPT/Codex extension, not the
+// public Responses include selector `reasoning.encrypted_content`. API peers
+// need not implement that extension. Do not guess encrypted-state capability
+// from a model name, alias the selector, or erase explicitly requested public
+// includes. The original request remains in Trace; opaque input is unrelated.
+fn responses_include(body: &mut Value, provider: &Provider) {
+    if provider.oauth {
+        return;
+    }
+    if let Some(include) = body.get_mut("include").and_then(Value::as_array_mut) {
+        // Invalid requests must still fail visibly at the upstream; removing
+        // one entry must not hide a malformed include value.
+        if include.iter().all(Value::is_string) {
+            include.retain(|value| value.as_str() != Some("output.encrypted_content"));
+        }
+    }
+}
 fn restored_prefix(current: Vec<Value>, mut recovered: Vec<Value>) -> Vec<Value> {
+    recovered.retain(is_history_item);
     let is_instruction = |item: &Value| ["system", "developer"].contains(&text(item, "role"));
     let mut instructions: Vec<_> = current.into_iter().filter(is_instruction).collect();
     if instructions.is_empty() {
@@ -153,7 +187,12 @@ fn restored_prefix(current: Vec<Value>, mut recovered: Vec<Value>) -> Vec<Value>
 }
 fn materialize(saved: &Value, home: &Path, session: &str) -> Result<Option<Vec<Value>>> {
     if saved["complete"] != false {
-        return Ok(Some(items(&saved["input"])));
+        return Ok(Some(
+            items(&saved["input"])
+                .into_iter()
+                .filter(is_history_item)
+                .collect(),
+        ));
     }
     let hash = text(&saved["checkpoint"], "hash");
     let Some(at) = saved["checkpoint"]["at"]
@@ -173,7 +212,24 @@ fn materialize(saved: &Value, home: &Path, session: &str) -> Result<Option<Vec<V
     };
     let mut restored = restored_prefix(input[..at].to_vec(), recovered);
     restored.extend_from_slice(&input[at..]);
+    restored.retain(is_history_item);
     Ok(Some(restored))
+}
+
+fn sanitize_history(input: &mut Vec<Value>, checkpoint: &mut Option<Value>) {
+    if let Some(reference) = checkpoint.as_mut() {
+        if let Some(at) = reference["at"]
+            .as_u64()
+            .and_then(|at| usize::try_from(at).ok())
+            .filter(|at| *at <= input.len())
+        {
+            reference["at"] = json!(input[..at]
+                .iter()
+                .filter(|item| is_history_item(item))
+                .count());
+        }
+    }
+    input.retain(is_history_item);
 }
 
 // Persist a position and digest for unresolved compaction, not its ciphertext.
@@ -192,15 +248,19 @@ fn checkpoint_reference(input: &Value) -> Result<Option<Value>> {
     }
     Ok(reference)
 }
-pub(super) fn expand(
+fn expand_with_recovery(
     root: &Path,
     codex_home: &Path,
     provider: &Provider,
     session: &str,
     body: &Value,
     required: bool,
-) -> Result<Value> {
+) -> Result<(Value, usize)> {
     let mut body = body.clone();
+    let mut recovered_prefix = 0;
+    if !required {
+        responses_include(&mut body, provider);
+    }
     let dir = directory(root, provider, session);
     let origin = owner(provider);
     let (ledger, cached) = {
@@ -243,6 +303,7 @@ pub(super) fn expand(
                 let mut input = materialize(&stored, codex_home, session)?.ok_or(
                     "缺少可恢复的压缩上下文，请回到原服务生成明文摘要或重新发送完整上下文",
                 )?;
+                recovered_prefix = input.len();
                 input.extend(items(&body["input"]));
                 body["input"] = json!(input);
                 if body["instructions"].is_null() && !stored["instructions"].is_null() {
@@ -333,6 +394,7 @@ pub(super) fn expand(
                         // rather than duplicating tool calls or old instructions.
                         input = restored_prefix(input, recovered);
                     }
+                    recovered_prefix = input.len();
                     continue;
                 }
                 if let Some(object) = item.as_object_mut() {
@@ -350,12 +412,23 @@ pub(super) fn expand(
         input.push(item);
     }
     if provider.official || provider.oauth {
+        let suffix = input.split_off(recovered_prefix.min(input.len()));
         input = official_input(input)?;
+        recovered_prefix = input.len();
+        input.extend(official_input(suffix)?);
+    } else {
+        // Native clients attach internal ChatGPT rendering metadata to messages.
+        // Public Responses peers reject it; phase, text and tool pairing stay.
+        for item in &mut input {
+            if let Some(object) = item.as_object_mut() {
+                object.remove("internal_chat_message_metadata_passthrough");
+            }
+        }
     }
     if input != before_input {
         body["input"] = json!(input);
     }
-    Ok(body)
+    Ok((body, recovered_prefix))
 }
 
 pub(super) async fn prepare(
@@ -365,7 +438,7 @@ pub(super) async fn prepare(
     session: &str,
     body: &Value,
     required: bool,
-) -> Result<Value> {
+) -> Result<(Value, usize)> {
     let (root, home, provider, session, body) = (
         root.to_path_buf(),
         codex_home.to_path_buf(),
@@ -373,9 +446,11 @@ pub(super) async fn prepare(
         session.to_string(),
         body.clone(),
     );
-    tokio::task::spawn_blocking(move || expand(&root, &home, &provider, &session, &body, required))
-        .await
-        .map_err(err)?
+    tokio::task::spawn_blocking(move || {
+        expand_with_recovery(&root, &home, &provider, &session, &body, required)
+    })
+    .await
+    .map_err(err)?
 }
 // A long-lived client retains its launch model. Only follow Deck's explicitly
 // chosen default when this native session previously used that default. An
@@ -386,7 +461,7 @@ pub(super) fn selected_model(
     session: &str,
     model: &str,
 ) -> Result<String> {
-    if session.is_empty() || provider.codex_model.is_empty() {
+    if session.is_empty() || session.ends_with(':') || provider.codex_model.is_empty() {
         return Ok(model.into());
     }
     let _lock = CACHE_LOCK.lock().map_err(err)?;
@@ -448,6 +523,9 @@ pub(super) fn save(
     }
     let (output, _) = portable(&response["output"])?;
     input.extend(output);
+    // Old previous-response snapshots may still contain a trigger. Adjust an
+    // opaque checkpoint's offset before removing it, preserving exact recovery.
+    sanitize_history(&mut input, &mut checkpoint);
     let name = storage::digest(id.as_bytes());
     let origin = owner(provider);
     let source=json!({"at":millis() as u64,"owner":origin,"model":body["model"],"complete":complete,"checkpoint":checkpoint,"instructions":instructions,"input":input}).to_string();
@@ -541,6 +619,146 @@ pub(super) fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_client_metadata_is_not_sent_to_public_api_peers() {
+        let original = json!({"input":[{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"keep"}],"internal_chat_message_metadata_passthrough":{"content_item_metadata":{}}}]});
+        let root = std::env::temp_dir().join(format!(
+            "xwx-metadata-unit-{}-{}",
+            std::process::id(),
+            millis()
+        ));
+        let (public, _) = expand_with_recovery(
+            &root,
+            &root,
+            &Provider::default(),
+            "fixture",
+            &original,
+            false,
+        )
+        .unwrap();
+        assert!(public["input"][0]
+            .get("internal_chat_message_metadata_passthrough")
+            .is_none());
+        assert_eq!(public["input"][0]["phase"], "commentary");
+        assert_eq!(
+            public["input"][0]["content"],
+            original["input"][0]["content"]
+        );
+        let official = Provider {
+            official: true,
+            ..Provider::default()
+        };
+        assert_eq!(
+            expand_with_recovery(&root, &root, &official, "fixture", &original, false)
+                .unwrap()
+                .0,
+            original
+        );
+    }
+    #[test]
+    fn request_triggers_are_not_portable_history_but_remain_in_current_requests() {
+        let original =
+            json!({"input":[{"role":"user","content":"keep"},{"type":"compaction_trigger"}]});
+        let (history, complete) = portable(&original["input"]).unwrap();
+        assert!(complete);
+        assert_eq!(history, vec![original["input"][0].clone()]);
+        assert_eq!(strict_responses(&original).unwrap(), original);
+        let legacy = json!({"complete":true,"input":original["input"]});
+        assert_eq!(
+            materialize(&legacy, Path::new("unused"), "fixture").unwrap(),
+            Some(history)
+        );
+    }
+
+    #[test]
+    fn old_trigger_removal_adjusts_the_exact_checkpoint_position() {
+        let mut input = vec![
+            json!({"role":"system","content":"instructions"}),
+            json!({"type":"compaction_trigger"}),
+            json!({"role":"user","content":"before"}),
+            json!({"role":"user","content":"after"}),
+        ];
+        let mut checkpoint = Some(json!({"at":3,"hash":"exact-checkpoint"}));
+        sanitize_history(&mut input, &mut checkpoint);
+        assert_eq!(
+            checkpoint.unwrap(),
+            json!({"at":2,"hash":"exact-checkpoint"})
+        );
+        assert_eq!(
+            input
+                .iter()
+                .map(|item| text(item, "content"))
+                .collect::<Vec<_>>(),
+            vec!["instructions", "before", "after"]
+        );
+    }
+    #[test]
+    fn legacy_custom_ids_are_repaired_without_changing_tool_pairing() {
+        let fixed = strict_responses(&json!({"input":[{"type":"custom_tool_call","id":"fc_xwx_gemini_legacy","call_id":"xwx_gemini_legacy","name":"edit","input":"patch"},{"type":"custom_tool_call_output","call_id":"xwx_gemini_legacy","output":"done"}]})).unwrap();
+        assert_eq!(fixed["input"][0]["id"], "ctc_xwx_gemini_legacy");
+        assert_eq!(fixed["input"][0]["call_id"], fixed["input"][1]["call_id"]);
+    }
+    #[test]
+    fn responses_include_separates_native_extension_from_public_selectors() {
+        let original = json!({"include":["message.output_text.logprobs","output.encrypted_content","reasoning.encrypted_content","future.extension"],"input":[{"type":"reasoning","encrypted_content":"opaque"},{"type":"function_call","call_id":"kept"}]});
+        for model in ["vendor/reasoner-a", "unrelated/code-b"] {
+            let provider = Provider {
+                codex_model: model.into(),
+                ..Provider::default()
+            };
+            let mut body = original.clone();
+            responses_include(&mut body, &provider);
+            assert_eq!(
+                body["include"],
+                json!([
+                    "message.output_text.logprobs",
+                    "reasoning.encrypted_content",
+                    "future.extension"
+                ])
+            );
+            assert_eq!(body["input"], original["input"]);
+        }
+        assert_eq!(original["include"][1], "output.encrypted_content");
+        let mut native = original.clone();
+        responses_include(
+            &mut native,
+            &Provider {
+                oauth: true,
+                ..Provider::default()
+            },
+        );
+        assert_eq!(native, original);
+        let mut public_official = original.clone();
+        responses_include(
+            &mut public_official,
+            &Provider {
+                official: true,
+                ..Provider::default()
+            },
+        );
+        assert!(!public_official["include"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("output.encrypted_content")));
+    }
+    #[test]
+    fn responses_include_does_not_hide_invalid_or_unknown_requests() {
+        for original in [
+            json!({"input":"fixture"}),
+            json!({"include":["reasoning.encrypted_content"]}),
+            json!({"include":["future.extension"]}),
+            json!({"include":"output.encrypted_content"}),
+            json!({"include":["output.encrypted_content",17]}),
+            json!({"include":null}),
+        ] {
+            let mut body = original.clone();
+            responses_include(&mut body, &Provider::default());
+            assert_eq!(body, original);
+        }
+        let mut only = json!({"include":["output.encrypted_content","output.encrypted_content"]});
+        responses_include(&mut only, &Provider::default());
+        assert_eq!(only, json!({"include":[]}));
+    }
     #[test]
     fn strict_responses_preserves_foreign_text_tool_order_and_original_request() {
         let original = json!({"model":"fixture", "input":[

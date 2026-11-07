@@ -1,5 +1,7 @@
 # 工程文档
 
+最新共享功能、Windows 验证和 Mac 接续见 [本轮核对](maintenance/public-parity-20261107.md)。
+
 模型目录的算法优化、资料失效规则和大量模型实测见 [模型目录索引优化验收](model-catalog-index-acceptance.md)。
 
 2026-10-27 Windows 最新本地候选见 [备份与交互验收](backup-history-windows-acceptance.md)。制品已验证，尚未发布。

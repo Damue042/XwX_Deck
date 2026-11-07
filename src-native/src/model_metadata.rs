@@ -79,7 +79,7 @@ struct ReferenceMatch {
 /// match cache can retain stale capabilities after a reference refresh.
 pub(super) struct ReferenceIndex<'a> {
     rows: &'a [Value],
-    stages: [std::collections::HashMap<(bool, String), ReferenceMatch>; 5],
+    stages: [std::collections::HashMap<(bool, String), ReferenceMatch>; 6],
 }
 
 impl<'a> ReferenceIndex<'a> {
@@ -141,6 +141,9 @@ impl<'a> ReferenceIndex<'a> {
                     .into_iter()
                     .filter(|short| !short || allow_short)
                 {
+                    if primary_name {
+                        index.insert(5, short, canonical_name.clone(), position, &targets);
+                    }
                     index.insert(2, short, canonical_name.clone(), position, &targets);
                     // Dated queries accept any matching name. Undated queries
                     // accept only names with a real date suffix, as before.
@@ -190,6 +193,12 @@ impl<'a> ReferenceIndex<'a> {
             ),
         ] {
             if let Some(found) = self.stages[stage].get(&(short, key)) {
+                if found.ambiguous && stage == 1 && short {
+                    return self.stages[5]
+                        .get(&(short, canonical(&id)))
+                        .filter(|primary| !primary.ambiguous && primary.priority == found.priority)
+                        .map(|primary| &self.rows[primary.row]);
+                }
                 // Ambiguity at a stronger match level must not fall through.
                 return (!found.ambiguous).then(|| &self.rows[found.row]);
             }
@@ -584,11 +593,39 @@ pub(super) fn find_reference<'a>(rows: &'a [Value], model: &str) -> Option<&'a V
                 }))
             })
             .collect();
-        return if targets.len() == 1 {
-            matches.first().copied()
-        } else {
-            None
-        };
+        if targets.len() == 1 {
+            return matches.first().copied();
+        }
+        if level != 1 || id.contains('/') {
+            return None;
+        }
+        let primary: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                let model = row["modelId"]
+                    .as_str()
+                    .or_else(|| row["tokens"][0].as_str())
+                    .unwrap_or("");
+                row["referencePriority"].as_u64().unwrap_or(0) == best
+                    && (!row["canonicalModelId"].is_null() || !model.contains('/'))
+                    && [model, text(row, "canonicalModelId")]
+                        .into_iter()
+                        .filter(|name| !name.is_empty())
+                        .any(|name| canonical(&norm(name)) == canonical(&id))
+            })
+            .collect();
+        let targets: std::collections::BTreeSet<_> = primary
+            .iter()
+            .map(|row| {
+                norm(row["canonicalModelId"].as_str().unwrap_or_else(|| {
+                    row["modelId"]
+                        .as_str()
+                        .or_else(|| row["tokens"][0].as_str())
+                        .unwrap_or("")
+                }))
+            })
+            .collect();
+        return (targets.len() == 1).then(|| primary[0]);
     }
     None
 }
@@ -598,7 +635,64 @@ fn is_owner(provider: &str) -> bool {
             .expect("embedded providers");
     owners.iter().any(|p| p == owner_id(provider)) || ["tencent", "meta"].contains(&provider)
 }
+// models.dev can point a separately priced owner variant, such as a highspeed
+// tier, at its base model. The owner's own list price keeps that variant distinct.
+fn priced_variant_target(
+    provider: &str,
+    id: &str,
+    raw: &Value,
+    catalog: &Value,
+    target: String,
+) -> String {
+    let (owner, base) = target.split_once('/').unwrap_or(("", ""));
+    if owner_id(owner) != owner_id(provider) || base.is_empty() || base == norm(id) {
+        return target;
+    }
+    let base_cost = catalog["models"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(other, _)| norm(other) == base)
+        .and_then(|(_, row)| cost_rates(&row["cost"]));
+    let own_cost = cost_rates(&raw["cost"]);
+    match (own_cost, base_cost) {
+        (Some(own), Some(base))
+            if own["input"] != base["input"] || own["output"] != base["output"] =>
+        {
+            norm(&format!("{owner}/{id}"))
+        }
+        _ => target,
+    }
+}
+// A row priced by Bedrock or Azure still follows the model owner's cache rules.
+fn cache_policy_owner(rule: &Value) -> &str {
+    rule["canonicalModelId"]
+        .as_str()
+        .and_then(|id| id.split_once('/'))
+        .map(|(owner, _)| owner)
+        .unwrap_or_else(|| text(rule, "providerId"))
+}
 pub(super) fn pricing(value: &Value) -> Vec<Value> {
+    // Labs also host other labs' models. Prefer a unique declared identity to
+    // inventing another owner from the hosting provider's name.
+    let mut declared: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (provider, catalog) in value.as_object().into_iter().flatten() {
+        for (id, raw) in catalog["models"].as_object().into_iter().flatten() {
+            if let Some(target) = raw["canonical_model_id"].as_str().filter(|s| !s.is_empty()) {
+                declared
+                    .entry(canonical(&norm(id)))
+                    .or_default()
+                    .insert(priced_variant_target(
+                        provider,
+                        id,
+                        raw,
+                        catalog,
+                        norm(target),
+                    ));
+            }
+        }
+    }
     let mut entries = vec![];
     let mut ids: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
         std::collections::BTreeMap::new();
@@ -609,11 +703,17 @@ pub(super) fn pricing(value: &Value) -> Vec<Value> {
                 .map(norm)
                 .unwrap_or_else(|| {
                     if is_owner(provider) {
-                        norm(&format!("{}/{id}", owner_id(provider)))
+                        declared
+                            .get(&canonical(&norm(id)))
+                            .filter(|targets| targets.len() == 1)
+                            .and_then(|targets| targets.first())
+                            .cloned()
+                            .unwrap_or_else(|| norm(&format!("{}/{id}", owner_id(provider))))
                     } else {
                         String::new()
                     }
                 });
+            let target = priced_variant_target(provider, id, raw, catalog, target);
             if !target.is_empty() {
                 ids.entry(norm(id)).or_default().insert(target.clone());
             }
@@ -721,7 +821,7 @@ pub(super) fn normalize_cached_price(mut rule: Value) -> Value {
     if rule["source"] == "models.dev" {
         let policy = if rule["cacheWrite"].as_f64().is_none() {
             cache_write_policy(
-                text(&rule, "providerId"),
+                cache_policy_owner(&rule),
                 rule["modelId"]
                     .as_str()
                     .or_else(|| rule["tokens"][0].as_str())
@@ -731,18 +831,14 @@ pub(super) fn normalize_cached_price(mut rule: Value) -> Value {
         } else {
             None
         };
+        let policy_owner = cache_policy_owner(&rule).to_owned();
         if let Some(fields) = rule.as_object_mut() {
             fields.remove("cacheWritePolicy");
             fields.remove("cacheWritePolicySource");
             if let Some(policy) = policy {
                 fields.insert("cacheWritePolicy".into(), policy);
                 fields.insert("cacheWritePolicySource".into(), json!("official"));
-                if ["volcengine", "bytedance-seed"].contains(
-                    &fields
-                        .get("providerId")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                ) {
+                if ["volcengine", "bytedance-seed"].contains(&policy_owner.as_str()) {
                     fields.insert("cacheStorageScope".into(), json!("explicit"));
                 }
             }
@@ -1010,6 +1106,33 @@ mod tests {
             resolve(&remote, "modelsDev", "unknown")["openAiProtocols"].is_null(),
             "models.dev has no wire protocol; unknown models must not be guessed"
         );
+    }
+    #[test]
+    fn owner_variant_price_and_cloud_row_cache_policy_stay_accurate() {
+        let rows = pricing(&json!({"moonshotai":{"models":{
+            "kimi-fixture":{"canonical_model_id":"moonshotai/kimi-fixture","cost":{"input":2,"output":10}},
+            "kimi-fixture-highspeed":{"canonical_model_id":"moonshotai/kimi-fixture","cost":{"input":4,"output":20,"cache_write":4}},
+            "kimi-fixture-20260101":{"canonical_model_id":"moonshotai/kimi-fixture","cost":{"input":2,"output":10}}
+        }},"azure":{"models":{
+            "deepseek-fixture":{"canonical_model_id":"deepseek/deepseek-fixture","cost":{"input":1,"output":2}}
+        }}}));
+        assert_eq!(
+            find_reference(&rows, "kimi-fixture-highspeed").unwrap()["input"],
+            4
+        );
+        assert_eq!(
+            find_reference(&rows, "moonshotai/kimi-fixture-highspeed").unwrap()["output"],
+            20
+        );
+        assert_eq!(find_reference(&rows, "kimi-fixture").unwrap()["input"], 2);
+        assert_eq!(
+            find_reference(&rows, "kimi-fixture-20260101").unwrap()["input"],
+            2
+        );
+        let cached = merge_prices(&[], rows);
+        let deepseek = find_reference(&cached, "deepseek-fixture").unwrap();
+        assert_eq!(deepseek["providerId"], "azure");
+        assert_eq!(deepseek["cacheWritePolicy"], "input");
     }
     #[test]
     fn refresh_replaces_active_prices_and_preserves_reported_cache_rates() {

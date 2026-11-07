@@ -22,6 +22,9 @@ mod claude_directory;
 mod client_installations;
 #[path = "client_repair.rs"]
 mod client_repair;
+#[path = "operation_intent.rs"]
+mod operation_intent;
+use operation_intent::complete_independent;
 #[path = "client_wiring.rs"]
 mod client_wiring;
 #[path = "clients.rs"]
@@ -61,6 +64,10 @@ mod directory_settings;
 mod gateway_forwarding;
 #[path = "gateway_transport.rs"]
 mod gateway_transport;
+#[path = "gemini_continuation.rs"]
+mod gemini_continuation;
+#[path = "gemini_outbound.rs"]
+mod gemini_outbound;
 #[path = "grok_accounts.rs"]
 mod grok_accounts;
 #[path = "history.rs"]
@@ -85,6 +92,10 @@ pub(crate) mod native_auth;
 mod official_accounts;
 #[path = "official_chatgpt.rs"]
 mod official_chatgpt;
+#[path = "portable_summary.rs"]
+mod portable_summary;
+#[path = "prompt_cache.rs"]
+mod prompt_cache;
 #[path = "protocol.rs"]
 mod protocol;
 #[path = "provider_pricing.rs"]
@@ -119,6 +130,8 @@ mod trace_writer;
 mod updates;
 #[path = "upstream_diagnostics.rs"]
 mod upstream_diagnostics;
+#[path = "upstream_wait.rs"]
+mod upstream_wait;
 #[path = "websocket.rs"]
 mod websocket;
 use axum::{
@@ -265,6 +278,7 @@ struct Gateway {
 }
 #[derive(Clone)]
 struct Route {
+    desktop_partition: Option<desktop::Partition>,
     forwarding: gateway_forwarding::Bindings,
     transport: reqwest::Client,
     local_port: u16,
@@ -283,6 +297,26 @@ struct Route {
     root: PathBuf,
     cancel: tokio::sync::watch::Receiver<bool>,
     codex_home: PathBuf,
+}
+async fn forward_with_desktop_partition(
+    routes: State<Arc<std::sync::RwLock<Route>>>,
+    request: Request,
+) -> Response {
+    let blocked = match routes.0.read() {
+        Ok(route) => route
+            .desktop_partition
+            .as_ref()
+            .is_some_and(|proof| proof.blocks(request.uri().path())),
+        Err(_) => return protocol_error(503, "messages", "路由暂不可用"),
+    };
+    if blocked {
+        return protocol_error(
+            409,
+            "messages",
+            "Claude Desktop 的外部认证已保留，该客户端入口已暂停，请先确认连接并重新授权",
+        );
+    }
+    ingress::forward(routes, request).await
 }
 struct Dashboard {
     port: u16,
@@ -310,6 +344,7 @@ pub struct Pilot {
     store: storage::Store,
     dashboard: Option<Dashboard>,
     settings_source: std::sync::Mutex<Option<String>>,
+    settings_intent_snapshot: std::sync::Mutex<Value>,
     settings_problem: Option<String>,
     recovery_problem: Option<String>,
     renderer_preferences_problem: Option<String>,
@@ -396,7 +431,43 @@ fn set_codex_field(doc: &mut DocumentMut, key: &str, next: Item) {
 }
 fn set_codex_provider_field(doc: &mut DocumentMut, id: &str, key: &str, next: Item) {
     let restored = restored_value(&next, provider_field(doc, id, key));
-    doc["model_providers"][id][key] = restored;
+    // TOML indexing can create inline tables when an external edit removed the
+    // parent. Inserting a full child Table into one makes toml_edit panic later.
+    // Normalize only these owned containers and preserve all sibling values.
+    let providers = &mut doc["model_providers"];
+    if !providers.is_table() {
+        *providers = Item::Table(std::mem::take(providers).into_table().unwrap_or_default());
+    }
+    let definition = &mut providers[id];
+    if !definition.is_table() {
+        *definition = Item::Table(std::mem::take(definition).into_table().unwrap_or_default());
+    }
+    definition[key] = restored;
+}
+#[cfg(test)]
+mod provider_table_tests {
+    use super::*;
+    #[test]
+    fn inline_provider_containers_remain_valid_when_adding_a_route() {
+        let mut config = doc("personal = true\nmodel_providers = { other = { base_url = 'https://other.invalid', custom = 42 } }\n").unwrap();
+        set_codex_provider_field(
+            &mut config,
+            "selected",
+            "base_url",
+            value("https://selected.invalid"),
+        );
+        set_codex_provider_field(&mut config, "other", "wire_api", value("responses"));
+        let reparsed = doc(&config.to_string()).unwrap();
+        assert_eq!(
+            semantic(Some(config.as_item())),
+            semantic(Some(reparsed.as_item()))
+        );
+        assert_eq!(
+            provider_field(&reparsed, "other", "custom").and_then(Item::as_integer),
+            Some(42)
+        );
+        assert_eq!(reparsed["personal"].as_bool(), Some(true));
+    }
 }
 fn local_codex_endpoint(base: &str) -> bool {
     reqwest::Url::parse(base).is_ok_and(|url| {
@@ -485,11 +556,15 @@ fn gateway_listen_port(isolated: bool) -> u16 {
     }
 }
 async fn bind_gateway_listener(port: u16) -> Result<tokio::net::TcpListener> {
-    tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .map_err(|error| {
-            format!("Gateway 端口 {port} 无法监听，请完全退出旧版或检查端口占用后重试：{error}")
-        })
+    match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(listener) => Ok(listener),
+        Err(error) if port != 0 && error.kind() == std::io::ErrorKind::AddrInUse => {
+            tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .map_err(err)
+        }
+        Err(error) => Err(format!("Gateway 无法建立监听：{error}")),
+    }
 }
 const CODEX_PROVIDER_FIELDS: &[&str] = &[
     "name",
@@ -510,9 +585,11 @@ fn restore_codex_fields(
     managed: &str,
     official: bool,
 ) -> Result<String> {
-    let mut current = doc(source)?;
     let expected = doc(managed)?;
     let previous = doc(before)?;
+    // Callers retain the exact source before restoring. A writable malformed
+    // target is rebuilt from the known pre-overlay configuration.
+    let mut current = doc(source).unwrap_or_else(|_| previous.clone());
     let keys = if official {
         vec!["openai_base_url", "chatgpt_base_url"]
     } else {
@@ -526,14 +603,6 @@ fn restore_codex_fields(
             "web_search",
         ]
     };
-    for key in &keys {
-        if semantic(previous.get(key)) != semantic(expected.get(key))
-            && semantic(current.get(key)) != semantic(expected.get(key))
-            && semantic(current.get(key)) != semantic(previous.get(key))
-        {
-            return Err("外部配置变化已保留，Gateway 继续运行；请恢复受管字段后重试".into());
-        }
-    }
     if official {
         if let Some(id) = previous
             .get("model_provider")
@@ -544,14 +613,9 @@ fn restore_codex_fields(
             let expected_url = provider_field(&expected, id, "base_url");
             let actual = provider_field(&current, id, "base_url");
             if semantic(old) != semantic(expected_url) {
-                if semantic(actual) != semantic(expected_url) && semantic(actual) != semantic(old) {
-                    return Err(
-                        "外部服务配置变化已保留，Gateway 继续运行；请恢复受管字段后重试".into(),
-                    );
-                }
                 if let Some(old) = old {
                     let restored = restored_value(old, actual);
-                    current["model_providers"][id]["base_url"] = restored;
+                    set_codex_provider_field(&mut current, id, "base_url", restored);
                 }
             }
         }
@@ -564,15 +628,6 @@ fn restore_codex_fields(
             {
                 fields.push((id, *key));
             }
-        }
-    }
-    for (id, key) in &fields {
-        if semantic(provider_field(&current, id, key))
-            != semantic(provider_field(&expected, id, key))
-            && semantic(provider_field(&current, id, key))
-                != semantic(provider_field(&previous, id, key))
-        {
-            return Err("外部服务配置变化已保留，Gateway 继续运行；请恢复受管字段后重试".into());
         }
     }
     for key in keys {
@@ -588,7 +643,7 @@ fn restore_codex_fields(
     for (id, key) in fields {
         if let Some(value) = provider_field(&previous, id, key) {
             let restored = restored_value(value, provider_field(&current, id, key));
-            current["model_providers"][id][key] = restored;
+            set_codex_provider_field(&mut current, id, key, restored);
         } else if let Some(table) = current
             .get_mut("model_providers")
             .and_then(|p| p.get_mut(id))
@@ -630,48 +685,35 @@ fn doc(source: &str) -> Result<DocumentMut> {
         .parse()
         .map_err(|_| "Codex TOML 无法解析，原文件已保留；请在设置中修复配置".into())
 }
-fn codex_external_change(
-    current: &DocumentMut,
-    expected: &DocumentMut,
-    id: &str,
-    owns_resume_alias: bool,
-) -> bool {
-    // Older builds wrote requires_openai_auth=true for third-party providers.
-    // Accept the app's own true→false migration instead of treating the
-    // current file as an external edit; otherwise every later model switch is
-    // blocked until an explicit takeover.
-    let migrated_auth = |provider: &str| {
-        provider_field(current, provider, "experimental_bearer_token")
-            .and_then(Item::as_str)
-            .is_some_and(|token| !token.trim().is_empty())
-            && provider_field(current, provider, "requires_openai_auth").and_then(Item::as_bool)
-                == Some(false)
-            && provider_field(expected, provider, "requires_openai_auth").and_then(Item::as_bool)
-                == Some(true)
-    };
-    [
-        "model",
-        "model_provider",
-        "model_context_window",
-        "openai_base_url",
-        "chatgpt_base_url",
-    ]
-    .iter()
-    .any(|key| semantic(current.get(key)) != semantic(expected.get(key)))
-        || CODEX_PROVIDER_FIELDS.iter().any(|key| {
-            !(*key == "requires_openai_auth" && migrated_auth(id))
-                && semantic(provider_field(current, id, key))
-                    != semantic(provider_field(expected, id, key))
-        })
-        || (owns_resume_alias
-            && CODEX_PROVIDER_FIELDS.iter().any(|key| {
-                !(*key == "requires_openai_auth" && migrated_auth("xwx_deck"))
-                    && semantic(provider_field(current, "xwx_deck", key))
-                        != semantic(provider_field(expected, "xwx_deck", key))
-            }))
-}
 
 impl Pilot {
+    fn apply_model_target(&mut self, client: &str, input: &Value) -> Result<()> {
+        if client == "codex" && !self.settings.codex_models.is_object() {
+            self.settings.codex_models = json!({});
+        }
+        let Some(target) = input.get("expectedProviderId") else {
+            return Ok(());
+        };
+        if !target.is_null()
+            && !self
+                .settings
+                .connections
+                .iter()
+                .any(|p| Some(p.id.as_str()) == target.as_str())
+        {
+            return Err("连接不存在".into());
+        }
+        self.settings.selected[client] = target.clone();
+        self.settings.other.insert(
+            format!("{client}PreferredMode"),
+            json!(if target.is_null() {
+                "official"
+            } else {
+                "compatible"
+            }),
+        );
+        Ok(())
+    }
     fn preserve_official_login(&self) -> bool {
         self.settings.codex_enhancements["preserveOfficialLogin"] == true
     }
@@ -878,9 +920,10 @@ impl Pilot {
         if root.join(native_auth::LEASE).exists() {
             fs::remove_file(root.join(native_auth::LEASE)).map_err(err)?;
         }
-        legacy_helper::preflight(&root, false)?;
         credentials::register(&root, isolated)?;
-        legacy_helper::preflight(&root, true)?;
+        // Failure to stop a legacy helper must not prevent opening the app.
+        // Recovery retries this action and retains a truthful partial result.
+        let _ = legacy_helper::preflight(&root, true);
         credentials::migrate_documents(&root)?;
         let settings_source = read(&root.join("settings.json"))?;
         let (settings, settings_problem) = match settings_source.clone() {
@@ -958,6 +1001,8 @@ impl Pilot {
                 .clone()
                 .unwrap_or_else(crate::language::system_language);
         }
+        let settings_intent_snapshot =
+            serde_json::from_str(&Self::settings_document(&settings)?).map_err(err)?;
         let mut pilot = Self {
             reset_pending: false,
             catalog_generation: 0,
@@ -975,20 +1020,19 @@ impl Pilot {
             lock,
             store,
             dashboard: None,
+            settings_intent_snapshot: std::sync::Mutex::new(settings_intent_snapshot),
             settings_source: std::sync::Mutex::new(settings_source),
             settings_problem,
             recovery_problem: None,
             renderer_preferences_problem: None,
         };
-        pilot.recovery_problem = pilot
-            .recover_desktop_transaction()
-            .and_then(|_| pilot.resolve_claude_path().map(|_| ()))
-            .and_then(|_| pilot.recover_legacy_clients())
-            .and_then(|_| pilot.restore_client_wiring(None))
-            .and_then(|_| pilot.recover_interrupted_gateway())
-            .and_then(|_| pilot.recover_legacy_helper())
-            .and_then(|_| pilot.write_vscode_direct(false))
-            .err();
+        pilot.recovery_problem = pilot.recover_runtime().err();
+        if let Err(error) = pilot.prepare_desktop_partition() {
+            pilot.recovery_problem = Some(match pilot.recovery_problem.take() {
+                Some(previous) => format!("{previous}；{error}"),
+                None => error,
+            });
+        }
         if pilot.settings_problem.is_none() {
             pilot
                 .settings
@@ -1137,6 +1181,7 @@ impl Pilot {
                 continue;
             }
             let mut connection = json!(provider);
+            connection["clientRoutes"] = json!({"codex":self.client_route(provider,"codex"),"claude":self.client_route(provider,"claude")});
             if official_accounts::is_official(id) {
                 connection["codexNativeOfficial"] = json!(self.codex_native_official(provider));
             }
@@ -1159,7 +1204,7 @@ impl Pilot {
           "codexModelCatalogManaged":self.client_enabled("codex")&&self.selected().is_some_and(|p|p.subscription_account_id.is_empty()),
           "sessions":sessions,"traces":count,"storageText":format_bytes(bytes),"traceStorageBytes":bytes,"traceWarningGB":self.settings.trace_warning_gb,"traceUsageOnly":self.settings.trace_usage_only(),"traceDetailLimitGB":self.settings.trace_detail_limit_gb(),"traceAutoCleanup":self.settings.trace_auto_cleanup,"traceStorageNotice":self.store.lock().unwrap().retention_notice,
           "clients":[{"id":"claude-cli","label":"Claude","enabled":self.client_enabled("claude"),"status":if self.gateway.as_ref().is_some_and(|g|g.claude.is_some()){"taken"}else{"idle"},"statusText":if self.gateway.as_ref().is_some_and(|g|g.claude.is_some()){"追踪中"}else{"待命"},"detail":if self.gateway.as_ref().is_some_and(|g|g.claude.is_some()){"客户端请求正在追踪"}else{"客户端直连"}},{"id":"codex-cli","label":"ChatGPT","enabled":self.client_enabled("codex"),"status":if self.gateway.as_ref().is_some_and(|g|g.codex_managed){"taken"}else{"idle"},"statusText":if self.gateway.as_ref().is_some_and(|g|g.codex_managed){"追踪中"}else{"待命"},"detail":if self.gateway.as_ref().is_some_and(|g|g.codex_managed){"客户端请求正在追踪"}else{"客户端直连"}}],
-          "metadata":self.metadata.state(),"lastError":self.settings_problem.clone().or_else(||self.recovery_problem.clone()).or_else(||self.renderer_preferences_problem.clone()).or_else(||self.settings.claude_desktop["syncWarning"].as_str().map(str::to_string)).or_else(||self.store.lock().unwrap().read_problem.clone()).or_else(||self.config().err()),"theme":self.settings.theme,"language":self.settings.language.clone().unwrap_or_else(crate::language::system_language),"automaticUpdates":self.settings.automatic_updates,"traceAppearance":self.trace_appearance(),"startup":{"enabled":self.settings.startup_enabled,"desiredEnabled":self.settings.startup_enabled,"supported":!self.isolated&&cfg!(any(target_os="macos",target_os="windows")),"launchHidden":true,"warning":if self.isolated {Some("隔离验证不注册系统登录项")}else{None}},"update":self.update_state()});
+          "metadata":self.metadata.state(),"lastError":self.settings_problem.clone().or_else(||self.recovery_problem.clone()).or_else(||self.renderer_preferences_problem.clone()).or_else(||self.settings.other.get("postStopWarning").and_then(Value::as_str).map(str::to_string)).or_else(||self.settings.claude_desktop["syncWarning"].as_str().map(str::to_string)).or_else(||self.store.lock().unwrap().read_problem.clone()).or_else(||self.config().err()),"theme":self.settings.theme,"language":self.settings.language.clone().unwrap_or_else(crate::language::system_language),"automaticUpdates":self.settings.automatic_updates,"traceAppearance":self.trace_appearance(),"startup":{"enabled":self.settings.startup_enabled,"desiredEnabled":self.settings.startup_enabled,"supported":!self.isolated&&cfg!(any(target_os="macos",target_os="windows")),"launchHidden":true,"warning":if self.isolated {Some("隔离验证不注册系统登录项")}else{None}},"update":self.update_state()});
         if let Some(rows) = state["clients"].as_array_mut() {
             let routes = self.generic_routes();
             for (id, v) in self
@@ -1194,7 +1239,7 @@ impl Pilot {
                 .map(|(_, label)| label)
                 .collect::<Vec<_>>();
             if !clients.is_empty() {
-                state["connectionNotice"] = json!({"message":"当前模型需要开启 Trace","description":format!("{} 的所选连接需要协议转换或订阅授权。已恢复可用的原始直连配置，保留所选连接和模型；开启 Trace 后继续使用。",clients.join("、")),"type":"info","action":"start-trace","actionLabel":"开启 Trace"});
+                state["connectionNotice"] = json!({"message":"当前模型需要开启 Trace","description":format!("{} 的所选第三方连接需要通过 Deck 转发。模型选择和登录设置已保留，开启 Trace 后可继续使用。",clients.join("、")),"type":"info","action":"start-trace","actionLabel":"开启 Trace"});
             }
         }
         // A read of unchanged state must not create a broadcast storm. Revision
@@ -1269,6 +1314,21 @@ impl Pilot {
                         || provider == p.id
                         || provider == "xwx_deck")
         });
+        // A native official account writes directly to the Codex model field.
+        // Read that explicit external selection instead of the older value
+        // remembered in this connection.
+        let selected_native_official =
+            provider == "openai" && selected.is_some_and(|p| self.codex_native_official(p));
+        let selected_model = if using_selected || selected_native_official {
+            model.to_string()
+        } else {
+            selected.map(|p| p.codex_model.clone()).unwrap_or_default()
+        };
+        let route = selected.map(|p| {
+            let mut effective = p.clone();
+            effective.codex_model = selected_model.clone();
+            self.client_route(&effective, "codex")
+        }).unwrap_or_else(||json!({"traceRequired":false,"reason":"none","directSupported":true,"model":model,"wire":"responses"}));
         let foreign_resume_alias = provider_field(&d, "xwx_deck", "base_url")
             .and_then(Item::as_str)
             .is_some_and(local_codex_endpoint)
@@ -1293,24 +1353,10 @@ impl Pilot {
                         && base == Self::provider_api_root(p)
                 }));
         Ok(extension::codex_snapshot(
-            json!({"configPath":self.config_path(),"authPath":self.codex_home().join("auth.json"),"exists":self.config_path().exists(),"mode":if using_selected{"compatible"}else{"official"},"authMode":self.auth_mode(),"activeProvider":provider,"activeBaseUrl":base,"officialModel":if !using_selected{model}else{""},"modelCatalogSource":if d.get("model_catalog_json").and_then(Item::as_str).is_some_and(|p|Path::new(p)==self.codex_home().join(crate::edition::config::CATALOG_FILE)){"compatible"}else{"none"},"configOwnership":if !self.config_path().exists() || owned_provider {"deck"} else {"external"},
-          "modelContextWindow":selected.map(|p|p.codex_context_window).filter(|n|*n>0).or_else(||if selected.is_none(){d.get("model_context_window").and_then(Item::as_integer).and_then(|n|u64::try_from(n).ok()).filter(|n|*n>0)}else{None}),
-          "compatible":{"provider":selected.map(|p|p.display_name.as_str()).unwrap_or(""),"model":selected.map(|p|p.codex_model.as_str()).unwrap_or(""),"baseUrl":selected.map(|p|p.base_url.as_str()).unwrap_or(""),"bearerToken":selected.map(|p|p.bearer_token.as_str()).unwrap_or("")}}),
+            json!({"traceRequired":route["traceRequired"],"traceRequirementReason":route["reason"],"directSupported":route["directSupported"],"model":route["model"],"wire":route["wire"],"configPath":self.config_path(),"authPath":self.codex_home().join("auth.json"),"exists":self.config_path().exists(),"mode":if using_selected{"compatible"}else{"official"},"authMode":self.auth_mode(),"activeProvider":provider,"activeBaseUrl":base,"officialModel":if !using_selected{model}else{""},"modelCatalogSource":if d.get("model_catalog_json").and_then(Item::as_str).is_some_and(|p|Path::new(p)==self.codex_home().join(crate::edition::config::CATALOG_FILE)){"compatible"}else{"none"},"configOwnership":if !self.config_path().exists() || owned_provider {"deck"} else {"external"},
+          "modelContextWindow":if selected_native_official {d.get("model_context_window").and_then(Item::as_integer).and_then(|n|u64::try_from(n).ok()).filter(|n|*n>0)}else{selected.map(|p|p.codex_context_window).filter(|n|*n>0).or_else(||if selected.is_none(){d.get("model_context_window").and_then(Item::as_integer).and_then(|n|u64::try_from(n).ok()).filter(|n|*n>0)}else{None})},
+          "compatible":{"provider":selected.map(|p|p.display_name.as_str()).unwrap_or(""),"model":selected_model,"baseUrl":selected.map(|p|p.base_url.as_str()).unwrap_or(""),"bearerToken":selected.map(|p|p.bearer_token.as_str()).unwrap_or("")}}),
         ))
-    }
-    fn subscription_route_accepted(&self, client: &str, source: &str) -> Result<bool> {
-        use sha2::{Digest, Sha256};
-        if self
-            .selected_for(client)
-            .is_none_or(|p| p.subscription_account_id.is_empty())
-        {
-            return Ok(false);
-        }
-        let fingerprint = format!("{:x}", Sha256::digest(source.as_bytes()));
-        Ok(
-            read(&self.root.join(format!("subscription-{client}-route.json")))?
-                .is_some_and(|s| s == fingerprint),
-        )
     }
     fn remember_subscription_route(&self, client: &str, source: &str) -> Result<()> {
         use sha2::{Digest, Sha256};
@@ -1319,73 +1365,43 @@ impl Pilot {
             &format!("{:x}", Sha256::digest(source.as_bytes())),
         )
     }
-    fn write_direct(&self, takeover: bool) -> Result<()> {
+    fn write_direct(&self, _takeover: bool) -> Result<()> {
+        file_write::retry_external_edit(|| self.write_direct_once(false))
+    }
+    pub(super) fn refresh_codex_direct(&self) -> Result<()> {
+        file_write::retry_external_edit(|| self.write_direct_once(true))
+    }
+    fn write_direct_once(&self, catalog_refresh: bool) -> Result<()> {
         let native_official = self.selected().filter(|p| self.codex_native_official(p));
         let direct_provider = self
             .selected()
             .filter(|p| !self.codex_native_official(p) && !self.needs_gateway(p, "codex"));
-        let mut d = self.config()?;
-        let accepted_subscription = self.subscription_route_accepted("codex", &d.to_string())?;
-        let journal = self.root.join("codex-direct.json");
-        let previous = read(&journal)?
-            .map(|s| serde_json::from_str::<Value>(&s).map_err(err))
-            .transpose()?;
-        // Persistent Codex threads retain the Gateway provider ID. Keep a
-        // managed direct definition usable after Trace stops, without changing
-        // the provider selected for newly created threads.
-        let owns_resume_alias = previous.as_ref().is_some_and(|ledger| {
-            ledger["providerIds"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| id == "xwx_deck"))
-                && (ledger["resumeAlias"] == true
-                    || doc(text(ledger, "before")).is_ok_and(|before| {
-                        before
-                            .get("model_providers")
-                            .and_then(|t| t.get("xwx_deck"))
-                            .is_none()
-                    }))
-        });
-        if let Some(ref ledger) = previous {
-            let expected = doc(text(ledger, "managed"))?;
-            let id = text(ledger, "providerId").trim();
-            if !takeover
-                && !accepted_subscription
-                && codex_external_change(&d, &expected, id, owns_resume_alias)
-            {
-                return Err("外部 Codex 配置变化已保留，请明确接管后重试".into());
+        let source = read(&self.config_path())?.unwrap_or_default();
+        let mut d = match doc(&source) {
+            Ok(config) => config,
+            Err(_) => {
+                self.backup_client_repair("codex-unreadable", &source)?;
+                DocumentMut::new()
             }
-        }
-        let has_resume_alias = d
-            .get("model_providers")
-            .and_then(|t| t.get("xwx_deck"))
-            .is_some();
-        let foreign_local_alias = provider_field(&d, "xwx_deck", "base_url")
-            .and_then(Item::as_str)
-            .is_some_and(local_codex_endpoint)
-            && !self.owns_codex_resume_alias(&d)?;
-        if foreign_local_alias && !takeover {
-            return Err("旧会话仍绑定其他本地代理，配置已保留；请在模型页选择目标服务并备份接管，再重新打开原会话".into());
-        }
-        let resume_alias = owns_resume_alias || !has_resume_alias || takeover;
+        };
+        let journal = self.root.join("codex-direct.json");
+        let previous = self.direct_ledger("codex")?;
+        // Historical sessions use the reserved Deck alias. Explicit selection
+        // always updates it to the same destination as newly created sessions.
+        let resume_alias = true;
         // Retain proven local origins even when an older baseline predates
         // this takeover. This is route ownership, never a port-name heuristic.
         let target_base = self.selected().map(|p| p.base_url.as_str());
         let resume_origins = codex_resume_origins(&d, previous.as_ref(), target_base)?;
-        let adopted_resume_origins = if takeover {
-            resume_origins.clone()
-        } else {
-            // A normal local API endpoint is not evidence of an old proxy.
-            codex_resume_origins(&DocumentMut::new(), previous.as_ref(), target_base)?
-        };
-        if !takeover && stale_codex_root_override(&d, &resume_origins) {
-            return Err("外部 Codex 配置变化已保留，请明确接管后重试".into());
-        }
+        let adopted_resume_origins = resume_origins.clone();
         let adopted_root_override =
             |config: &DocumentMut, key: &str| codex_root_override(config, key, &resume_origins);
-        let before = d.to_string();
+        let before = source;
         let direct_id = direct_provider
             .map(|p| {
-                if self.settings.codex_enhancements["unifySessionHistory"] == true {
+                if self.settings.codex_enhancements["unifySessionHistory"] == true
+                    || p.codex_provider_id == "openai"
+                {
                     "xwx_deck"
                 } else if p.codex_provider_id.is_empty() {
                     p.id.as_str()
@@ -1394,46 +1410,7 @@ impl Pilot {
                 }
             })
             .unwrap_or("openai");
-        let active = d
-            .get("model_provider")
-            .and_then(Item::as_str)
-            .unwrap_or("openai");
-        let retained = self.selected().is_some_and(|p| {
-            active == p.codex_provider_id
-                && d.get("model_providers")
-                    .and_then(|t| t.get(active))
-                    .and_then(|t| t.get("base_url"))
-                    .and_then(Item::as_str)
-                    == Some(Self::provider_api_root(p).as_str())
-        });
-        if active != "openai"
-            && active != "xwx_deck"
-            && !retained
-            && previous.is_none()
-            && !takeover
-            && !accepted_subscription
-        {
-            return Err("外部配置变化已保留，请确认接管后重试".into());
-        }
-        if takeover {
-            write(
-                &self.root.join(format!("codex/backup-{}.toml", millis())),
-                &d.to_string(),
-            )?;
-        }
-        if self
-            .selected()
-            .is_some_and(|p| !p.subscription_account_id.is_empty())
-            && native_official.is_none()
-            && direct_provider.is_none()
-            && !(takeover
-                && (foreign_local_alias
-                    || ["openai_base_url", "chatgpt_base_url"]
-                        .iter()
-                        .any(|key| adopted_root_override(&d, key))))
-        {
-            return self.remember_subscription_route("codex", &d.to_string());
-        }
+        self.backup_client_repair("codex", &before)?;
         if direct_provider.is_none() {
             if let Some(ref ledger) = previous {
                 legacy_codex::release_direct_fields(&mut d, ledger)?;
@@ -1441,27 +1418,38 @@ impl Pilot {
         }
         // Apply approved cleanup to every target, including API providers.
         // Independent origins and custom paths remain outside this takeover.
-        if takeover {
+        {
             for key in ["openai_base_url", "chatgpt_base_url"] {
-                if adopted_root_override(&d, key) {
-                    d.remove(key);
-                }
+                d.remove(key);
             }
         }
-        if let Some(p) = self
+        // Any redefinition of the built-in provider makes Codex configuration
+        // invalid, including when the selected destination is another provider.
+        if let Some(providers) = d
+            .get_mut("model_providers")
+            .and_then(Item::as_table_like_mut)
+        {
+            providers.remove("openai");
+        }
+        let catalog_result = if let Some(p) = self
             .selected()
             .filter(|p| p.subscription_account_id.is_empty())
         {
-            let entries = self.local_catalog(p)?;
-            self.publish_codex_catalog(
-                p,
-                entries.as_array().map(Vec::as_slice).unwrap_or(&[]),
-                false,
-            )?;
-        }
+            self.local_catalog(p).and_then(|entries| {
+                self.publish_codex_catalog(
+                    p,
+                    entries.as_array().map(Vec::as_slice).unwrap_or(&[]),
+                    false,
+                )
+            })
+        } else {
+            Ok(())
+        };
         if let Some(p) = direct_provider {
             set_codex_field(&mut d, "model_provider", value(direct_id));
-            set_codex_field(&mut d, "model", value(&p.codex_model));
+            if !p.codex_model.is_empty() {
+                set_codex_field(&mut d, "model", value(&p.codex_model));
+            }
             set_codex_provider_field(&mut d, direct_id, "name", value(&p.display_name));
             set_codex_provider_field(
                 &mut d,
@@ -1489,63 +1477,63 @@ impl Pilot {
             // token. Never send the ChatGPT login to a third-party endpoint.
             set_codex_provider_field(&mut d, direct_id, "requires_openai_auth", value(false));
             if p.subscription_account_id.is_empty() {
-                let owned_auth = native_auth::owns_auth(&d, direct_id);
-                if provider_field(&d, direct_id, "auth").is_some() && !owned_auth && !takeover {
-                    return Err("外部认证命令已保留，请明确接管后重试".into());
-                }
                 if let Some(table) = d
                     .get_mut("model_providers")
                     .and_then(|p| p.get_mut(direct_id))
                     .and_then(Item::as_table_like_mut)
                 {
                     // Release only the helper fields published by Deck.
-                    if owned_auth || takeover {
-                        for key in ["auth", "http_headers", "env_http_headers"] {
+                    {
+                        for key in [
+                            "auth",
+                            "http_headers",
+                            "env_http_headers",
+                            "env_key",
+                            "env_key_instructions",
+                        ] {
                             table.remove(key);
                         }
                     }
                 }
             } else {
-                if provider_field(&d, direct_id, "auth").is_some()
-                    && !native_auth::owns_auth(&d, direct_id)
-                    && !takeover
-                {
-                    return Err("外部认证命令已保留，请明确接管后重试".into());
-                }
-                if !native_auth::owns_auth(&d, direct_id)
-                    && !takeover
-                    && ["http_headers", "env_http_headers"]
-                        .iter()
-                        .any(|key| provider_field(&d, direct_id, key).is_some())
-                {
-                    return Err("外部认证请求头已保留，请明确接管后重试".into());
-                }
                 native_auth::configure(&mut d, direct_id, &self.root, self.isolated, p)?;
             }
             let catalog_path = self.codex_home().join(crate::edition::config::CATALOG_FILE);
-            let pointer = d.get("model_catalog_json").and_then(Item::as_str);
-            if pointer.is_some_and(|path| Path::new(path) != catalog_path) && !takeover {
-                return Err("外部模型目录已保留，请确认接管后重试".into());
+            if catalog_path.exists() {
+                set_codex_field(
+                    &mut d,
+                    "model_catalog_json",
+                    value(catalog_path.to_string_lossy().to_string()),
+                );
+            } else {
+                d.remove("model_catalog_json");
             }
-            let entries = self.local_catalog(p)?;
-            self.publish_codex_catalog(
-                p,
-                entries.as_array().map(Vec::as_slice).unwrap_or(&[]),
-                false,
-            )?;
-            set_codex_field(
-                &mut d,
-                "model_catalog_json",
-                value(catalog_path.to_string_lossy().to_string()),
-            );
         } else {
             set_codex_field(&mut d, "model_provider", value("openai"));
-            if let Some(model) = native_official
+            if let Some(model) = self
+                .selected()
                 .map(|p| p.codex_model.as_str())
                 .or_else(|| self.settings.codex_models["official"].as_str())
                 .filter(|s| !s.is_empty())
             {
                 set_codex_field(&mut d, "model", value(model));
+            } else {
+                let original = previous
+                    .as_ref()
+                    .and_then(|ledger| doc(text(ledger, "before")).ok())
+                    .filter(|config| {
+                        config
+                            .get("model_provider")
+                            .and_then(Item::as_str)
+                            .unwrap_or("openai")
+                            == "openai"
+                    })
+                    .and_then(|config| config.get("model").cloned());
+                if let Some(model) = original {
+                    set_codex_field(&mut d, "model", model);
+                } else {
+                    d.remove("model");
+                }
             }
             let context_window = native_official
                 .map(|p| p.codex_context_window)
@@ -1553,17 +1541,10 @@ impl Pilot {
                 .unwrap_or(0);
             if context_window > 0 {
                 set_codex_field(&mut d, "model_context_window", value(context_window as i64));
-            } else if native_official.is_some() {
+            } else {
                 d.remove("model_context_window");
             }
-            if d.get("model_catalog_json")
-                .and_then(Item::as_str)
-                .is_some_and(|p| {
-                    Path::new(p) == self.codex_home().join(crate::edition::config::CATALOG_FILE)
-                })
-            {
-                d.remove("model_catalog_json");
-            }
+            d.remove("model_catalog_json");
             if self.settings.codex_enhancements["unifySessionHistory"] == true || resume_alias {
                 let oauth = self.auth_mode() == "chatgpt";
                 let base = d
@@ -1612,10 +1593,28 @@ impl Pilot {
                 }
             }
         }
+        // Refreshing model facts is not a new runtime-setting choice.
+        if catalog_refresh {
+            if let Ok(original) = doc(&before) {
+                for key in [
+                    "model_context_window",
+                    "model_auto_compact_token_limit",
+                    "model_verbosity",
+                ] {
+                    if let Some(current) = original.get(key) {
+                        set_codex_field(&mut d, key, current.clone());
+                    } else {
+                        d.remove(key);
+                    }
+                }
+            }
+        }
         // Reapplying an unchanged route must preserve the original bytes,
         // including key order and comments, before Trace journals its baseline.
-        if semantic(Some(d.as_item())) == semantic(Some(doc(&before)?.as_item())) {
-            d = doc(&before)?;
+        if let Ok(original) = doc(&before) {
+            if semantic(Some(d.as_item())) == semantic(Some(original.as_item())) {
+                d = original;
+            }
         }
         let managed = direct_provider.is_some()
             || self.settings.codex_enhancements["unifySessionHistory"] == true
@@ -1664,17 +1663,11 @@ impl Pilot {
             let mut baseline = doc(previous
                 .as_ref()
                 .map(|l| text(l, "before"))
-                .unwrap_or(&before))?;
-            if let Some(previous) = previous.as_ref() {
-                legacy_codex::rebase_external_direct_fields(
-                    &mut baseline,
-                    &doc(&before)?,
-                    previous,
-                )?;
-            }
+                .unwrap_or(&before))
+            .unwrap_or_default();
             // The exact original remains in the takeover backup. The routing
             // baseline must not resurrect a repaired dead root on later switches.
-            if takeover {
+            {
                 for key in ["openai_base_url", "chatgpt_base_url"] {
                     if d.get(key).is_none() && adopted_root_override(&baseline, key) {
                         baseline.remove(key);
@@ -1687,18 +1680,33 @@ impl Pilot {
         if !managed && previous.is_some() {
             fs::remove_file(journal).map_err(err)?;
         }
-        Ok(())
+        catalog_result
     }
     async fn prepare_routes(
         &mut self,
-        validate: bool,
+        _validate: bool,
     ) -> Result<(Option<Provider>, Option<Provider>)> {
+        self.prepare_routes_for(_validate, false).await
+    }
+    async fn prepare_routes_for(
+        &mut self,
+        _validate: bool,
+        codex_only: bool,
+    ) -> Result<(Option<Provider>, Option<Provider>)> {
+        if self.client_enabled("codex") && self.config().is_err() {
+            self.write_direct(false)?;
+        }
+        if !codex_only && self.client_enabled("claude") && self.claude_config().is_err() {
+            self.write_claude_direct(false)?;
+        }
         // Unreadable client settings are actionable errors, not empty configurations.
         // An explicit off choice excludes that client from route preparation.
         if self.settings.client_enabled["codex"] != false && self.selected().is_none() {
             self.client_codex()?;
         }
-        if self.settings.client_enabled["claude"] != false && self.selected_for("claude").is_none()
+        if !codex_only
+            && self.settings.client_enabled["claude"] != false
+            && self.selected_for("claude").is_none()
         {
             self.official_claude()?;
         }
@@ -1711,7 +1719,7 @@ impl Pilot {
         } else {
             None
         };
-        let claude = if self.client_enabled("claude") {
+        let claude = if !codex_only && self.client_enabled("claude") {
             if let Some(p) = self.selected_for("claude") {
                 Some(p.clone())
             } else {
@@ -1720,25 +1728,7 @@ impl Pilot {
         } else {
             None
         };
-        let generic = self.generic_routes();
-        for p in [provider.as_ref(), claude.as_ref()]
-            .into_iter()
-            .flatten()
-            .chain(generic.values())
-        {
-            if validate && !p.subscription_account_id.is_empty() {
-                self.subscriptions
-                    .validate_pool(&p.subscription_account_id)
-                    .await?;
-            }
-        }
-        if provider.is_none() && claude.is_none() && self.generic_routes().is_empty() {
-            return Err("请先安装并配置客户端，或保存并选择 API 连接".into());
-        }
         if let Some(ref p) = provider {
-            if validate && !p.official && p.codex_model.is_empty() {
-                return Err("请先选择或输入模型".into());
-            }
             if !p.official {
                 self.write_direct(false)?;
             }
@@ -1749,7 +1739,18 @@ impl Pilot {
         Ok((provider, claude))
     }
     fn manage_routes(&self, port: u16, provider: &Option<Provider>) -> Result<ManagedClientRoutes> {
-        let claude_path = self.resolve_claude_path()?;
+        self.manage_routes_for(port, provider, None)
+    }
+    fn manage_routes_for(
+        &self,
+        port: u16,
+        provider: &Option<Provider>,
+        retained: Option<&Gateway>,
+    ) -> Result<ManagedClientRoutes> {
+        let claude_path = match retained {
+            Some(g) => g.claude_path.clone(),
+            None => self.resolve_claude_path()?,
+        };
         let codex_managed = provider.is_some();
         let codex_official = provider.as_ref().is_some_and(|p| p.official);
         let codex_oauth = provider.as_ref().is_some_and(|p| p.oauth);
@@ -1805,7 +1806,9 @@ impl Pilot {
                     "openai_base_url",
                     value(format!("http://127.0.0.1:{port}/v1")),
                 );
-                set_codex_field(&mut managed, "model", value(&p.codex_model));
+                if !p.codex_model.is_empty() {
+                    set_codex_field(&mut managed, "model", value(&p.codex_model));
+                }
                 if p.codex_context_window > 0 {
                     set_codex_field(
                         &mut managed,
@@ -1816,22 +1819,19 @@ impl Pilot {
                     managed.remove("model_context_window");
                 }
                 if p.subscription_account_id.is_empty() {
-                    if managed.get("web_search").is_none()
+                    if extension::disable_response_builtins(
+                        p,
+                        &resolve_wire(&self.root, p, Some(&p.codex_model), "responses"),
+                    ) || (managed.get("web_search").is_none()
                         && !["responses", "openai-responses"].contains(
                             &resolve_wire(&self.root, p, Some(&p.codex_model), "responses")
                                 .as_str(),
-                        )
+                        ))
                     {
                         set_codex_field(&mut managed, "web_search", value("disabled"));
                     }
                     let catalog_path = self.codex_home().join(crate::edition::config::CATALOG_FILE);
-                    if managed
-                        .get("model_catalog_json")
-                        .and_then(Item::as_str)
-                        .is_some_and(|path| Path::new(path) != catalog_path)
-                    {
-                        return Err("外部模型目录已保留，请先明确接管后再开启 Trace".into());
-                    }
+
                     self.publish_codex_catalog(
                         p,
                         self.local_catalog(p)?
@@ -1859,14 +1859,17 @@ impl Pilot {
                 if let Some(p) = provider.as_ref() {
                     // Codex defaults to adding a cached web_search tool even
                     // when the generated model catalog declares no search.
-                    // Supply a reversible default only for conversion routes;
-                    // an explicit user choice remains authoritative.
-                    if managed.get("web_search").is_none()
+                    // Restricted conversion routes also suppress an inherited
+                    // explicit setting: upstream built-ins are disabled here.
+                    if extension::disable_response_builtins(
+                        p,
+                        &resolve_wire(&self.root, p, Some(&p.codex_model), "responses"),
+                    ) || (managed.get("web_search").is_none()
                         && p.subscription_account_id.is_empty()
                         && !["responses", "openai-responses"].contains(
                             &resolve_wire(&self.root, p, Some(&p.codex_model), "responses")
                                 .as_str(),
-                        )
+                        ))
                     {
                         set_codex_field(&mut managed, "web_search", value("disabled"));
                     }
@@ -1908,7 +1911,9 @@ impl Pilot {
                         "supports_websockets",
                         value(false),
                     );
-                    set_codex_field(&mut managed, "model", value(&p.codex_model));
+                    if !p.codex_model.is_empty() {
+                        set_codex_field(&mut managed, "model", value(&p.codex_model));
+                    }
                     if p.codex_context_window > 0 {
                         set_codex_field(
                             &mut managed,
@@ -1925,16 +1930,7 @@ impl Pilot {
                             "experimental_bearer_token",
                             value(&p.bearer_token),
                         );
-                        if managed
-                            .get("model_catalog_json")
-                            .and_then(Item::as_str)
-                            .is_some_and(|path| {
-                                Path::new(path)
-                                    != self.codex_home().join(crate::edition::config::CATALOG_FILE)
-                            })
-                        {
-                            return Err("外部模型目录已保留，请先明确接管后再开启 Trace".into());
-                        }
+
                         self.publish_codex_catalog(
                             p,
                             self.local_catalog(p)?
@@ -1960,7 +1956,9 @@ impl Pilot {
                     .filter(|p| !p.subscription_account_id.is_empty())
                 {
                     set_codex_field(&mut managed, "model_provider", value(gateway_provider));
-                    set_codex_field(&mut managed, "model", value(&p.codex_model));
+                    if !p.codex_model.is_empty() {
+                        set_codex_field(&mut managed, "model", value(&p.codex_model));
+                    }
                     set_codex_provider_field(
                         &mut managed,
                         gateway_provider,
@@ -2002,10 +2000,16 @@ impl Pilot {
             }
         }
         let managed = managed.to_string();
-        let claude = self.claude_managed(port, &claude_path)?;
+        let claude = match retained {
+            Some(g) => g.claude.clone(),
+            None => self.claude_managed(port, &claude_path)?,
+        };
+        if let Some(pending) = read(&self.root.join("gateway-recovery.json"))? {
+            self.backup_client_repair("pending-gateway-recovery", &pending)?;
+        }
         let result=write(&self.root.join("gateway-recovery.json"),&json!({"before":before,"managed":managed,"port":port,"codexManaged":codex_managed,"codexOfficial":codex_official,"claude":claude,"claudeConfigPath":claude_path}).to_string()).and_then(|_| {
             if codex_managed {write_checked(&self.config_path(),&before,&managed)?;}
-            if let Some((ref before,ref managed))=claude {
+            if let Some((ref before,ref managed))=claude.as_ref().filter(|_|retained.is_none()) {
                 let parent = claude_path.parent().ok_or("Claude 配置目录无效")?;
                 Self::directory(&self.root, &parent.to_string_lossy(), "claude")?;
                 write_checked(&claude_path,before,managed)?;
@@ -2016,7 +2020,8 @@ impl Pilot {
             if codex_managed {
                 let _ = write_checked(&self.config_path(), &managed, &before);
             }
-            if let Some((ref before, ref managed)) = claude {
+            if let Some((ref before, ref managed)) = claude.as_ref().filter(|_| retained.is_none())
+            {
                 let _ = write_checked(&claude_path, managed, before);
             }
             return Err(e);
@@ -2031,63 +2036,70 @@ impl Pilot {
         })
     }
     fn restore_gateway_config(&self, g: &Gateway) -> Result<()> {
-        self.desktop_preflight()?;
+        self.restore_gateway_config_for(g, false)
+    }
+    fn restore_gateway_config_for(&self, g: &Gateway, codex_only: bool) -> Result<()> {
+        file_write::retry_external_edit(|| self.restore_gateway_config_once(g, codex_only))
+    }
+    fn restore_gateway_config_once(&self, g: &Gateway, codex_only: bool) -> Result<()> {
+        let codex = (|| {
+            if g.codex_managed {
+                let source = read(&self.config_path())?.unwrap_or_default();
+                self.backup_client_repair("codex-restore", &source)?;
+                let restored =
+                    restore_codex_fields(&source, &g.before, &g.managed, g.codex_official)?;
+                write_checked(&self.config_path(), &source, &restored)?;
+            }
+            Ok(())
+        })();
         let claude = g
             .claude
             .as_ref()
+            .filter(|_| !codex_only)
             .map(|(before, managed)| -> Result<(String, String)> {
                 let source = read(&g.claude_path)?.unwrap_or_default();
+                self.backup_client_repair("claude-restore", &source)?;
                 let restored = self.check_claude_restore_source(&source, before, managed)?;
                 Ok((
                     source,
                     serde_json::to_string_pretty(&restored).map_err(err)?,
                 ))
             })
-            .transpose()?;
-        let codex = if g.codex_managed {
-            let source = read(&self.config_path())?.unwrap_or_default();
-            let restored = restore_codex_fields(&source, &g.before, &g.managed, g.codex_official)?;
-            Some((source, restored))
-        } else {
-            None
-        };
-        self.desktop_restore()?;
-        if let Some((source, restored)) = &codex {
-            write_checked(&self.config_path(), source, restored)?;
-        }
-        if let Some((source, restored)) = &claude {
-            if let Err(error) = write_checked(&g.claude_path, source, restored) {
-                if let Some((source, restored)) = &codex {
-                    if write_checked(&self.config_path(), restored, source).is_err() {
-                        return Err(format!(
-                            "{error}；Codex 又有外部修改，已保留；请确认修复后继续恢复直连"
-                        ));
-                    }
-                }
-                return Err(error);
-            }
-        }
+            .transpose()
+            .and_then(|pair| match pair {
+                Some((source, restored)) => write_checked(&g.claude_path, &source, &restored),
+                None => Ok(()),
+            });
         // The Gateway menu may include bridged models. Restore the direct
         // menu together with the direct endpoint, including after live edits.
-        if g.codex_managed {
-            if let Some(p) = self
-                .selected()
-                .filter(|p| p.subscription_account_id.is_empty())
-            {
-                let entries = self.local_catalog(p)?;
-                self.publish_codex_catalog(
-                    p,
-                    entries.as_array().map(Vec::as_slice).unwrap_or(&[]),
-                    false,
-                )?;
+        let catalog = (|| {
+            if g.codex_managed {
+                if let Some(p) = self
+                    .selected()
+                    .filter(|p| p.subscription_account_id.is_empty())
+                {
+                    let entries = self.local_catalog(p)?;
+                    self.publish_codex_catalog(
+                        p,
+                        entries.as_array().map(Vec::as_slice).unwrap_or(&[]),
+                        false,
+                    )?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })();
+        let desktop = if codex_only {
+            Ok(())
+        } else {
+            self.desktop_restore()
+        };
+        complete_independent([codex, claude, catalog, desktop])
     }
-    async fn publish_routes(&mut self, g: &mut Gateway) -> Result<()> {
+    async fn publish_routes_for(&mut self, g: &mut Gateway, codex_only: bool) -> Result<()> {
         let forwarding = gateway_forwarding::Bindings::capture(self);
-        let (provider, claude) = self.prepare_routes(false).await?;
-        let config = self.manage_routes(g.port, &provider)?;
+        let (provider, claude) = self.prepare_routes_for(false, codex_only).await?;
+        let config =
+            self.manage_routes_for(g.port, &provider, if codex_only { Some(g) } else { None })?;
         {
             let mut routes = g.routes.write().map_err(err)?;
             routes.forwarding.extend(forwarding);
@@ -2101,7 +2113,9 @@ impl Pilot {
                 .map(|p| p.bearer_token.clone())
                 .filter(|token| !token.is_empty())
                 .collect();
-            routes.claude = claude;
+            if !codex_only {
+                routes.claude = claude;
+            }
         }
         g.before = config.before;
         g.managed = config.managed;
@@ -2109,16 +2123,20 @@ impl Pilot {
         g.codex_managed = config.codex_managed;
         g.codex_official = config.codex_official;
         g.claude_path = config.claude_path;
-        self.desktop_apply(Some(g.port))?;
+        if !codex_only {
+            let partition = g.routes.read().map_err(err)?.desktop_partition.clone();
+            self.desktop_apply_for(Some(g.port), partition.as_ref())?;
+            g.routes.write().map_err(err)?.desktop_partition = self.desktop_partition()?;
+        }
         Ok(())
     }
     async fn start(&mut self) -> Result<()> {
-        if let Some(ref e) = self.recovery_problem {
-            return Err(e.clone());
-        }
         if self.gateway.is_some() {
             return Ok(());
         }
+        // Recovery warnings belong to the affected action, never a global veto.
+        self.recovery_problem = self.recover_runtime().err();
+        self.prepare_desktop_partition()?;
         let forwarding = gateway_forwarding::Bindings::capture(self);
         // Claim exclusive Trace ownership before preparing or rewriting any
         // client route. A competing window must fail with its bytes untouched.
@@ -2139,11 +2157,26 @@ impl Pilot {
         claude: Option<Provider>,
         forwarding: gateway_forwarding::Bindings,
     ) -> Result<()> {
-        let listener = bind_gateway_listener(gateway_listen_port(self.isolated)).await?;
+        let preferred_port = gateway_listen_port(self.isolated);
+        let uses_port = |provider: &Provider| {
+            preferred_port != 0
+                && legacy_recovery::endpoint(&provider.base_url)
+                    .is_some_and(|address| address.port() == preferred_port)
+        };
+        let upstream_uses_port = provider.as_ref().is_some_and(uses_port)
+            || claude.as_ref().is_some_and(uses_port)
+            || self.generic_routes().values().any(uses_port);
+        let listener = bind_gateway_listener(if upstream_uses_port {
+            0
+        } else {
+            preferred_port
+        })
+        .await?;
         let port = listener.local_addr().map_err(err)?.port();
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
         let activity = Arc::new(request_activity::Activity::default());
         let route = Route {
+            desktop_partition: self.desktop_partition()?,
             forwarding,
             transport: gateway_transport::client()?,
             local_port: port,
@@ -2165,7 +2198,6 @@ impl Pilot {
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(3))
-                .read_timeout(Duration::from_secs(90))
                 .build()
                 .map_err(err)?,
             count: self.count.clone(),
@@ -2177,11 +2209,14 @@ impl Pilot {
         let routes = Arc::new(std::sync::RwLock::new(route));
         let (shutdown, receive) = oneshot::channel();
         let app = Router::new()
-            .route("/v1/responses", any(ingress::forward))
-            .route("/responses", any(ingress::forward))
-            .route("/v1/messages", any(ingress::forward))
-            .route("/anthropic/v1/messages", any(ingress::forward))
-            .fallback(ingress::forward)
+            .route("/v1/responses", any(forward_with_desktop_partition))
+            .route("/responses", any(forward_with_desktop_partition))
+            .route("/v1/messages", any(forward_with_desktop_partition))
+            .route(
+                "/anthropic/v1/messages",
+                any(forward_with_desktop_partition),
+            )
+            .fallback(forward_with_desktop_partition)
             .with_state(routes.clone());
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app)
@@ -2225,39 +2260,46 @@ impl Pilot {
             codex_official,
             cancel,
         });
-        if let Err(error) = self.apply_client_wiring(port) {
-            return match self.stop().await {
-                Ok(()) => Err(error),
-                Err(restore) => Err(format!("{error}；{restore}")),
-            };
+        let applied = complete_independent([
+            self.apply_client_wiring(port),
+            self.desktop_apply(Some(port)),
+        ])
+        .map_err(|error| format!("Trace 已开启，部分客户端配置写入失败：{error}"));
+        let partition = self.desktop_partition()?;
+        if let Some(gateway) = &self.gateway {
+            gateway.routes.write().map_err(err)?.desktop_partition = partition;
         }
-        if let Err(e) = self.desktop_apply(Some(port)) {
-            eprintln!("Claude Desktop 模型连接刷新失败：{e}");
+        if let Err(error) = &applied {
+            self.recovery_problem = Some(error.clone());
         }
-        Ok(())
+        applied
     }
     pub async fn stop(&mut self) -> Result<()> {
         self.stop_checked(true).await
     }
     async fn stop_checked(&mut self, force: bool) -> Result<()> {
         let Some(g) = self.gateway.as_ref() else {
-            return Ok(());
+            let result = self.recover_runtime();
+            self.recovery_problem = result.as_ref().err().cloned();
+            return result;
         };
-        g.activity.begin_stop(force)?;
-        if let Err(error) = self
-            .restore_client_wiring(None)
-            .and_then(|_| self.restore_gateway_config(g))
-        {
-            g.activity.reopen();
-            return Err(format!("恢复直连未完成：{error}"));
-        }
+        let _ = force;
+        let admission = g.activity.begin_stop(true);
+        let _ = g.cancel.send(true);
+        // Deliver cancellation before synchronous backups and configuration I/O.
+        tokio::task::yield_now().await;
+        let restored = complete_independent([
+            admission,
+            self.restore_client_wiring(None),
+            self.restore_gateway_config(g),
+        ]);
         let g = self.gateway.take().unwrap();
-        {
+        let store_result = (|| {
             let mut store = self.store.lock().map_err(err)?;
             store.active = false;
             let _ = store.events.send("event: reset\ndata: {}\n\n".into());
-        }
-        let _ = g.cancel.send(true);
+            Ok(())
+        })();
         let _ = g.shutdown.send(());
         let mut task = g.task;
         if tokio::time::timeout(Duration::from_secs(15), &mut task)
@@ -2267,11 +2309,30 @@ impl Pilot {
             task.abort();
             let _ = task.await;
         }
-        self.store.lock().map_err(err)?.end_writer();
-        fs::remove_file(self.root.join("gateway-recovery.json")).map_err(err)?;
-        self.desktop_apply(None)?;
-        self.write_vscode_direct(true)?;
-        Ok(())
+        if let Ok(mut store) = self.store.lock() {
+            store.end_writer();
+        }
+        let result = complete_independent([
+            restored,
+            store_result,
+            if g.codex_managed && self.selected().is_some() {
+                self.write_direct(false)
+            } else {
+                Ok(())
+            },
+            if g.claude.is_some() && self.selected_for("claude").is_some() {
+                self.write_claude_direct(false)
+            } else {
+                Ok(())
+            },
+            self.desktop_apply(None),
+            self.write_vscode_direct(true),
+        ]);
+        let result = result
+            .and_then(|_| fs::remove_file(self.root.join("gateway-recovery.json")).map_err(err));
+        self.recovery_problem = result.as_ref().err().map(|error| format!(
+            "Trace 已停止，部分直连恢复未完成：{error}。修复文件权限或配置后可重试；恢复记录已保留。"));
+        result
     }
     pub async fn dashboard_url(&mut self) -> Result<String> {
         if let Some(ref dashboard) = self.dashboard {
@@ -2377,10 +2438,35 @@ impl Pilot {
         let _ = self.lock.unlock();
     }
     pub async fn call(&mut self, method: &str, args: &[Value]) -> Result<Value> {
+        let pending =
+            self.preflight_settings_write(method, args.first().unwrap_or(&Value::Null))?;
+        let mut result = self.call_inner(method, args).await;
+        if result.is_err() {
+            if let Some((source, baseline)) = pending {
+                if *self.settings_source.lock().map_err(err)? == source {
+                    *self.settings_intent_snapshot.lock().map_err(err)? = baseline;
+                }
+            }
+        }
+        if self.settings_problem.is_some()
+            && read(&self.root.join("settings.json"))
+                .ok()
+                .flatten()
+                .is_some_and(|source| serde_json::from_str::<Settings>(&source).is_ok())
+        {
+            self.settings_problem = None;
+            if let Ok(value) = &mut result {
+                if value.get("lastError").is_some() {
+                    value["lastError"] = self.state()["lastError"].clone();
+                }
+            }
+        }
+        result
+    }
+    async fn call_inner(&mut self, method: &str, args: &[Value]) -> Result<Value> {
         if self.reset_pending {
             return Err("正在重置，请等待应用重新启动".into());
         }
-        self.preflight_settings_write(method)?;
         if method == "smokeStorageMigration" && self.isolated {
             let target = args
                 .first()
@@ -2406,17 +2492,24 @@ impl Pilot {
                 "setModelService",
                 "updateCompatibleServiceConfig",
                 "updateCodexEnhancements",
+                "repairInvalidCodexConfiguration",
             ]
             .contains(&method)
         {
+            let input = args.first().cloned().unwrap_or(Value::Null);
+            // A client-specific edit must not restore or republish another
+            // client's files. Shared provider edits retain the full preflight.
+            let codex_only = matches!(method, "updateCodexConfig" | "updateCodexEnhancements")
+                || (matches!(method, "switchClientProvider" | "updateProviderClientModel")
+                    && input["client"] == "codex");
             let mut gateway = self.gateway.take().unwrap();
-            if let Err(e) = self.restore_gateway_config(&gateway) {
-                self.gateway = Some(gateway);
-                return Err(e);
-            }
-            let result = Box::pin(self.call(method, args)).await;
-            let resumed = self.publish_routes(&mut gateway).await;
+            let restored = self.restore_gateway_config_for(&gateway, codex_only);
+            let result = self.dispatch_call(method, args).await;
+            let resumed = self.publish_routes_for(&mut gateway, codex_only).await;
             self.gateway = Some(gateway);
+            if let Err(error) = restored {
+                self.recovery_problem = Some(error);
+            }
             return match (result, resumed) {
                 (Err(e), _) => Err(e),
                 (Ok(_), Err(e)) => {
@@ -2427,11 +2520,17 @@ impl Pilot {
                         self.codex_snapshot()
                     } else if value.get("connections").is_some() {
                         let mut snapshot = self.providers().await;
+                        if method == "switchClientProvider" {
+                            self.apply_client_route(
+                                &mut snapshot,
+                                args.first().map(|v| text(v, "client")).unwrap_or("codex"),
+                            );
+                        }
                         // The recursive call sees the Gateway temporarily detached.
                         // Its Trace prerequisite is resolved by publish_routes above.
                         if let Some(warning) = value
                             .get("warning")
-                            .filter(|_| value["traceRequired"] != true)
+                            .filter(|_| value["tracePrerequisiteWarning"] != true)
                         {
                             snapshot["warning"] = warning.clone();
                         }
@@ -2444,14 +2543,13 @@ impl Pilot {
                 }
             };
         }
+        self.dispatch_call(method, args).await
+    }
+    async fn dispatch_call(&mut self, method: &str, args: &[Value]) -> Result<Value> {
         let input = args.first().cloned().unwrap_or(Value::Null);
         match method {
             "inspectStorageMigration" => self.inspect_storage_migration(),
             "migrateStorage" => {
-                let snapshot = self.state();
-                if snapshot["activeRequests"].as_u64().unwrap_or(0) > 0 || snapshot["waitingTools"].as_u64().unwrap_or(0) > 0 {
-                    return Err("当前对话仍在运行，请等待本轮完成后重试数据迁移".into());
-                }
                 let resume = self.active();
                 self.stop().await?;
                 let mut progress = vec![];
@@ -2467,23 +2565,27 @@ impl Pilot {
             "updateProviderClientModel" => self.update_provider_client_model(&input).await,
             "getClientRoute" => self.client_route_snapshot(input.as_str().ok_or("无效客户端")?),
             "setClientRoute" => {
-                let id=text(&input,"client");let snapshot=self.client_route_snapshot(id)?;
-                if snapshot["configDigest"]!=input["configDigest"] {return Err("客户端配置已变化，请重新检查后重试".into());}
-                if snapshot["requiresTakeover"]==true&&input["takeoverConfirmed"]!=true{return Err("请确认接管已有客户端配置".into());}
+                let id=text(&input,"client");
                 let provider_id=text(&input,"providerId");if !self.settings.connections.iter().any(|p|p.id==provider_id){return Err("模型服务不存在".into());}
                 let model=text(&input,"model");client_wiring::checked_model(id,model)?;
-                let previous=self.settings.clone();
-                self.restore_client_wiring(Some(id))?;
-                if id=="vscode"{self.restore_vscode_direct()?;}
+                self.normalize_client_intent(id)?;
+                let snapshot=self.client_route_snapshot(id)?;
                 if !self.settings.other.contains_key("clientRoutes"){self.settings.other.insert("clientRoutes".into(),json!({}));}
-                self.settings.other.get_mut("clientRoutes").unwrap()[id]=json!({"providerId":provider_id,"model":model,"enabled":snapshot["enabled"],"acceptedDigest":self.client_route_snapshot(id)?["configDigest"]});
+                self.settings.other.get_mut("clientRoutes").unwrap()[id]=json!({"providerId":provider_id,"model":model,"enabled":snapshot["enabled"],"acceptedDigest":snapshot["configDigest"]});
+                let saved = self.persist();
+                let restored = self.restore_client_wiring(Some(id));
+                let vscode = if id=="vscode" { self.restore_vscode_direct() } else { Ok(()) };
                 let port=self.gateway.as_ref().map(|g|g.port);
-                let result=self.persist().and_then(|_|if let Some(port)=port{self.apply_client_wiring_for(port,Some(id))}else if id=="vscode"{self.write_vscode_direct(false)}else{Ok(())});
-                if let Err(error)=result{self.settings=previous;let restored=self.persist().and_then(|_|if let Some(port)=port{self.apply_client_wiring_for(port,Some(id))}else if id=="vscode"{self.write_vscode_direct(true)}else{Ok(())});if let Err(recovery)=restored{self.recovery_problem=Some(recovery);}return Err(error);}
+                let applied = if let Some(port)=port { self.apply_client_wiring_for(port,Some(id)) }
+                    else if id=="vscode" { self.write_vscode_direct(true) } else { Ok(()) };
+                let result = complete_independent([saved, restored, vscode, applied]);
+                self.recovery_problem = result.as_ref().err().cloned();
                 if let Some(g)=self.gateway.as_ref(){let clients=self.generic_routes();let mut routes=g.routes.write().map_err(err)?;routes.forwarding.add_clients(&clients);routes.clients=clients;}
+                result?;
                 self.client_route_snapshot(id)
             }
             "resumeTracing" => {
+                self.recovery_problem = self.recover_runtime().err();
                 let desired=self.settings.other.get("traceDesiredEnabled").and_then(Value::as_bool)
                     .unwrap_or(self.selected().is_some()||self.selected_for("claude").is_some()||!self.generic_routes().is_empty());
                 if desired&&!self.active(){self.start().await?;}Ok(self.state())
@@ -2565,12 +2667,9 @@ impl Pilot {
                 let active_installation = self.root.join(format!("client-wiring-{id}.json")).exists()
                     || (self.gateway.is_some() && ((self.client_enabled(id) && self.client_configured(id))
                         || self.settings.other.get("clientRoutes").and_then(|routes|routes.get(id)).is_some_and(|route|route["enabled"]!=false && !text(route,"providerId").is_empty())));
-                if (location.is_some() || restore_detection) && active_installation {
-                    return Err("请先停止此客户端的追踪，再更改安装位置".into());
-                }
-                if id == "vscode" && (location.is_some() || restore_detection) {
-                    self.restore_vscode_direct()?;
-                }
+                let changing_location = location.is_some() || restore_detection;
+                let recovered = if changing_location && active_installation { self.restore_client_wiring(Some(id)) } else { Ok(()) };
+                let direct_restored = if id == "vscode" && changing_location { self.restore_vscode_direct() } else { Ok(()) };
                 let mut clients = self.model_clients();
                 if method == "removeModelClient" {
                     if ingress::valid_client(id)&&self.settings.other.get("clientRoutes").and_then(|r|r.get(id)).is_some_and(|r|r["enabled"]!=false){Box::pin(self.call("toggleClient",&[json!(id)])).await?;}
@@ -2583,27 +2682,25 @@ impl Pilot {
                     clients.push(id.to_owned());
                 }
                 let value=json!(clients);
-                let before = self.settings.other.insert("modelClients".into(), value.clone());
-                let version_before = self.settings.other.insert("modelClientsVersion".into(),json!(2));
+                self.settings.other.insert("modelClients".into(), value.clone());
+                self.settings.other.insert("modelClientsVersion".into(),json!(2));
                 let locations_before = self.settings.other.get("clientInstallationLocations").cloned();
                 if location.is_some() || restore_detection {
                     let mut locations = locations_before.clone().unwrap_or(json!({}));
                     if !locations.is_object() {
-                        // Preserve unreadable externally supplied state instead of discarding it.
-                        if let Some(old)=before {self.settings.other.insert("modelClients".into(),old);} else {self.settings.other.remove("modelClients");}
-                        if let Some(old)=version_before {self.settings.other.insert("modelClientsVersion".into(),old);} else {self.settings.other.remove("modelClientsVersion");}
-                        return Err("客户端安装位置记录已变化，请检查设置后重试".into());
+                        self.backup_client_repair("client-installation-locations", &locations.to_string())?;
+                        locations = json!({});
                     }
                     if let Some(location) = location { locations[id] = json!(location); }
                     else { locations.as_object_mut().unwrap().remove(id); }
                     self.settings.other.insert("clientInstallationLocations".into(),locations);
                 }
-                if let Err(error)=self.persist() {
-                    if let Some(old)=before { self.settings.other.insert("modelClients".into(),old); } else { self.settings.other.remove("modelClients"); }
-                    if let Some(old)=version_before { self.settings.other.insert("modelClientsVersion".into(),old); } else { self.settings.other.remove("modelClientsVersion"); }
-                    if let Some(old)=locations_before {self.settings.other.insert("clientInstallationLocations".into(),old);} else {self.settings.other.remove("clientInstallationLocations");}
-                    return Err(error);
-                }
+                let persisted = self.persist();
+                let applied = if changing_location {
+                    if let Some(gateway) = &self.gateway { self.apply_client_wiring_for(gateway.port, Some(id)) }
+                    else if id == "vscode" { self.write_vscode_direct(false) } else { Ok(()) }
+                } else { Ok(()) };
+                complete_independent([persisted, recovered, direct_restored, applied])?;
                 Ok(value)
             }
             "getState" | "refresh" => Ok(self.state()),
@@ -2624,15 +2721,8 @@ impl Pilot {
                 Ok(json!({"backupPath":backup,"lostProviderSettings":true}))
             }
             "repairInvalidCodexConfiguration" => {
-                if self.active() {
-                    return Err("请先停止 Trace 再修复配置".into());
-                }
-                let source = read(&self.config_path())?.ok_or("配置不存在")?;
-                if doc(&source).is_ok() {
-                    return Err("配置可正常读取，无需破坏性修复".into());
-                }
+                let source = read(&self.config_path())?.unwrap_or_default();
                 let backup = self.save_backup("config-backup", "toml", &source)?;
-                write_checked(&self.config_path(), &source, "")?;
                 self.write_direct(false)?;
                 Ok(
                     json!({"backupPath":backup,"mode":if self.selected().is_some(){"compatible"}else{"official"},"conflicts":[]}),
@@ -2707,9 +2797,9 @@ impl Pilot {
             "downloadAutomaticUpdate"=>{
                 let state = self.updates.state();
                 if !self.nightly_eligible() || state["status"] != "available" { Ok(state) }
-                else { self.updates.download() }
+                else { self.updates.download_with(true) }
             },
-            "downloadUpdate"=>self.updates.download(),
+            "downloadUpdate"=>self.updates.download_with(false),
             "cancelUpdate"=>self.updates.cancel(),
             "restartAndInstall" => {
                 // Validate the immutable release before changing a working route.
@@ -2753,7 +2843,18 @@ impl Pilot {
                 }
             },
             "setStartupEnabled"=>{let enabled=input.as_bool().ok_or("无效启动设置")?;if self.isolated{return Err("隔离验证不注册系统登录项".into());}self.settings.startup_enabled=enabled;self.persist()?;Ok(self.state())},
-            "updateTraceDirectories" => self.update_directories(&input),
+            "updateTraceDirectories" => {
+                let trace_changed = input["traceRoot"].as_str().is_some_and(|path| Path::new(path) != self.trace_root());
+                let claude_changed = input["claudeConfigDir"].as_str().is_some_and(|path| Path::new(path) != self.claude_dir());
+                let resume = self.active() && (trace_changed || claude_changed);
+                let stopped = if resume { self.stop().await } else { Ok(()) };
+                let released = if claude_changed { self.release_claude_direct() } else { Ok(()) };
+                let updated = self.update_directories(&input);
+                let reapplied = if updated.is_ok() && claude_changed { self.write_claude_direct(false) } else { Ok(()) };
+                let resumed = if resume { self.start().await } else { Ok(()) };
+                complete_independent([stopped, released, updated.map(|_| ()), reapplied, resumed])?;
+                Ok(self.state())
+            },
             "setModelService" => {
                 let client=text(&input,"client");if !["codex","claude"].contains(&client){return Err("无效客户端".into());}
                 let id=if input["enabled"]==true {self.settings.selected[client].as_str().ok_or("请先保存并选择连接")?.to_string()}else{String::new()};
@@ -2816,15 +2917,9 @@ impl Pilot {
                 self.validate(text(&input, "providerId"), model).await
             },
             "updateClaudeModels" => {
-                if input.get("expectedProviderId").is_some()
-                    && input["expectedProviderId"] != self.settings.selected["claude"]
-                {
-                    return Err("连接已变化，保留当前选择".into());
-                }
-                if self.active() {
-                    return Err("修改模型前请先停止 Trace".into());
-                }
+                self.apply_model_target("claude", &input)?;
                 let mut models = self.claude_models();
+                if !models.is_object() { models = json!({}); }
                 for role in ["fable", "opus", "sonnet", "haiku"] {
                     if let Some(v) = input.get(role) {
                         if !v.is_string() {
@@ -2851,16 +2946,17 @@ impl Pilot {
             }
             "toggleClient" => {
                 if let Some(id)=input.as_str().filter(|id|ingress::valid_client(id)) {
-                    let previous=self.settings.clone();
-                    let routes=self.settings.other.get_mut("clientRoutes").and_then(Value::as_object_mut).ok_or("客户端未配置")?;
-                    let route=routes.get_mut(id).ok_or("客户端未配置")?;let enabled=route["enabled"]==false;
-                    if !enabled{self.restore_client_wiring(Some(id))?;}
-                    if id=="vscode"{self.restore_vscode_direct()?;}
+                    let routes=self.settings.other.get("clientRoutes").and_then(Value::as_object).ok_or("客户端未配置")?;
+                    let route=routes.get(id).ok_or("客户端未配置")?;let enabled=route["enabled"]==false;
                     self.settings.other.get_mut("clientRoutes").unwrap()[id]["enabled"]=json!(enabled);
+                    let saved=self.persist();
+                    let restored=if !enabled { self.restore_client_wiring(Some(id)) } else { Ok(()) };
+                    let vscode=if id=="vscode" { self.restore_vscode_direct() } else { Ok(()) };
                     let port=self.gateway.as_ref().map(|g|g.port);
-                    let result=self.persist().and_then(|_|if enabled{if let Some(port)=port{self.apply_client_wiring_for(port,Some(id))}else if id=="vscode"{self.write_vscode_direct(true)}else{Ok(())}}else{Ok(())});
-                    if let Err(error)=result{self.settings=previous;let restored=self.persist().and_then(|_|if let Some(port)=port{self.apply_client_wiring_for(port,Some(id))}else{Ok(())});if let Err(recovery)=restored{self.recovery_problem=Some(recovery);}return Err(error);}
-                    if let Some(g)=self.gateway.as_ref(){let clients=self.generic_routes();let mut routes=g.routes.write().map_err(err)?;routes.forwarding.add_clients(&clients);routes.clients=clients;}return Ok(self.state());
+                    let applied=if enabled { if let Some(port)=port {self.apply_client_wiring_for(port,Some(id))}else if id=="vscode"{self.write_vscode_direct(true)}else{Ok(())} }else{Ok(())};
+                    let result=complete_independent([saved,restored,vscode,applied]);
+                    self.recovery_problem=result.as_ref().err().cloned();
+                    if let Some(g)=self.gateway.as_ref(){let clients=self.generic_routes();let mut routes=g.routes.write().map_err(err)?;routes.forwarding.add_clients(&clients);routes.clients=clients;}result?;return Ok(self.state());
                 }
                 let client = match input.as_str() {
                     Some("claude-cli") => "claude",
@@ -2868,21 +2964,15 @@ impl Pilot {
                     _ => return Err("无效客户端".into()),
                 };
                 let was_active = self.active();
-                if was_active {
-                    self.stop().await?;
-                }
                 self.settings.client_enabled[client] = json!(!self.client_enabled(client));
-                self.persist()?;
-                if was_active {
-                    self.start().await?;
-                }
+                let saved = self.persist();
+                let stopped = if was_active { self.stop().await } else { Ok(()) };
+                let started = if was_active { self.start().await } else { Ok(()) };
+                complete_independent([saved, stopped, started])?;
                 Ok(self.state())
             }
             "disableBreaksCodex" => Ok(json!(self.client_enabled("codex") && self.selected().is_some_and(|p|self.needs_gateway(p,"codex")))),
             "saveProvider" => {
-                if self.active() {
-                    return Err("修改连接前请先停止 Trace".into());
-                }
                 let name = text(&input, "displayName");
                 if name.trim().is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
                     return Err("名称需为 1–80 个字符，不能包含控制字符".into());
@@ -2903,6 +2993,7 @@ impl Pilot {
                     "auto",
                     "chat-completions",
                     "anthropic-messages",
+                    "gemini",
                 ]
                 .contains(&adapter) && !extension::adapter_supported(adapter)
                 {
@@ -2937,7 +3028,7 @@ impl Pilot {
                     base_url: base.into(),
                     bearer_token: text(&input, "bearerToken").into(),
                     adapter: adapter.into(),
-                    codex_api_format: input["codexApiFormat"].as_str().filter(|v|["responses","chat-completions","anthropic-messages"].contains(v)).unwrap_or_else(||if adapter=="auto" || extension::automatic_adapter(adapter){old.map(|p|p.codex_api_format.as_str()).filter(|s|!s.is_empty()).unwrap_or(extension::default_protocol(adapter))}else{adapter}).into(),
+                    codex_api_format: input["codexApiFormat"].as_str().filter(|v|["responses","chat-completions","anthropic-messages","gemini"].contains(v)).unwrap_or_else(||if adapter=="auto" || extension::automatic_adapter(adapter){old.map(|p|p.codex_api_format.as_str()).filter(|s|!s.is_empty()).unwrap_or(extension::default_protocol(adapter))}else{adapter}).into(),
                     codex_model: input
                         .get("codexModel")
                         .and_then(Value::as_str)
@@ -2965,9 +3056,6 @@ impl Pilot {
                 if !crate::edition::config::PROVIDER_CLIENTS.contains(&client) {
                     return Err("无效客户端".into());
                 }
-                if self.active() {
-                    return Err("切换连接前请先停止 Trace".into());
-                }
                 let selected = input.get("providerId").cloned().unwrap_or(Value::Null);
                 if !selected.is_null()
                     && !self
@@ -2990,48 +3078,46 @@ impl Pilot {
                 if client=="codex" {self.prepare_native_auth().await?;}
                 let takeover = input["takeOverExternalConfig"].as_bool().unwrap_or(false);
                 let old_alias = if client == "codex" {
-                    provider_field(&self.config()?, "xwx_deck", "base_url").and_then(Item::as_str).map(str::to_string)
+                    self.config().ok().as_ref().and_then(|config| provider_field(config, "xwx_deck", "base_url")).and_then(Item::as_str).map(str::to_string)
                 } else { None };
-                let old_auth = if client == "codex" {provider_field(&self.config()?, "xwx_deck", "auth").map(ToString::to_string)} else {None};
+                let old_auth = if client == "codex" {self.config().ok().as_ref().and_then(|config| provider_field(config, "xwx_deck", "auth")).map(ToString::to_string)} else {None};
                 if client == "codex" {
                     self.write_direct(takeover)?;
                 } else if client == "claude" {
+                    if takeover { self.desktop_reauthorize()?; }
                     self.write_claude_direct(takeover)?;
                     self.refresh_desktop_selection()?;
                 }
                 let mut snapshot = self.providers().await;
-                if snapshot["warning"].is_null()
-                    && self
-                        .selected_for(client)
-                        .is_some_and(|p| self.needs_gateway(p, client))
-                    && !self.active()
-                {
-                    snapshot["warning"] = json!(if client == "codex" && self.preserve_official_login() {
+                let route = self.selected_for(client).map(|p|self.client_route(p,client))
+                    .unwrap_or_else(||json!({"traceRequired":false,"reason":"none","directSupported":true,"model":"","wire":""}));
+                snapshot["traceRequired"] = route["traceRequired"].clone();
+                snapshot["traceRequirementReason"] = route["reason"].clone();
+                snapshot["directSupported"] = route["directSupported"].clone();
+                snapshot["model"] = route["model"].clone();
+                snapshot["wire"] = route["wire"].clone();
+                snapshot["tracePrerequisiteWarning"] = json!(false);
+                let trace_notice = snapshot["warning"].is_null() && route["traceRequired"] == true && !self.active();
+                if trace_notice {
+                    snapshot["warning"] = json!(if route["reason"] == "preserve-official-login" {
                         "选择已保存。保留官方登录时，第三方请求需要开启 Trace 后通过 Gateway 转发。"
                     } else {
                         "选择已保存，需要开启 Trace 后用于客户端请求。"
                     });
-                    snapshot["traceRequired"] = json!(true);
+                    snapshot["tracePrerequisiteWarning"] = json!(true);
                 }
                 if let Some(old) = old_alias {
                     let current_config = self.config()?;
                     let changed_auth = self.settings.other.get("traceDesiredEnabled") != Some(&json!(true))
                         && provider_field(&current_config, "xwx_deck", "auth").map(ToString::to_string) != old_auth;
                     if snapshot["traceRequired"] != true && (changed_auth || provider_field(&current_config, "xwx_deck", "base_url").and_then(Item::as_str) != Some(old.as_str())) {
-                        snapshot["warning"] = json!("旧会话连接已更新。请等待当前回答结束后重启 Codex，再打开原会话继续。");
+                        snapshot["warning"] = json!("客户端连接配置已更新。运行中的 Codex 可能缓存旧配置，重启 Codex 后可继续原会话。");
                     }
                 }
                 Ok(snapshot)
             }
             "updateCodexConfig" => {
-                if self.active() {
-                    return Err("修改模型前请先停止 Trace".into());
-                }
-                if input.get("expectedProviderId").is_some()
-                    && input["expectedProviderId"] != self.settings.selected["codex"]
-                {
-                    return Err("连接已变化，保留当前选择".into());
-                }
+                self.apply_model_target("codex", &input)?;
                 if let Some(id) = self.settings.selected["codex"].as_str() {
                     let p = self
                         .settings
@@ -3049,17 +3135,17 @@ impl Pilot {
                     self.prepare_native_auth().await?;
                     self.write_direct(false)?;
                 } else {
-                    let source = read(&self.config_path())?.unwrap_or_default();
-                    let mut d = doc(&source)?;
-                    if let Some(model)=input["officialModel"].as_str(){self.settings.codex_models["official"]=json!(model);set_codex_field(&mut d,"model",value(model));}
-                    if let Some(window)=input.get("modelContextWindow"){let window=if window.is_null(){0}else{window.as_u64().ok_or("无效上下文长度")?};self.settings.codex_models["officialContextWindow"]=json!(window);if window>0{d["model_context_window"]=value(window as i64);}else{d.remove("model_context_window");}}
+                    if let Some(model)=input["officialModel"].as_str(){self.settings.codex_models["official"]=json!(model);}
+                    if let Some(window)=input.get("modelContextWindow"){let window=if window.is_null(){0}else{window.as_u64().ok_or("无效上下文长度")?};self.settings.codex_models["officialContextWindow"]=json!(window);}
                     self.persist()?;
-                    write_checked(&self.config_path(), &source, &d.to_string())?;
+                    self.write_direct(false)?;
                 }
                 let mut snapshot = self.codex_snapshot()?;
-                if self.selected().is_some_and(|p| self.needs_gateway(p, "codex")) {
-                    snapshot["warning"] = json!("模型选择已保存，需要开启 Trace 后用于客户端请求。");
-                    snapshot["traceRequired"] = json!(true);
+                if snapshot["traceRequired"] == true && !self.active() {
+                    snapshot["warning"] = json!(if snapshot["traceRequirementReason"] == "preserve-official-login" {
+                        "模型选择已保存。保留官方登录时，第三方请求需要开启 Trace 后通过 Gateway 转发。"
+                    } else { "模型选择已保存，需要开启 Trace 后用于客户端请求。" });
+                    snapshot["tracePrerequisiteWarning"] = json!(true);
                 }
                 Ok(snapshot)
             }
@@ -3198,13 +3284,15 @@ impl Pilot {
             }
             "toggleTracing" => {
                 let desired=input.as_bool().unwrap_or(!self.active());
+                self.settings.other.insert("traceDesiredEnabled".into(),json!(desired));
+                let saved = self.persist();
                 if desired {
-                    self.check_settings_source()?;
-                    self.start().await?;
+                    let started = self.start().await;
+                    complete_independent([saved, started])?;
                 } else {
-                    self.stop_checked(args.get(1).and_then(Value::as_bool).unwrap_or(false)).await?;
+                    let stopped = self.stop().await;
+                    complete_independent([saved, stopped])?;
                 }
-                self.settings.other.insert("traceDesiredEnabled".into(),json!(desired));self.persist()?;
                 Ok(self.state())
             }
             _ => extension::call(self,method,args).await,
@@ -3259,11 +3347,13 @@ async fn forward_subscription(
                 .map(|id| format!("response:{id}"))
                 .unwrap_or_default()
         });
-    let session = parts
-        .extensions
-        .get::<ingress::Origin>()
-        .map(|o| format!("{}:{session}", o.client))
-        .unwrap_or(session);
+    let session = conversation_identity::client_scope(
+        parts
+            .extensions
+            .get::<ingress::Origin>()
+            .map(|o| o.client.as_str()),
+        &session,
+    );
     let claude_model;
     let model = if is_claude {
         claude_model = desktop::request_model(
@@ -3389,7 +3479,14 @@ async fn forward_subscription(
         return Response::from_parts(response_parts, Body::from_stream(stream));
     }
 }
-async fn forward_once(
+fn forward_once(
+    route: Route,
+    routes: Arc<std::sync::RwLock<Route>>,
+    request: Request,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
+    Box::pin(forward_once_impl(route, routes, request))
+}
+async fn forward_once_impl(
     route: Route,
     routes: Arc<std::sync::RwLock<Route>>,
     request: Request,
@@ -3505,11 +3602,13 @@ async fn forward_once(
         !is_claude,
     );
     let session = native_session.as_deref().unwrap_or("");
-    let scoped_session = parts
-        .extensions
-        .get::<ingress::Origin>()
-        .map(|o| format!("{}:{session}", o.client))
-        .unwrap_or_else(|| session.to_string());
+    let scoped_session = conversation_identity::client_scope(
+        parts
+            .extensions
+            .get::<ingress::Origin>()
+            .map(|o| o.client.as_str()),
+        session,
+    );
     let session = scoped_session.as_str();
     if !is_claude {
         if let Some(ref mut body) = payload {
@@ -3548,6 +3647,24 @@ async fn forward_once(
     let resolved_wire = resolve_wire(&route.root, provider, model.as_deref(), incoming);
     let wire = resolved_wire.as_str();
     let subscription = !provider.subscription_account_id.is_empty();
+    if wire == "gemini" && (subscription || provider.official || provider.oauth) {
+        return protocol_error(
+            400,
+            incoming,
+            "当前 Gemini 原生桥接仅支持普通 API 连接；未更改客户端或转发登录凭据",
+        );
+    }
+    let client_scoped = parts
+        .extensions
+        .get::<ingress::Origin>()
+        .is_some_and(|o| o.client != "api-client");
+    if wire == "gemini" && !metadata && native_session.is_none() && !client_scoped {
+        return protocol_error(
+            400,
+            incoming,
+            "Gemini 桥接需要客户端提供稳定的会话标识；无法隔离签名续聊，未发送上游请求",
+        );
+    }
     let native_chat = parts
         .extensions
         .get::<ingress::Origin>()
@@ -3564,6 +3681,8 @@ async fn forward_once(
                     .is_some_and(|v| v["type"] == "compaction_trigger")
             }));
     let client_stream = payload.as_ref().is_some_and(|v| v["stream"] == true);
+    let mut recovered_items = 0;
+    let mut summarized_history = false;
     if !is_claude && !metadata && !account {
         if let Some(ref body) = payload {
             match continuation::prepare(
@@ -3576,7 +3695,23 @@ async fn forward_once(
             )
             .await
             {
-                Ok(expanded) => {
+                Ok((expanded, recovered)) => {
+                    recovered_items = recovered;
+                    let before_summary = expanded.clone();
+                    let expanded = match portable_summary::prepare(
+                        &route,
+                        &parts.headers,
+                        session,
+                        provider,
+                        expanded,
+                        recovered,
+                    )
+                    .await
+                    {
+                        Ok(body) => body,
+                        Err(error) => return protocol_error(502, incoming, &error),
+                    };
+                    summarized_history = expanded != before_summary;
                     let expanded = if wire == "responses" {
                         match continuation::strict_responses(&expanded) {
                             Ok(body) => body,
@@ -3591,7 +3726,13 @@ async fn forward_once(
             }
         }
     }
-    let continuation_body = payload.clone();
+    // Summary fragments are stateless auxiliary requests. Their completed text
+    // has its own bounded cache; do not retain a second conversation per chunk.
+    let continuation_body = if parts.extensions.get::<portable_summary::Parent>().is_some() {
+        None
+    } else {
+        payload.clone()
+    };
     let tool_input = if native_chat {
         parts
             .extensions
@@ -3632,6 +3773,13 @@ async fn forward_once(
     } else {
         None
     };
+    if convert && !is_claude && extension::disable_response_builtins(provider, wire) {
+        if let Some(body) = payload.as_mut() {
+            if let Err(error) = protocol::disable_upstream_builtins(body) {
+                return protocol_error(400, incoming, &error);
+            }
+        }
+    }
     if native_chat {
         payload = parts
             .extensions
@@ -3644,14 +3792,16 @@ async fn forward_once(
                 input.retain(|v| {
                     v["type"] != "compaction_trigger" && v["type"] != "additional_tools"
                 });
+                input.push(json!({"role":"user","content":"Create the context checkpoint now. Summarize completed work, decisions, constraints and next steps; do not call tools."}));
             }
             body["instructions"]=json!(format!("{}\nYou are performing a CONTEXT CHECKPOINT COMPACTION. Output only a concise handoff summary including progress, decisions, user constraints, next steps and critical references.",text(body,"instructions")));
             body["tools"] = json!([]);
             body["stream"] = json!(false);
-            body["max_output_tokens"] = json!(body["max_output_tokens"]
-                .as_u64()
-                .unwrap_or(4096)
-                .clamp(1, 4096));
+            if wire != "gemini"
+                || gemini_outbound::thinking_levels(text(body, "model")).contains(&"low")
+            {
+                body["reasoning"] = json!({"effort":"low"});
+            }
             for key in ["tool_choice", "parallel_tool_calls", "context_management"] {
                 body.as_object_mut().unwrap().remove(key);
             }
@@ -3661,11 +3811,27 @@ async fn forward_once(
     if convert {
         let conversion = (|| -> Result<Value> {
             let original = payload.as_ref().ok_or("无效请求 JSON")?;
-            let responses = if is_claude {
+            let mut responses = if is_claude {
                 protocol::messages_responses(original)?
             } else {
                 original.clone()
             };
+            let output_limit = if responses["max_output_tokens"].is_null()
+                && matches!(wire, "anthropic-messages" | "chat-completions" | "gemini")
+            {
+                catalog::output_limit(&route.root, provider, model.as_deref().unwrap_or(""))
+            } else {
+                None
+            };
+            // Converted requests must not inherit a relay's small default.
+            // Preserve a client-supplied limit and leave native Responses alone.
+            if matches!(wire, "chat-completions" | "gemini")
+                && responses["max_output_tokens"].is_null()
+            {
+                if let Some(limit) = output_limit {
+                    responses["max_output_tokens"] = json!(limit);
+                }
+            }
             match wire {
                 "responses" => Ok(responses),
                 "chat-completions" => {
@@ -3675,15 +3841,23 @@ async fn forward_once(
                     Ok(body)
                 }
                 "anthropic-messages" => {
-                    let (mut body, tools) = protocol::responses_messages(
-                        &responses,
-                        catalog::output_limit(
-                            &route.root,
-                            provider,
-                            model.as_deref().unwrap_or(""),
-                        ),
-                    )?;
+                    let (mut body, tools) = protocol::responses_messages(&responses, output_limit)?;
                     reasoning::messages(&mut body, &responses);
+                    context = tools;
+                    Ok(body)
+                }
+                "gemini" => {
+                    let records = gemini_continuation::load_history(
+                        &route.root,
+                        provider,
+                        source,
+                        incoming,
+                        session,
+                        text(&responses, "model"),
+                        &responses["input"],
+                    )?;
+                    let (body, tools) =
+                        gemini_outbound::request_with_records(&responses, &records)?;
                     context = tools;
                     Ok(body)
                 }
@@ -3738,7 +3912,10 @@ async fn forward_once(
     // Claude's SDK adds beta=true for Messages. That protocol flag is not an
     // OpenAI Chat/Responses parameter and must not leak across conversion.
     // Preserve all other caller parameters and native Messages passthrough.
-    let query = if is_claude && wire != "anthropic-messages" {
+    let query = if wire == "gemini" {
+        // OpenAI/client query flags and credentials must never cross protocols.
+        String::new()
+    } else if is_claude && wire != "anthropic-messages" {
         query
             .split('&')
             .filter(|part| part.split('=').next() != Some("beta"))
@@ -3752,10 +3929,25 @@ async fn forward_once(
     } else {
         format!("?{query}")
     };
-    let normalized =
-        extension::endpoint(provider, wire).unwrap_or_else(|| Pilot::provider_api_root(provider));
+    let normalized = extension::endpoint(provider, wire).unwrap_or_else(|| {
+        if wire == "gemini" {
+            provider.base_url.trim_end_matches('/').to_owned()
+        } else {
+            Pilot::provider_api_root(provider)
+        }
+    });
     let base = normalized.as_str();
-    let endpoint = if provider.oauth {
+    let endpoint = if wire == "gemini" {
+        match gemini_endpoint(
+            base,
+            model.as_deref().unwrap_or(""),
+            client_stream && !compact,
+            metadata,
+        ) {
+            Ok(endpoint) => endpoint,
+            Err(error) => return protocol_error(400, incoming, &error),
+        }
+    } else if provider.oauth {
         if account {
             format!(
                 "{base}{}{suffix}",
@@ -3800,7 +3992,16 @@ async fn forward_once(
             .and_then(|v| v.to_str().ok()),
         &route.third_party_tokens,
     );
-    if let Some(credential) = credential {
+    if wire == "gemini" {
+        request = request.header("content-type", "application/json");
+        if !provider.bearer_token.is_empty() {
+            if extension::automatic_adapter(&provider.adapter) {
+                request = request.bearer_auth(&provider.bearer_token);
+            } else {
+                request = request.header("x-goog-api-key", &provider.bearer_token);
+            }
+        }
+    } else if let Some(credential) = credential {
         request = request.header("authorization", credential);
     }
     if wire == "anthropic-messages" {
@@ -3826,6 +4027,10 @@ async fn forward_once(
         }
     }
     for (name, value) in &parts.headers {
+        if wire == "gemini" {
+            // Use only this upstream's configured authentication and body headers.
+            continue;
+        }
         if official_chatgpt::omit_client_version(provider, name.as_str()) {
             continue;
         }
@@ -3886,6 +4091,120 @@ async fn forward_once(
         }
     }
     let index = route.count.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut pending_capture = if metadata || account {
+        None
+    } else {
+        let headers: serde_json::Map<_, _> = parts
+            .headers
+            .iter()
+            .filter(|(k, _)| {
+                ![
+                    "authorization",
+                    "x-api-key",
+                    "x-goog-api-key",
+                    "cookie",
+                    "proxy-authorization",
+                    "set-cookie",
+                ]
+                .contains(&k.as_str())
+            })
+            .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or(""))))
+            .collect();
+        let mut record = json!({"id":format!("trace-{started}-{index}"),"startedAt":storage::iso(started),"startedAtMs":started as u64,"completedAt":storage::iso(millis()),"source":source,"clientConversationKey":key,"protocol":if is_claude{"anthropic-messages"}else{"openai-responses"},"captureMode":"reverse-proxy","provider":{"id":provider.id,"name":provider.display_name,"connectionId":provider.id},"request":{"method":"POST","path":parts.uri.path(),"url":parts.uri.to_string(),"headers":headers,"body":original_payload,"model":model,"apiType":if is_claude{"messages"}else{"responses"}},"upstream":{"baseUrl":provider.base_url,"url":endpoint,"connectionId":provider.id},"response":{"statusCode":null,"headers":{}},"timings":{}});
+        record["clientFirstPrompt"] = json!(ingress::first_prompt(
+            original_payload.as_ref().unwrap_or(&Value::Null)
+        ));
+        if let Some(origin) = origin {
+            record["sourceLabel"] = json!(ingress::label(&origin.client));
+            record["clientFirstPrompt"] = json!(ingress::first_prompt(&origin.body));
+            record["protocol"] = json!(origin.protocol);
+            record["request"]["body"] = origin.body.clone();
+            record["request"]["path"] = json!(origin.path);
+            record["request"]["url"] = json!(origin.path);
+            record["request"]["apiType"] = json!(origin.protocol);
+            record["normalizedRequest"] = original_payload.clone().unwrap_or(Value::Null);
+        }
+        record["upstream"]["requestBody"] = if wire == "gemini" {
+            gemini_outbound::sanitize(&payload.clone().unwrap_or(Value::Null))
+        } else {
+            payload.clone().unwrap_or(Value::Null)
+        };
+        record["upstream"]["model"] = json!(model);
+        record["request"]["clientModel"] = original_payload
+            .as_ref()
+            .map(|body| body["model"].clone())
+            .unwrap_or(Value::Null);
+        if compact || path.ends_with("/responses/compact") {
+            record["compact"] = json!(true);
+        }
+        record["contextChanges"] = json!({"clientProtocol":incoming,"upstreamProtocol":wire,"historyRestored":original_payload.as_ref().is_some_and(|p|p.get("previous_response_id").is_some()) && payload.as_ref().is_some_and(|p|p.get("previous_response_id").is_none()),"transformed":payload!=original_payload});
+        if recovered_items > 0 {
+            record["contextChanges"]["recoveredHistoryItems"] = json!(recovered_items);
+            record["contextChanges"]["portableSummary"] = json!(summarized_history);
+        }
+        record["contextChanges"]["modelRemapped"] = json!(
+            payload.as_ref().map(|b| &b["model"]) != original_payload.as_ref().map(|b| &b["model"])
+        );
+        if route.model_override.is_some() {
+            record["contextChanges"]["serviceSwitch"] = json!({"providerId":provider.id,"providerName":provider.display_name,"model":model});
+        }
+        if parts.headers.contains_key("version")
+            && official_chatgpt::omit_client_version(provider, "version")
+        {
+            record["contextChanges"]["omittedUpstreamHeaders"] = json!(["version"]);
+        }
+        if record["compact"] == true {
+            record["contextChanges"]["compactionMode"] = json!(if compact {
+                "gateway-summary"
+            } else {
+                "upstream"
+            });
+        }
+        trace_compaction::annotate(&mut record);
+        if let Some(parent) = parts.extensions.get::<portable_summary::Parent>() {
+            record["compact"] = json!(true);
+            record["contextChanges"]["compactionMode"] = json!("portable-summary");
+            record["contextChanges"]["parentNativeSession"] = json!(parent.0);
+        }
+        if let Some(origin) = origin {
+            if origin.protocol == "gemini" {
+                let mut notes = vec![];
+                if origin.body["generationConfig"].get("topK").is_some() {
+                    notes.push("topK 无跨协议等价项，使用上游采样规则");
+                }
+                if origin.body["generationConfig"]["thinkingConfig"]
+                    .get("includeThoughts")
+                    .is_some()
+                {
+                    notes.push("展示上游提供的思考摘要，不生成或估算隐藏思考内容");
+                }
+                record["contextChanges"]["conversionNotes"] = json!(notes);
+            }
+            record["contextChanges"]["clientProtocol"] = json!(origin.protocol);
+            record["contextChanges"]["transformed"] = json!(payload != Some(origin.body.clone()));
+        }
+        record["catalogIdentity"] = json!(catalog::identity(provider));
+        if let Some(price) = frozen_provider_price {
+            record["providerPrice"] = price;
+        }
+        record["referencePriceVersion"] = json!(1);
+        record["referencePrice"] = frozen_reference;
+        Some(storage::Capture {
+            _detail_lease: Some(detail_lease),
+            store: route.store.clone(),
+            record,
+            wire: wire.into(),
+            key,
+            raw: vec![],
+            chunk_receipts: vec![],
+            overflow: false,
+            done: false,
+            client_evidence: parts
+                .extensions
+                .get::<storage::ClientEvidence>()
+                .map(|e| e.capture()),
+        })
+    };
     let response = match if provider.subscription_account_id.starts_with("cursor-") && !metadata {
         route
             .subscriptions
@@ -3903,28 +4222,90 @@ async fn forward_once(
             .cursor_model_response(&provider.subscription_account_id)
             .await
     } else {
-        request.send().await.map_err(|error| {
-            route.diagnostics.transport(
-                &error,
-                &endpoint,
-                provider,
-                wire,
-                started,
-                index,
-                &parts.headers,
-            );
-            upstream_diagnostics::user_message(&error).to_string()
-        })
+        let mut cancel = route.cancel.clone();
+        match upstream_wait::send(request, &mut cancel).await {
+            Ok(response) => Ok(response),
+            Err(upstream_wait::SendError::Transport(error)) => {
+                route.diagnostics.transport(
+                    &error,
+                    &endpoint,
+                    provider,
+                    wire,
+                    started,
+                    index,
+                    &parts.headers,
+                );
+                Err(upstream_diagnostics::user_message(&error).to_string())
+            }
+            Err(upstream_wait::SendError::Timeout) => {
+                route
+                    .diagnostics
+                    .first_response_timeout(&endpoint, provider, wire, started, index);
+                Err("Timed out waiting for the upstream service's first response. Please try again.".into())
+            }
+            Err(upstream_wait::SendError::Cancelled) => {
+                let message = "Gateway 已停止，请求未完成；未自动重发";
+                if let Some(capture) = pending_capture.take() {
+                    capture.fail(503, incoming, message, "gateway_protocol_error");
+                }
+                return protocol_error(503, incoming, message);
+            }
+        }
     } {
         Ok(r) => r,
         Err(error) => {
+            if let Some(capture) = pending_capture.take() {
+                capture.fail(502, incoming, &error, "upstream_connection_error");
+            }
             if provider.subscription_account_id.starts_with("cursor-") {
                 return protocol_error(502, incoming, &error);
             }
             return upstream_diagnostics::response(incoming, &error);
         }
     };
-    if response.status().is_server_error() {
+    if wire == "gemini" && metadata && response.status().is_success() {
+        let mut cancel = route.cancel.clone();
+        let mut stream = response.bytes_stream();
+        let mut bytes = vec![];
+        loop {
+            let chunk = tokio::select! {
+                _ = cancel.changed() => return protocol_error(503, incoming, "Gateway 已停止，目录读取未完成"),
+                chunk = upstream_wait::next(&mut stream) => chunk,
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
+            match chunk {
+                Ok(chunk) if bytes.len() + chunk.len() <= 8 * 1024 * 1024 => {
+                    bytes.extend_from_slice(&chunk)
+                }
+                _ => return protocol_error(502, incoming, "Gemini 模型目录读取失败或超过 8 MB"),
+            }
+        }
+        let value = serde_json::from_slice::<Value>(&bytes).ok();
+        if value
+            .as_ref()
+            .is_some_and(|v| v["nextPageToken"].as_str().is_some_and(|s| !s.is_empty()))
+        {
+            return protocol_error(
+                502,
+                incoming,
+                "此模型接口需要分页，请使用 Deck 已合并的完整目录；未将首批数据冒充完整目录",
+            );
+        }
+        let Some(rows) = value.as_ref().and_then(|v| v["models"].as_array()) else {
+            return protocol_error(502, incoming, "Gemini 模型目录无效或超过 8 MB");
+        };
+        let data: Vec<_> = rows.iter().filter(|row| row["supportedGenerationMethods"].as_array().is_none_or(|methods| methods.iter().any(|method| method == "generateContent"))).filter_map(|row| {
+            row["name"].as_str().map(|name| json!({"id":name.trim_start_matches("models/"),"object":"model","owned_by":"configured-upstream"}))
+        }).collect();
+        return Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"object":"list","data":data}).to_string()))
+            .unwrap();
+    }
+    if response.status().is_client_error() || response.status().is_server_error() {
         route
             .diagnostics
             .http_status(&response, &endpoint, provider, wire, started, index);
@@ -3947,113 +4328,19 @@ async fn forward_once(
     }
     if metadata || account {
         return output
-            .body(Body::from_stream(response.bytes_stream()))
+            .body(upstream_wait::body(response, route.cancel.clone()))
             .unwrap();
     }
-    let headers: serde_json::Map<_, _> = parts
-        .headers
-        .iter()
-        .filter(|(k, _)| {
-            ![
-                "authorization",
-                "x-api-key",
-                "x-goog-api-key",
-                "cookie",
-                "proxy-authorization",
-                "set-cookie",
-            ]
-            .contains(&k.as_str())
-        })
-        .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or(""))))
-        .collect();
-    let mut record = json!({"id":format!("trace-{started}-{index}"),"startedAt":storage::iso(started),"startedAtMs":started as u64,"completedAt":storage::iso(millis()),"source":source,"clientConversationKey":key,"protocol":if is_claude{"anthropic-messages"}else{"openai-responses"},"captureMode":"reverse-proxy","provider":{"id":provider.id,"name":provider.display_name,"connectionId":provider.id},"request":{"method":"POST","path":parts.uri.path(),"url":parts.uri.to_string(),"headers":headers,"body":original_payload,"model":model,"apiType":if is_claude{"messages"}else{"responses"}},"upstream":{"baseUrl":provider.base_url,"url":endpoint,"connectionId":provider.id},"response":{"statusCode":response.status().as_u16(),"headers":{}},"timings":{}});
-    record["clientFirstPrompt"] = json!(ingress::first_prompt(
-        original_payload.as_ref().unwrap_or(&Value::Null)
-    ));
-    if let Some(adapter) = response.extensions().get::<cursor_accounts::CursorWire>() {
-        record["upstream"]["baseUrl"] = json!(adapter.base);
-        record["upstream"]["url"] = json!(adapter.url);
-        record["upstream"]["transport"] = json!("cursor-connect-protobuf");
-        record["upstream"]["transportRequest"] = adapter.request.clone();
-    }
-    if let Some(origin) = origin {
-        record["sourceLabel"] = json!(ingress::label(&origin.client));
-        record["clientFirstPrompt"] = json!(ingress::first_prompt(&origin.body));
-        record["protocol"] = json!(origin.protocol);
-        record["request"]["body"] = origin.body.clone();
-        record["request"]["path"] = json!(origin.path);
-        record["request"]["url"] = json!(origin.path);
-        record["request"]["apiType"] = json!(origin.protocol);
-        record["normalizedRequest"] = original_payload.clone().unwrap_or(Value::Null);
-    }
-    record["upstream"]["requestBody"] = payload.clone().unwrap_or(Value::Null);
-    record["upstream"]["model"] = json!(model);
-    record["request"]["clientModel"] = original_payload
-        .as_ref()
-        .map(|body| body["model"].clone())
-        .unwrap_or(Value::Null);
-    if compact || path.ends_with("/responses/compact") {
-        record["compact"] = json!(true);
-    }
-    record["contextChanges"] = json!({"clientProtocol":incoming,"upstreamProtocol":wire,"historyRestored":original_payload.as_ref().is_some_and(|p|p.get("previous_response_id").is_some()) && payload.as_ref().is_some_and(|p|p.get("previous_response_id").is_none()),"transformed":payload!=original_payload});
-    record["contextChanges"]["modelRemapped"] = json!(
-        payload.as_ref().map(|b| &b["model"]) != original_payload.as_ref().map(|b| &b["model"])
-    );
-    if route.model_override.is_some() {
-        record["contextChanges"]["serviceSwitch"] =
-            json!({"providerId":provider.id,"providerName":provider.display_name,"model":model});
-    }
-    if parts.headers.contains_key("version")
-        && official_chatgpt::omit_client_version(provider, "version")
-    {
-        record["contextChanges"]["omittedUpstreamHeaders"] = json!(["version"]);
-    }
-    if record["compact"] == true {
-        record["contextChanges"]["compactionMode"] = json!(if compact {
-            "gateway-summary"
-        } else {
-            "upstream"
-        });
-    }
-    trace_compaction::annotate(&mut record);
-    if let Some(origin) = origin {
-        if origin.protocol == "gemini" {
-            let mut notes = vec![];
-            if origin.body["generationConfig"].get("topK").is_some() {
-                notes.push("topK 无跨协议等价项，使用上游采样规则");
-            }
-            if origin.body["generationConfig"]["thinkingConfig"]
-                .get("includeThoughts")
-                .is_some()
-            {
-                notes.push("展示上游提供的思考摘要，不生成或估算隐藏思考内容");
-            }
-            record["contextChanges"]["conversionNotes"] = json!(notes);
-        }
-        record["contextChanges"]["clientProtocol"] = json!(origin.protocol);
-        record["contextChanges"]["transformed"] = json!(payload != Some(origin.body.clone()));
-    }
-    record["catalogIdentity"] = json!(catalog::identity(provider));
-    if let Some(price) = frozen_provider_price {
-        record["providerPrice"] = price;
-    }
-    record["referencePriceVersion"] = json!(1);
-    record["referencePrice"] = frozen_reference;
-    let mut capture = storage::Capture {
-        _detail_lease: Some(detail_lease),
-        store: route.store.clone(),
-        record,
-        wire: wire.into(),
-        key,
-        raw: vec![],
-        chunk_receipts: vec![],
-        overflow: false,
-        done: false,
-        client_evidence: parts
-            .extensions
-            .get::<storage::ClientEvidence>()
-            .map(|e| e.capture()),
+    let Some(mut capture) = pending_capture.take() else {
+        unreachable!("generation capture");
     };
+    capture.record["response"]["statusCode"] = json!(response.status().as_u16());
+    if let Some(adapter) = response.extensions().get::<cursor_accounts::CursorWire>() {
+        capture.record["upstream"]["baseUrl"] = json!(adapter.base);
+        capture.record["upstream"]["url"] = json!(adapter.url);
+        capture.record["upstream"]["transport"] = json!("cursor-connect-protobuf");
+        capture.record["upstream"]["transportRequest"] = adapter.request.clone();
+    }
     if response.status().is_success() && !compact {
         if let (Some(evidence), Some(observer)) = (
             parts.extensions.get::<storage::ClientEvidence>(),
@@ -4063,6 +4350,48 @@ async fn forward_once(
         }
     }
     capture.record["upstream"]["statusCode"] = json!(response.status().as_u16());
+    if wire == "gemini" && !response.status().is_success() {
+        let status = response.status().as_u16();
+        let mut cancel = route.cancel.clone();
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        let mut read_error = None;
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.changed() => {
+                    read_error = Some("Gateway 已停止，错误详情读取已中断");
+                    break;
+                }
+                chunk = upstream_wait::next(&mut stream) => chunk,
+            };
+            match chunk {
+                Some(Ok(chunk)) if bytes.len() + chunk.len() <= 64 * 1024 => {
+                    bytes.extend_from_slice(&chunk);
+                }
+                Some(Ok(_)) => {
+                    read_error = Some("错误详情超过 64 KB");
+                    break;
+                }
+                Some(Err(_)) => {
+                    read_error = Some("上游错误详情读取中断");
+                    break;
+                }
+                None => break,
+            }
+        }
+        let message = upstream_diagnostics::gemini_rejection(
+            status,
+            &bytes,
+            read_error,
+            &provider.bearer_token,
+        );
+        let detail = json!({"error":{"code":status,"message":message}});
+        capture.record["error"] = json!(message);
+        capture.record["response"]["body"] = detail.clone();
+        capture.finish(Some(detail));
+        return protocol_error(status, incoming, &message);
+    }
     if (convert || compact || grok_tools.is_some() || (subscription && !client_stream))
         && response.status().is_success()
     {
@@ -4084,12 +4413,20 @@ async fn forward_once(
             return live::claude(
                 response,
                 capture,
-                context,
+                live::ResponseContext {
+                    tools: context,
+                    provider: provider.clone(),
+                    root: route.root.clone(),
+                    session: session.into(),
+                },
+                continuation_body
+                    .as_ref()
+                    .and_then(|body| protocol::messages_responses(body).ok())
+                    .unwrap_or(Value::Null),
                 model.unwrap_or_default(),
                 route.cancel.clone(),
             );
         }
-        use futures_util::StreamExt;
         let upstream_sse = response
             .headers()
             .get("content-type")
@@ -4097,16 +4434,34 @@ async fn forward_once(
             .is_some_and(|v| v.contains("text/event-stream"));
         let mut stream = response.bytes_stream();
         let mut bytes = vec![];
-        while let Some(chunk) = stream.next().await {
+        let mut cancel = route.cancel.clone();
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.changed() => {
+                    capture.fail(503, incoming, "Gateway 已停止，响应未完成", "gateway_protocol_error");
+                    return protocol_error(503, incoming, "Gateway 已停止，响应未完成");
+                },
+                next = upstream_wait::next(&mut stream) => next,
+            };
+            let Some(chunk) = next else {
+                break;
+            };
             match chunk {
                 Ok(chunk) => {
                     if bytes.len() + chunk.len() > 32 * 1024 * 1024 {
                         return protocol_error(502, incoming, "上游转换响应超过 32 MB 上限");
                     }
-                    capture.chunk(&chunk);
+                    if wire != "gemini" {
+                        capture.chunk(&chunk);
+                    }
                     bytes.extend_from_slice(&chunk);
                 }
-                Err(_) => return protocol_error(502, incoming, "上游响应流中断"),
+                Err(error) => {
+                    let message = error.to_string();
+                    capture.fail(502, incoming, &message, "gateway_protocol_error");
+                    return protocol_error(502, incoming, &message);
+                }
             }
         }
         let parsed = if upstream_sse {
@@ -4133,8 +4488,35 @@ async fn forward_once(
         let response = match wire {
             "chat-completions" => protocol::chat_response(&value, &context),
             "anthropic-messages" => protocol::messages_response(&value, &context),
+            "gemini" => match gemini_outbound::response(&value, &context) {
+                Ok(value) => value,
+                Err(error) => return protocol_error(502, incoming, &error),
+            },
             _ => value,
         };
+        if wire == "gemini" && response["status"] == "completed" && continuation_body.is_some() {
+            let records = match gemini_outbound::signature_records(&upstream_value, &response) {
+                Ok(records) => records,
+                Err(error) => return protocol_error(502, incoming, &error),
+            };
+            let input = continuation_body.clone().unwrap_or(Value::Null);
+            let input = if is_claude {
+                protocol::messages_responses(&input).unwrap_or(Value::Null)
+            } else {
+                input
+            };
+            if let Err(error) = gemini_continuation::save_history(
+                &route.root,
+                provider,
+                (source, incoming, session),
+                model.as_deref().unwrap_or(""),
+                &input,
+                &response,
+                &records,
+            ) {
+                return protocol_error(502, incoming, &error);
+            }
+        }
         if !is_claude {
             if let Some(ref body) = continuation_body {
                 if let Err(e) = continuation::save(
@@ -4165,7 +4547,14 @@ async fn forward_once(
             if summary.trim().is_empty() {
                 return protocol_error(502, incoming, "上游未返回压缩摘要");
             }
-            json!({"id":format!("cmp_{}",millis()),"object":"response.compaction","created_at":millis() as u64/1000,"output":[{"id":format!("ci_{}",millis()),"type":"compaction","encrypted_content":format!("xwxc1:{}",base64::engine::general_purpose::STANDARD.encode(summary))}],"usage":response["usage"]})
+            let mut result = json!({"id":format!("cmp_{}",millis()),"object":"response.compaction","created_at":millis() as u64/1000,"output":[{"id":format!("ci_{}",millis()),"type":"compaction","encrypted_content":format!("xwxc1:{}",base64::engine::general_purpose::STANDARD.encode(summary))}],"usage":response["usage"]});
+            if client_stream && !path.ends_with("/compact") {
+                result["object"] = json!("response");
+                result["status"] = json!("completed");
+                result["model"] = response["model"].clone();
+                result["error"] = Value::Null;
+            }
+            result
         } else if is_claude {
             protocol::responses_message(&response)
         } else {
@@ -4198,8 +4587,12 @@ async fn forward_once(
         } else {
             value.to_string()
         });
-        capture.finish(Some(upstream_value));
-        return if client_stream && !compact {
+        capture.finish(Some(if wire == "gemini" {
+            gemini_outbound::sanitize(&upstream_value)
+        } else {
+            upstream_value
+        }));
+        return if client_stream && !path.ends_with("/compact") {
             Response::builder()
                 .status(200)
                 .header("content-type", "text/event-stream")
@@ -4218,7 +4611,6 @@ async fn forward_once(
                 .unwrap()
         };
     }
-    use futures_util::StreamExt;
     let continuation_root = route.root.clone();
     let continuation_provider = provider.clone();
     let continuation_session = session.to_string();
@@ -4237,10 +4629,12 @@ async fn forward_once(
             let session = continuation_session.clone();
             let body = save_body.clone();
             async move {
-                let next =
-                    tokio::select! {biased;_=cancel.changed()=>None,chunk=upstream.next()=>chunk};
+                let next = tokio::select! {biased;_=cancel.changed()=>None,chunk=upstream_wait::next(&mut upstream)=>chunk};
                 match next {
                     Some(chunk) => {
+                        if let (Err(error), Some(guard)) = (&chunk, &mut capture) {
+                            guard.record["error"] = json!(error.to_string());
+                        }
                         let mut completed = None;
                         if let Ok(ref bytes) = chunk {
                             if let Some(ref mut guard) = capture {
@@ -4317,6 +4711,88 @@ async fn forward_once(
     output.body(Body::from_stream(stream)).unwrap()
 }
 
+fn gemini_endpoint(base: &str, model: &str, stream: bool, metadata: bool) -> Result<String> {
+    let mut root = base.trim_end_matches('/');
+    if let Some((prefix, last)) = root.rsplit_once("/models/") {
+        if last.ends_with(":generateContent") || last.ends_with(":streamGenerateContent") {
+            root = prefix;
+        }
+    }
+    root = root.strip_suffix("/models").unwrap_or(root);
+    let parsed = reqwest::Url::parse(root).map_err(|_| "Gemini 地址无效")?;
+    if !["http", "https"].contains(&parsed.scheme())
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("Gemini 地址不能包含登录信息、查询参数或片段".into());
+    }
+    if metadata {
+        return Ok(format!("{root}/models"));
+    }
+    let model = model.strip_prefix("models/").unwrap_or(model);
+    if model.is_empty() || matches!(model, "." | "..") || model.chars().any(char::is_control) {
+        return Err("Gemini 模型标识无效".into());
+    }
+    let encoded = model
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect::<String>();
+    Ok(format!(
+        "{root}/models/{encoded}:{}{}",
+        if stream {
+            "streamGenerateContent"
+        } else {
+            "generateContent"
+        },
+        if stream { "?alt=sse" } else { "" }
+    ))
+}
+
+#[cfg(test)]
+mod gemini_endpoint_tests {
+    use super::*;
+    #[test]
+    fn gemini_urls_preserve_proxy_prefix_and_encode_model_only_once() {
+        assert_eq!(gemini_endpoint("https://api.example.test/proxy/gemini/v1beta", "models/gemini-test", true, false).unwrap(), "https://api.example.test/proxy/gemini/v1beta/models/gemini-test:streamGenerateContent?alt=sse");
+        for base in [
+            "https://api.example.test/proxy/v1beta/models",
+            "https://api.example.test/proxy/v1beta/models/old:generateContent",
+        ] {
+            assert_eq!(
+                gemini_endpoint(base, "new", false, false).unwrap(),
+                "https://api.example.test/proxy/v1beta/models/new:generateContent"
+            );
+        }
+        assert!(
+            gemini_endpoint("https://api.example.test/v1beta", "a/b?#", false, false)
+                .unwrap()
+                .contains("a%2Fb%3F%23:generateContent")
+        );
+        assert_eq!(
+            gemini_endpoint("https://api.example.test/v1beta", "", false, true).unwrap(),
+            "https://api.example.test/v1beta/models"
+        );
+        for base in [
+            "https://user:secret@api.example.test",
+            "https://api.example.test?key=secret",
+            "https://api.example.test#fragment",
+            "file:///test",
+        ] {
+            assert!(gemini_endpoint(base, "test", false, false).is_err());
+        }
+        assert!(gemini_endpoint("https://api.example.test", "..", false, false).is_err());
+    }
+}
+
 fn resolve_wire(root: &Path, provider: &Provider, model: Option<&str>, incoming: &str) -> String {
     if (provider.adapter == "auto" || extension::automatic_adapter(&provider.adapter))
         && provider.subscription_account_id.is_empty()
@@ -4387,12 +4863,12 @@ mod gateway_listener_tests {
     }
 
     #[tokio::test]
-    async fn occupied_endpoint_fails_without_replacing_its_owner_then_can_be_reused() {
+    async fn occupied_endpoint_uses_another_port_without_replacing_its_owner() {
         // Exercise the production binder on an isolated port, never 45233.
         let owner = bind_gateway_listener(0).await.unwrap();
         let port = owner.local_addr().unwrap().port();
-        let error = bind_gateway_listener(port).await.unwrap_err();
-        assert!(error.contains(&port.to_string()));
+        let alternate = bind_gateway_listener(port).await.unwrap();
+        assert_ne!(alternate.local_addr().unwrap().port(), port);
         let connection = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
@@ -4436,69 +4912,21 @@ mod config_merge_tests {
         );
     }
     #[test]
-    fn refuses_owned_route_drift_without_a_write() {
-        let before = "model_provider = \"openai\"\n";
-        let managed="model_provider = \"xwx_deck\"\n[model_providers.xwx_deck]\nbase_url = \"http://127.0.0.1:59233/v1\"\n";
-        let external = managed.replace("59233", "59999");
-        assert!(restore_codex_fields(&external, before, managed, false).is_err());
-    }
-    #[test]
-    fn preserves_official_identity_and_protects_root_url_restoration() {
-        for original_url in ["", "openai_base_url = \"https://official.invalid/v1\"\n"] {
-            let before = format!(
-                "model_provider = \"openai\"\nmodel = \"original\"\n{original_url}# user settings\n"
-            );
-            let managed = "model_provider = \"openai\"\nmodel = \"relay\"\nopenai_base_url = \"http://127.0.0.1:59233/v1\"\n# user settings\n".to_string();
-            let current =
-                managed.replace("# user settings", "# latest comment\ncustom_option = true");
-            let restored = restore_codex_fields(&current, &before, &managed, false).unwrap();
-            let restored_doc = doc(&restored).unwrap();
-            assert_eq!(restored_doc["model_provider"].as_str(), Some("openai"));
-            assert_eq!(restored_doc["model"].as_str(), Some("original"));
-            assert_eq!(
-                semantic(restored_doc.get("openai_base_url")),
-                semantic(doc(&before).unwrap().get("openai_base_url"))
-            );
-            assert!(restored.contains("# latest comment"));
-            assert_eq!(restored_doc["custom_option"].as_bool(), Some(true));
-            let external = managed.replace("59233", "59999");
-            assert!(codex_external_change(
-                &doc(&external).unwrap(),
-                &doc(&managed).unwrap(),
-                "openai",
-                false
-            ));
-            assert!(restore_codex_fields(&external, &before, &managed, false).is_err());
-        }
-    }
-    #[test]
-    fn older_auth_flag_migration_is_not_external_drift() {
-        let managed = "model = \"deepseek-v4-pro\"\nmodel_provider = \"DeepSeek\"\n[model_providers.DeepSeek]\nbase_url = \"https://api.deepseek.com\"\nexperimental_bearer_token = \"synthetic\"\nrequires_openai_auth = true\n[model_providers.xwx_deck]\nbase_url = \"https://api.deepseek.com\"\nexperimental_bearer_token = \"synthetic\"\nrequires_openai_auth = true\n";
-        let migrated = managed.replace(
-            "requires_openai_auth = true",
-            "requires_openai_auth = false",
+    fn explicit_restore_overwrites_conflicting_owned_fields_and_is_repeatable() {
+        let before = "model_provider = 'openai'\n";
+        let managed = "model_provider = 'xwx_deck'\n[model_providers.xwx_deck]\nbase_url = 'http://127.0.0.1:59233/v1'\n";
+        let external = managed.replace("59233", "59999") + "custom = 'keep'\n";
+        let restored = restore_codex_fields(&external, before, managed, false).unwrap();
+        assert_eq!(
+            doc(&restored).unwrap()["model_provider"].as_str(),
+            Some("openai")
         );
-        assert!(!codex_external_change(
-            &doc(&migrated).unwrap(),
-            &doc(managed).unwrap(),
-            "DeepSeek",
-            true
-        ));
-        // A user who explicitly re-enables the login is still external drift.
-        assert!(codex_external_change(
-            &doc(managed).unwrap(),
-            &doc(&migrated).unwrap(),
-            "DeepSeek",
-            true
-        ));
-        // Other owned fields remain protected.
-        let changed_model = migrated.replace("\"deepseek-v4-pro\"", "\"other\"");
-        assert!(codex_external_change(
-            &doc(&changed_model).unwrap(),
-            &doc(managed).unwrap(),
-            "DeepSeek",
-            true
-        ));
+        assert!(!restored.contains("59999"));
+        assert!(restored.contains("custom = 'keep'"));
+        assert_eq!(
+            restore_codex_fields(&restored, before, managed, false).unwrap(),
+            restored
+        );
     }
 }
 

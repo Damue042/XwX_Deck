@@ -200,6 +200,11 @@ impl OfficialCatalog {
 
 fn with_codex_metadata(mut entry: Value, raw: &Value) -> Value {
     catalog::metadata::attach(&mut entry, raw);
+    if raw["context_window"].as_u64().is_some_and(|n| n > 0) {
+        entry["codexContextWindow"] = raw["context_window"].clone();
+        entry["codexContextWindowSource"] = json!("codex");
+        entry["nativeCodexContextWindow"] = raw["context_window"].clone();
+    }
     if let Some(capabilities) = entry
         .as_object_mut()
         .unwrap()
@@ -296,39 +301,31 @@ impl Pilot {
             })
     }
 
-    /// Keep the selected connection as intent, while only publishing a direct
-    /// endpoint that the receiving client can actually consume.
-    pub(super) fn needs_gateway(&self, provider: &Provider, client: &str) -> bool {
-        if client == "codex"
-            && self.preserve_official_login()
-            && !self.codex_native_official(provider)
+    /// Separate direct protocol/authentication support from login preservation.
+    fn gateway_requirement(&self, provider: &Provider, client: &str) -> (&'static str, bool) {
+        let native_official = client == "codex" && self.codex_native_official(provider);
+        let direct_reason = if !provider.subscription_account_id.is_empty()
+            && (client != "codex" || !native_official && !native_auth::available(provider))
         {
-            return true;
-        }
-        if !provider.subscription_account_id.is_empty() {
-            if client != "codex" {
-                return true;
-            }
-            if self.codex_native_official(provider) {
-                return false;
-            }
-            if !native_auth::available(provider) {
-                return true;
-            }
-        }
-        if client == "codex" {
-            if provider.codex_model.is_empty() {
-                return false;
-            }
-            !["responses", "openai-responses"].contains(
-                &resolve_wire(
-                    &self.root,
-                    provider,
-                    Some(&provider.codex_model),
-                    "responses",
+            "subscription-authentication"
+        } else if native_official {
+            "none"
+        } else if client == "codex" {
+            if !provider.codex_model.is_empty()
+                && !["responses", "openai-responses"].contains(
+                    &resolve_wire(
+                        &self.root,
+                        provider,
+                        Some(&provider.codex_model),
+                        "responses",
+                    )
+                    .as_str(),
                 )
-                .as_str(),
-            )
+            {
+                "protocol-conversion"
+            } else {
+                "none"
+            }
         } else {
             let models = provider
                 .claude_models
@@ -338,7 +335,7 @@ impl Pilot {
                 .filter_map(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>();
-            if models.is_empty() {
+            let conversion = if models.is_empty() {
                 resolve_wire(&self.root, provider, None, "anthropic-messages")
                     != "anthropic-messages"
             } else {
@@ -346,7 +343,46 @@ impl Pilot {
                     resolve_wire(&self.root, provider, Some(model), "anthropic-messages")
                         != "anthropic-messages"
                 })
+            };
+            if conversion {
+                "protocol-conversion"
+            } else {
+                "none"
             }
+        };
+        let reason = if direct_reason != "none" {
+            direct_reason
+        } else if client == "codex" && self.preserve_official_login() && !native_official {
+            "preserve-official-login"
+        } else {
+            "none"
+        };
+        (reason, direct_reason == "none")
+    }
+    pub(super) fn needs_gateway(&self, provider: &Provider, client: &str) -> bool {
+        self.gateway_requirement(provider, client).0 != "none"
+    }
+    pub(super) fn client_route(&self, provider: &Provider, client: &str) -> Value {
+        let (reason, direct_supported) = self.gateway_requirement(provider, client);
+        let model = if client == "codex" {
+            provider.codex_model.as_str()
+        } else {
+            ""
+        };
+        json!({"traceRequired":reason!="none","reason":reason,"directSupported":direct_supported,
+            "model":model,"wire":if client=="codex" { resolve_wire(&self.root,provider,Some(model),"responses") } else { "".into() }})
+    }
+    pub(super) fn apply_client_route(&self, snapshot: &mut Value, client: &str) {
+        let route = self.selected_for(client).map(|p| self.client_route(p, client))
+            .unwrap_or_else(|| json!({"traceRequired":false,"reason":"none","directSupported":true,"model":"","wire":""}));
+        for (key, source) in [
+            ("traceRequired", "traceRequired"),
+            ("traceRequirementReason", "reason"),
+            ("directSupported", "directSupported"),
+            ("model", "model"),
+            ("wire", "wire"),
+        ] {
+            snapshot[key] = route[source].clone();
         }
     }
 
@@ -420,48 +456,43 @@ impl Pilot {
             return Ok(());
         };
         let ledger: Value = serde_json::from_str(&source).map_err(err)?;
-        let claude_path = self.resolve_claude_path()?;
-        let mut codex = None;
-        if ledger["codexManaged"].as_bool().unwrap_or(true) {
-            let current = read(&self.config_path())?.unwrap_or_default();
-            let restored = restore_codex_fields(
-                &current,
-                ledger["before"].as_str().ok_or("恢复账本损坏")?,
-                ledger["managed"].as_str().ok_or("恢复账本损坏")?,
-                ledger["codexOfficial"] == true,
-            )?;
-            codex = Some((current, restored));
-        }
-        let claude = if let Some(pair) = ledger["claude"].as_array() {
-            let current = read(&claude_path)?.unwrap_or_default();
-            Some((
-                current,
-                self.check_claude_restore(
-                    pair[0].as_str().ok_or("恢复账本损坏")?,
-                    pair[1].as_str().ok_or("恢复账本损坏")?,
-                )?,
-            ))
-        } else {
-            None
-        };
-        self.desktop_preflight()?;
-        // Retain evidence before attempting any field-safe repair.
-        write(
-            &self
-                .root
-                .join(format!("gateway-recovered-{}.json", millis())),
-            &source,
-        )?;
-        if let Some((current, restored)) = codex {
-            write_checked(&self.config_path(), &current, &restored)?;
-        }
-        if let Some((current, restored)) = claude {
-            write_checked(&claude_path, &current, &restored.to_string())?;
-        }
-        self.desktop_restore()?;
-        self.desktop_apply(None)?;
-        fs::remove_file(file).map_err(err)?;
-        Ok(())
+        let codex = file_write::retry_external_edit(|| {
+            if ledger["codexManaged"].as_bool().unwrap_or(true) {
+                let current = read(&self.config_path())?.unwrap_or_default();
+                self.backup_client_repair("codex-interrupted-restore", &current)?;
+                let restored = restore_codex_fields(
+                    &current,
+                    ledger["before"].as_str().ok_or("恢复账本损坏")?,
+                    ledger["managed"].as_str().ok_or("恢复账本损坏")?,
+                    ledger["codexOfficial"] == true,
+                )?;
+                write_checked(&self.config_path(), &current, &restored)?;
+            }
+            Ok(())
+        });
+        let claude = file_write::retry_external_edit(|| {
+            if let Some(pair) = ledger["claude"].as_array() {
+                let path = self.resolve_claude_path()?;
+                let current = read(&path)?.unwrap_or_default();
+                self.backup_client_repair("claude-interrupted-restore", &current)?;
+                let restored = self.check_claude_restore_source(
+                    &current,
+                    pair.first().and_then(Value::as_str).ok_or("恢复账本损坏")?,
+                    pair.get(1).and_then(Value::as_str).ok_or("恢复账本损坏")?,
+                )?;
+                write_checked(&path, &current, &restored.to_string())?;
+            }
+            Ok(())
+        });
+        complete_independent([
+            codex,
+            claude,
+            self.desktop_restore(),
+            self.desktop_apply(None),
+        ])?;
+        // Retain the original recovery evidence after successful field merges.
+        self.backup_client_repair("gateway-recovery", &source)?;
+        fs::remove_file(file).map_err(err)
     }
     pub(super) fn auth_mode(&self) -> &'static str {
         let auth = read(&self.codex_home().join("auth.json"))
@@ -518,11 +549,6 @@ impl Pilot {
             || url.password().is_some()
         {
             return Err("当前 Codex API 地址无效，原配置已保留".into());
-        }
-        if [Some("127.0.0.1"), Some("localhost"), Some("::1")].contains(&url.host_str())
-            && !std::env::args().any(|a| a == "--rpc" || a == "--smoke")
-        {
-            return Err("当前 Codex 仍依赖其他本地代理，配置已保留；请在模型页选择目标服务并备份接管，再重启 Codex 后打开原会话".into());
         }
         let wire = table
             .get("wire_api")
@@ -634,12 +660,7 @@ impl Pilot {
             } else {
                 "https://api.openai.com/v1"
             });
-        let url = reqwest::Url::parse(base).map_err(err)?;
-        if [Some("127.0.0.1"), Some("localhost")].contains(&url.host_str())
-            && !std::env::args().any(|a| a == "--rpc" || a == "--smoke")
-        {
-            return Err("当前 Codex 仍依赖其他本地代理，配置已保留；请在模型页选择目标服务并备份接管，再重启 Codex 后打开原会话".into());
-        }
+        reqwest::Url::parse(base).map_err(err)?;
         let token = auth["tokens"]["access_token"]
             .as_str()
             .or_else(|| auth["OPENAI_API_KEY"].as_str())
@@ -707,11 +728,6 @@ impl Pilot {
         {
             return Err("无效 Claude API 地址，配置已保留".into());
         }
-        if [Some("127.0.0.1"), Some("localhost")].contains(&url.host_str())
-            && !std::env::args().any(|a| a == "--rpc" || a == "--smoke")
-        {
-            return Err("Claude 依赖其他本地代理，请先恢复直连".into());
-        }
         Ok(Some(Provider {
             other: Default::default(),
             id: "anthropic".into(),
@@ -747,8 +763,14 @@ impl Pilot {
         let directory = self.claude_dir();
         for name in ["gateway-recovery.json", "claude-direct.json"] {
             if let Some(source) = read(&self.root.join(name))? {
-                let ledger: Value =
-                    serde_json::from_str(&source).map_err(|_| "Claude 路径账本损坏，配置已保留")?;
+                let ledger: Value = match serde_json::from_str(&source) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        self.backup_client_repair("invalid-path-ledger", &source)?;
+                        fs::remove_file(self.root.join(name)).map_err(err)?;
+                        continue;
+                    }
+                };
                 if name == "gateway-recovery.json" && !ledger["claude"].is_array() {
                     continue;
                 }
@@ -765,9 +787,9 @@ impl Pilot {
                     ]
                     .contains(&path.file_name())
                 {
-                    return Err(
-                        "Claude 恢复账本指向其他目录，原文件已保留；请恢复原配置目录后重试".into(),
-                    );
+                    self.backup_client_repair("stale-path-ledger", &source)?;
+                    fs::remove_file(self.root.join(name)).map_err(err)?;
+                    continue;
                 }
                 return Ok(path);
             }
@@ -823,14 +845,11 @@ impl Pilot {
                 .iter()
                 .any(|key| config["env"].get(*key) != m["managed"]["env"].get(*key))
         });
-        let enabled = managed.is_some();
+        let released = managed.as_ref().is_some_and(|m| m["released"] == true);
+        let enabled = managed.is_some() && !released;
         Ok(
-            json!({"enabled":enabled,"configPath":self.claude_path(),"status":if drifted {"drifted"}else if enabled {"active"}else{"disabled"},"actualBaseUrl":actual,"expectedBaseUrl":expected,"traceManaged":self.active()&&self.selected_for("claude").is_some(),"liveBaseUrl":actual}),
+            json!({"enabled":enabled,"ownershipReleased":released,"configPath":self.claude_path(),"status":if released {"external"}else if drifted {"drifted"}else if enabled {"active"}else{"disabled"},"actualBaseUrl":actual,"expectedBaseUrl":expected,"traceManaged":self.active()&&!released&&self.selected_for("claude").is_some(),"liveBaseUrl":actual}),
         )
-    }
-    pub(super) fn check_claude_restore(&self, before: &str, managed: &str) -> Result<Value> {
-        let source = read(&self.resolve_claude_path()?)?.unwrap_or_default();
-        self.check_claude_restore_source(&source, before, managed)
     }
     pub(super) fn check_claude_restore_source(
         &self,
@@ -849,30 +868,19 @@ impl Pilot {
         } else {
             source
         })
-        .map_err(err)?;
-        if !current.is_object() || current.get("env").is_some_and(|value| !value.is_object()) {
-            return Err("Claude 配置损坏，原文件已保留".into());
+        .unwrap_or_else(|_| previous.clone());
+        if !current.is_object() {
+            current = previous.clone();
         }
-        for key in CLAUDE_KEYS {
-            if previous["env"].get(*key) == expected["env"].get(*key)
-                && !matches!(
-                    *key,
-                    "ANTHROPIC_BASE_URL" | "ANTHROPIC_AUTH_TOKEN" | "ANTHROPIC_API_KEY"
-                )
-            {
-                continue;
-            }
-            if current["env"].get(*key) != expected["env"].get(*key)
-                && current["env"].get(*key) != previous["env"].get(*key)
-            {
-                return Err(format!(
-                    "外部 Claude 配置变化已保留：{key}；Gateway 继续运行"
-                ));
-            }
+        if !current["env"].is_object() {
+            current["env"] = json!({});
         }
         if let Some(env) = current.get_mut("env").and_then(Value::as_object_mut) {
             for key in CLAUDE_KEYS {
                 if previous["env"].get(*key) == expected["env"].get(*key) {
+                    continue;
+                }
+                if env.get(*key) != expected["env"].get(*key) {
                     continue;
                 }
                 if let Some(v) = previous["env"].get(*key) {
@@ -891,41 +899,41 @@ impl Pilot {
         let path = self.resolve_claude_path()?;
         self.write_claude_direct_at(&path, takeover)
     }
-    fn write_claude_direct_at(&self, path: &Path, takeover: bool) -> Result<()> {
-        let expected = read(path)?.unwrap_or_default();
-        let mut current = Self::parse_claude_config(&expected)?;
-        let accepted_subscription =
-            self.subscription_route_accepted("claude", &current.to_string())?;
+    pub(super) fn release_claude_direct(&self) -> Result<()> {
         let journal = self.root.join("claude-direct.json");
-        let existing = read(&journal)?
-            .map(|s| serde_json::from_str::<Value>(&s).map_err(err))
-            .transpose()?;
-        if let Some(ref ledger) = existing {
-            if !accepted_subscription && !takeover {
-                // Detect drift before replacing the user's current intent.
-                self.check_claude_restore(
-                    &ledger["before"].to_string(),
-                    &ledger["managed"].to_string(),
-                )?;
+        let Some(source) = read(&journal)? else {
+            return Ok(());
+        };
+        let ledger: Value = serde_json::from_str(&source).map_err(err)?;
+        let path = self.resolve_claude_path()?;
+        file_write::retry_external_edit(|| {
+            let current = read(&path)?.unwrap_or_default();
+            let restored = client_repair::claude_owned(&current, &ledger["before"].to_string())?;
+            self.backup_client_repair("claude-directory", &current)?;
+            write_checked(&path, &current, &restored)
+        })?;
+        fs::remove_file(journal).map_err(err)
+    }
+    fn write_claude_direct_at(&self, path: &Path, _takeover: bool) -> Result<()> {
+        file_write::retry_external_edit(|| self.write_claude_direct_once(path))
+    }
+    fn write_claude_direct_once(&self, path: &Path) -> Result<()> {
+        let expected = read(path)?.unwrap_or_default();
+        let mut current = match Self::parse_claude_config(&expected) {
+            Ok(config) => config,
+            Err(_) => {
+                self.backup_client_repair("claude-unreadable", &expected)?;
+                serde_json::from_str::<Value>(&expected)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or(json!({}))
             }
-        } else {
-            let base = current["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap_or("");
-            let retained = self.selected_for("claude").is_some_and(|p| {
-                base.trim_end_matches('/') == Self::claude_base(p)
-                    && (current["env"]["ANTHROPIC_AUTH_TOKEN"] == p.bearer_token
-                        || current["env"]["ANTHROPIC_API_KEY"] == p.bearer_token)
-            });
-            if !base.is_empty()
-                && !base.starts_with("https://api.anthropic.com")
-                && !retained
-                && !takeover
-                && !accepted_subscription
-            {
-                return Err("外部 Claude 配置变化已保留，请确认接管后重试".into());
-            }
-        }
-        if takeover {
-            self.backup_client_repair("claude", &expected)?;
+        };
+        let journal = self.root.join("claude-direct.json");
+        let existing = self.direct_ledger("claude")?;
+        self.backup_client_repair("claude", &expected)?;
+        if current.get("env").is_some_and(|env| !env.is_object()) {
+            current["env"] = json!({});
         }
         let subscription = self
             .selected_for("claude")
@@ -938,7 +946,7 @@ impl Pilot {
                 .as_ref()
                 .map(|j| j["before"].clone())
                 .unwrap_or_else(|| current.clone());
-            if current.get("env").is_none() {
+            if !current["env"].is_object() {
                 current["env"] = json!({});
             }
             let env = current["env"].as_object_mut().unwrap();
@@ -958,17 +966,12 @@ impl Pilot {
                 &serde_json::to_string_pretty(&current).map_err(err)?,
             )?;
         } else if let Some(ledger) = existing {
-            current = if takeover {
+            current = {
                 serde_json::from_str(&client_repair::claude_owned(
                     &expected,
                     &ledger["before"].to_string(),
                 )?)
                 .map_err(err)?
-            } else {
-                self.check_claude_restore(
-                    &ledger["before"].to_string(),
-                    &ledger["managed"].to_string(),
-                )?
             };
             write_checked(
                 path,
@@ -976,6 +979,17 @@ impl Pilot {
                 &serde_json::to_string_pretty(&current).map_err(err)?,
             )?;
             fs::remove_file(journal).map_err(err)?;
+        } else {
+            if let Some(env) = current.get_mut("env").and_then(Value::as_object_mut) {
+                for key in CLAUDE_KEYS {
+                    env.remove(*key);
+                }
+            }
+            write_checked(
+                path,
+                &expected,
+                &serde_json::to_string_pretty(&current).map_err(err)?,
+            )?;
         }
         if subscription {
             // A Gateway-only choice must first release the previous managed
@@ -1265,7 +1279,13 @@ pub(super) async fn validate_provider(
     };
     let wire = extension::validation_wire(&root, p, model)
         .unwrap_or_else(|| resolve_wire(&root, p, Some(model), "responses"));
-    let base = extension::endpoint(p, &wire).unwrap_or_else(|| Pilot::provider_api_root(p));
+    let base = extension::endpoint(p, &wire).unwrap_or_else(|| {
+        if wire == "gemini" {
+            p.base_url.trim_end_matches('/').to_owned()
+        } else {
+            Pilot::provider_api_root(p)
+        }
+    });
     let messages = if base.rsplit('/').next().is_some_and(|s| {
         s.strip_prefix('v')
             .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
@@ -1304,23 +1324,35 @@ pub(super) async fn validate_provider(
             json!({"model":model,"input":"What is 2 + 2?","max_output_tokens":256}),
         ),
     };
-    let mut request = if model.is_empty() {
-        client.get(format!("{base}/models"))
+    let target = if wire == "gemini" {
+        gemini_endpoint(&base, model, false, model.is_empty())?
+    } else if model.is_empty() {
+        format!("{base}/models")
     } else {
-        client.post(format!("{base}/{endpoint}")).json(&body)
+        format!("{base}/{endpoint}")
     };
-    if !p.bearer_token.is_empty() {
+    let mut request = if model.is_empty() {
+        client.get(target)
+    } else {
+        client.post(target).json(&body)
+    };
+    if wire == "gemini" && !extension::automatic_adapter(&p.adapter) {
+        if !p.bearer_token.is_empty() {
+            request = request.header("x-goog-api-key", &p.bearer_token);
+        }
+    } else if !p.bearer_token.is_empty() {
         request = request
             .bearer_auth(&p.bearer_token)
             .header("x-api-key", &p.bearer_token);
-        if wire == "gemini" {
-            request = request.header("x-goog-api-key", &p.bearer_token);
-        }
-    }
-    let response = request
-        .header("anthropic-version", "2023-06-01")
-        .send()
-        .await;
+    };
+    let response = if wire == "gemini" {
+        request.send().await
+    } else {
+        request
+            .header("anthropic-version", "2023-06-01")
+            .send()
+            .await
+    };
     // Expose only safe outcome metadata, never upstream bodies or credential-bearing errors.
     let http_status = response.as_ref().ok().map(|r| r.status().as_u16());
     let mut failure_reason = response.as_ref().err().map(|error| {

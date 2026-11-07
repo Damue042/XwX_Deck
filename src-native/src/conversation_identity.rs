@@ -1,5 +1,14 @@
 use super::*;
 
+pub(super) fn client_scope(client: Option<&str>, session: &str) -> String {
+    if session.is_empty() {
+        return String::new();
+    }
+    client
+        .map(|client| format!("{client}:{session}"))
+        .unwrap_or_else(|| session.into())
+}
+
 // Transport metadata identifies the native conversation. A cache namespace is
 // only a fallback for Codex's UUID-shaped thread IDs, never a text fingerprint.
 pub(super) fn session(
@@ -94,6 +103,18 @@ pub(super) fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_namespace_cannot_stand_in_for_a_conversation() {
+        assert_eq!(client_scope(Some("vscode"), ""), "");
+        assert_ne!(
+            client_scope(Some("vscode"), "one"),
+            client_scope(Some("vscode"), "two")
+        );
+        assert_ne!(
+            client_scope(Some("vscode"), "one"),
+            client_scope(Some("claude"), "one")
+        );
+    }
 
     #[test]
     fn claude_native_session_survives_tool_rounds_and_resume() {

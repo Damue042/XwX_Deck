@@ -272,6 +272,7 @@ export function createPreviewApi(): XwXDeckApi {
   let serviceSwitching: import('../../shared/serviceSwitching').ServiceSwitchingConfig = scenario === 'service-switching' ? {codex: {enabled:true,providerIds:['initial-provider','fixture-deepseek','fixture-ark']}} : {};
   const api: XwXDeckApi = {
     ...createEditionPreviewApi(previewQuery,()=>api),
+    ...(scenario === 'service-switching' ? { getModelClients: async (): Promise<DownloadClientId[]> => ['codex', 'claude'] } : {}),
     ...(scenario === 'large-lists' ? {
       getModelClients: async (): Promise<DownloadClientId[]> => MODEL_CLIENT_CATALOG.map(client => client.id),
       getClientRoute: async client => ({ client, providerId: null, model: '', enabled: false, automatic: true, baseUrl: null, configDigest: 'preview-only', requiresTakeover: false, configPaths: [] }),
@@ -344,7 +345,7 @@ export function createPreviewApi(): XwXDeckApi {
       serviceSwitching = Object.fromEntries(Object.entries(serviceSwitching).map(([client,policy]) => [client,{...policy,providerIds:policy.providerIds.filter(p=>p!==id)}]));
       return structuredClone(providers);
     },
-    getConfigurationRemovalImpact: async ({providerIds}) => Object.entries(providers.selected).filter(([,id]) => id && providerIds.includes(id)).map(([client]) => client === 'codex' ? 'ChatGPT / Codex' : client === 'claude' ? 'Claude' : client),
+    getConfigurationRemovalImpact: async ({providerIds}) => Object.entries(providers.selected).filter(([,id]) => id && providerIds.includes(id)).map(([client]) => client === 'codex' ? 'ChatGPT' : client === 'claude' ? 'Claude' : client),
     removeSubscriptionAccounts: async ids => {
       const removed = providers.connections.filter(p => p.subscriptionAccountId && ids.includes(p.subscriptionAccountId)).map(p => p.id);
       if (Object.values(providers.selected).some(id => id && removed.includes(id))) throw Error('请先在模型页切换使用此配置的客户端');

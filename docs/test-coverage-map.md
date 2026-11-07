@@ -25,7 +25,10 @@
 | [codex-client-compatibility-test.mjs](../tools/native/codex-client-compatibility-test.mjs) | 后端默认入口 | TR05、MO01、CL01、CL02 |
 | [dashboard-layout-test.mjs](../tools/native/dashboard-layout-test.mjs) | 独立专题入口 | TR08、CO03 |
 | [data-storage-test.mjs](../tools/native/data-storage-test.mjs) | 独立专题入口 | TR01 |
+| [encrypted-include-compatibility-test.mjs](../tools/native/encrypted-include-compatibility-test.mjs) | 后端默认入口 | TR06 |
+| [gateway-cache-timeout-test.mjs](../tools/native/gateway-cache-timeout-test.mjs) | 后端默认入口 | TR07 |
 | [official-websocket-proxy-test.mjs](../tools/native/official-websocket-proxy-test.mjs) | 后端默认入口 | TR07 |
+| [output-budget-test.mjs](../tools/native/output-budget-test.mjs) | 后端默认入口 | TR07 |
 | [portability-test.mjs](../tools/native/portability-test.mjs) | 后端默认入口 | TR01、TR02、TR03、TR04、TR05、TR06、TR07、TR09、CL01、CL02、CL03、CL04、CL05、CL07、CL08 |
 | [routing-consumption-test.mjs](../tools/native/routing-consumption-test.mjs) | 后端默认入口 | TR01、TR02、TR07、MO03、MO06、CL01、CL02、CL05、CL06、LF03 |
 | [session-reading-renderer-test.mjs](../tools/native/session-reading-renderer-test.mjs) | 独立专题入口 | TR08 |
@@ -33,6 +36,7 @@
 | [trace-client-evidence-test.mjs](../tools/native/trace-client-evidence-test.mjs) | 后端默认入口 | TR01、TR02、TR03、TR04、TR07、TR09 |
 | [trace-dashboard-api-test.mjs](../tools/native/trace-dashboard-api-test.mjs) | 独立专题入口 | TR08 |
 | [trace-native-sessions-test.mjs](../tools/native/trace-native-sessions-test.mjs) | 后端默认入口 | TR01、TR02、TR03、TR04、TR06、TR07、TR09 |
+| [trace-refresh-performance-test.mjs](../tools/native/trace-refresh-performance-test.mjs) | 后端默认入口 | TR08 |
 | [trace-session-navigation-test.mjs](../tools/native/trace-session-navigation-test.mjs) | 后端默认入口 | TR08 |
 | [trace-viewer-renderer-test.mjs](../tools/native/trace-viewer-renderer-test.mjs) | 后端默认入口 | TR01、TR02、TR03、TR04、TR07、TR08、TR09、CO03 |
 
@@ -48,10 +52,11 @@
 | [price-catalog-test.mjs](../tools/native/price-catalog-test.mjs) | 后端默认入口 | CO02、CO03、CO04、CO05、CO06 |
 | [trace-billing-test.mjs](../tools/native/trace-billing-test.mjs) | 后端默认入口 | CO02、CO03、CO04、CO06 |
 | [trace-cache-usage-test.mjs](../tools/native/trace-cache-usage-test.mjs) | 后端默认入口 | CO01、CO03、CO04、CO06 |
-| [trace-clients-renderer-test.mjs](../tools/native/trace-clients-renderer-test.mjs) | 独立专题入口 | CO06、UI02、UI03、UI05 |
+| [trace-clients-renderer-test.mjs](../tools/native/trace-clients-renderer-test.mjs) | 后端默认入口 | CO06、UI02、UI03、UI05 |
 | [trace-viewer-renderer-test.mjs](../tools/native/trace-viewer-renderer-test.mjs) | 后端默认入口 | TR01、TR02、TR03、TR04、TR07、TR08、TR09、CO03 |
 | [models-dev-unification-test.mjs](../tools/shared-core/models-dev-unification-test.mjs) | test:built 入口 | CO02 |
 | [trace-cache-rate-test.mjs](../tools/shared-core/trace-cache-rate-test.mjs) | test:built 入口 | CO06 |
+| [trace-usage-test.mjs](../tools/shared-core/trace-usage-test.mjs) | test:built 入口 | CO01、CO04 |
 
 ## MO 模型服务、目录与协议
 
@@ -64,6 +69,7 @@
 | [client-models-renderer-test.mjs](../tools/native/client-models-renderer-test.mjs) | 后端默认入口 | MO04、CL01、CL03、CL04、CL05、CL07、CL08 |
 | [codex-client-compatibility-test.mjs](../tools/native/codex-client-compatibility-test.mjs) | 后端默认入口 | TR05、MO01、CL01、CL02 |
 | [codex-models-renderer-test.mjs](../tools/native/codex-models-renderer-test.mjs) | 后端默认入口 | MO04、CL01、CL03、CL04、CL05、CL07、CL08 |
+| [gateway-client-catalog-renderer-test.mjs](../tools/native/gateway-client-catalog-renderer-test.mjs) | 后端默认入口 | MO01 |
 | [metadata-test.mjs](../tools/native/metadata-test.mjs) | 后端默认入口 | MO06 |
 | [model-metadata-consumption-test.mjs](../tools/native/model-metadata-consumption-test.mjs) | 后端默认入口 | MO01、MO03、CL01 |
 | [model-protocols-test.mjs](../tools/native/model-protocols-test.mjs) | 后端默认入口 | MO01 |
@@ -93,6 +99,7 @@
 | [client-trace-defaults-test.mjs](../tools/native/client-trace-defaults-test.mjs) | 后端默认入口 | TR01、CL01 |
 | [codex-client-compatibility-test.mjs](../tools/native/codex-client-compatibility-test.mjs) | 后端默认入口 | TR05、MO01、CL01、CL02 |
 | [codex-models-renderer-test.mjs](../tools/native/codex-models-renderer-test.mjs) | 后端默认入口 | MO04、CL01、CL03、CL04、CL05、CL07、CL08 |
+| [desktop-auth-partition-test.mjs](../tools/native/desktop-auth-partition-test.mjs) | 后端默认入口 | CL01 |
 | [desktop-lifecycle-test.mjs](../tools/native/desktop-lifecycle-test.mjs) | 后端默认入口 | CL06、LF02、LF03、LF04、LF05、SE12 |
 | [desktop-model-routing-test.mjs](../tools/native/desktop-model-routing-test.mjs) | 后端默认入口 | CL01、CL03、CL04、CL05、CL07、CL08 |
 | [expanded-clients-test.mjs](../tools/native/expanded-clients-test.mjs) | 后端默认入口 | CL07 |
@@ -105,10 +112,12 @@
 | [model-metadata-consumption-test.mjs](../tools/native/model-metadata-consumption-test.mjs) | 后端默认入口 | MO01、MO03、CL01 |
 | [official-test.mjs](../tools/native/official-test.mjs) | 后端默认入口 | CL04 |
 | [portability-test.mjs](../tools/native/portability-test.mjs) | 后端默认入口 | TR01、TR02、TR03、TR04、TR05、TR06、TR07、TR09、CL01、CL02、CL03、CL04、CL05、CL07、CL08 |
+| [preserve-official-login-test.mjs](../tools/native/preserve-official-login-test.mjs) | 后端默认入口 | CL01 |
 | [provider-switch-native-ui-test.mjs](../tools/native/provider-switch-native-ui-test.mjs) | 独立专题入口 | CL01 |
 | [regressions.mjs](../tools/native/regressions.mjs) | 后端默认入口 | CL01 |
 | [routing-consumption-test.mjs](../tools/native/routing-consumption-test.mjs) | 后端默认入口 | TR01、TR02、TR07、MO03、MO06、CL01、CL02、CL05、CL06、LF03 |
 | [universal-gateway-test.mjs](../tools/native/universal-gateway-test.mjs) | 后端默认入口 | CL07 |
+| [update-health-renderer-test.mjs](../tools/native/update-health-renderer-test.mjs) | 后端默认入口 | CL08、RE03、RE04 |
 | [vscode-client-switch-live-test.mjs](../tools/native/vscode-client-switch-live-test.mjs) | 独立专题入口 | CL01 |
 
 ## SE 设置、配置读写与 Trace 存储
@@ -192,7 +201,7 @@
 | [theme-test.mjs](../tools/native/theme-test.mjs) | 独立专题入口 | UI04 |
 | [toast-layer-renderer-test.mjs](../tools/native/toast-layer-renderer-test.mjs) | 独立专题入口 | UI02、UI03、UI06 |
 | [toast-renderer-test.mjs](../tools/native/toast-renderer-test.mjs) | 后端默认入口 | UI02、UI03、UI05、UI06 |
-| [trace-clients-renderer-test.mjs](../tools/native/trace-clients-renderer-test.mjs) | 独立专题入口 | CO06、UI02、UI03、UI05 |
+| [trace-clients-renderer-test.mjs](../tools/native/trace-clients-renderer-test.mjs) | 后端默认入口 | CO06、UI02、UI03、UI05 |
 | [tray-menu-test.mjs](../tools/native/tray-menu-test.mjs) | 独立专题入口 | UI02、UI04、UI07、LF02 |
 | [windows-folder-windows-test.mjs](../tools/native/windows-folder-windows-test.mjs) | test:built 入口 | UI02 |
 | [run-theme-regressions.mjs](../tools/tests/run-theme-regressions.mjs) | test:built 入口 | UI04 |
@@ -230,7 +239,7 @@
 | [portable-update-test.mjs](../tools/native/portable-update-test.mjs) | 后端默认入口 | RE02、RE03、RE04、RE05 |
 | [public-boundary-test.mjs](../tools/native/public-boundary-test.mjs) | 后端默认入口 | RE01 |
 | [source-fingerprint-test.mjs](../tools/native/source-fingerprint-test.mjs) | 后端默认入口 | RE01、RE02、RE03、RE04 |
-| [update-health-renderer-test.mjs](../tools/native/update-health-renderer-test.mjs) | test:built 入口 | RE03、RE04 |
+| [update-health-renderer-test.mjs](../tools/native/update-health-renderer-test.mjs) | 后端默认入口 | CL08、RE03、RE04 |
 | [update-test.mjs](../tools/native/update-test.mjs) | 后端默认入口 | RE02、RE03、RE04、RE05 |
 | [windows-setup-test.mjs](../tools/native/windows-setup-test.mjs) | 独立专题入口 | RE02、RE03、RE05 |
 | [windows-setup-ui-test.mjs](../tools/native/windows-setup-ui-test.mjs) | 独立专题入口 | RE05 |
@@ -276,10 +285,13 @@
 | 脚本 | 执行入口 |
 | --- | --- |
 | [continuation-deepseek-test.mjs](../tools/native/continuation-deepseek-test.mjs) | 后端默认入口 |
+| [gemini-outbound-test.mjs](../tools/native/gemini-outbound-test.mjs) | 后端默认入口 |
 | [managed-adapters-test.mjs](../tools/native/managed-adapters-test.mjs) | 后端默认入口 |
-| [preserve-official-login-test.mjs](../tools/native/preserve-official-login-test.mjs) | 后端默认入口 |
+| [operation-intent-renderer-test.mjs](../tools/native/operation-intent-renderer-test.mjs) | 后端默认入口 |
+| [operation-intent-test.mjs](../tools/native/operation-intent-test.mjs) | 后端默认入口 |
 | [public-binary-boundary-test.mjs](../tools/native/public-binary-boundary-test.mjs) | 后端默认入口 |
 | [reasoning-chat-providers-test.mjs](../tools/native/reasoning-chat-providers-test.mjs) | 后端默认入口 |
+| [reasoning-effort-test.mjs](../tools/native/reasoning-effort-test.mjs) | 后端默认入口 |
 | [trace-compaction-test.mjs](../tools/native/trace-compaction-test.mjs) | 后端默认入口 |
 | [trace-provider-warning-test.mjs](../tools/native/trace-provider-warning-test.mjs) | 后端默认入口 |
 | [static-downloads-test.mjs](../tools/release/static-downloads-test.mjs) | test:built 入口 |

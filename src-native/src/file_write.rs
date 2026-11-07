@@ -3,6 +3,17 @@
 use super::*;
 use std::io::Write;
 
+pub(super) fn retry_external_edit<T>(mut action: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        match action() {
+            Err(error) if error.starts_with("配置在") && error.contains("其他软件修改") => {
+                std::thread::yield_now();
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) fn write(path: &Path, content: &str) -> Result<()> {
     staged(path, None, content, || {})
 }
@@ -21,7 +32,10 @@ fn staged(
     }
     let private = credentials::prepare_private_write(path)?;
     let content = credentials::encode(path, content)?;
-    let temporary = path.with_extension("pilot-tmp");
+    let mut nonce = [0u8; 12];
+    getrandom::fill(&mut nonce).map_err(err)?;
+    let suffix: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+    let temporary = path.with_extension(format!("{suffix}.pilot-tmp"));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -98,12 +112,13 @@ mod tests {
         fs::write(&path, "before").unwrap();
         let temporary = path.with_extension("pilot-tmp");
         fs::write(&temporary, "foreign").unwrap();
-        assert!(write_checked(&path, "before", "ours").is_err());
+        write_checked(&path, "before", "ours").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ours");
         assert_eq!(fs::read_to_string(&temporary).unwrap(), "foreign");
         fs::remove_file(&temporary).unwrap();
         assert!(write_checked(&path, "older", "ours").is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "before");
-        write_checked(&path, "before", "ours").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ours");
+        write_checked(&path, "ours", "ours").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "ours");
         fs::remove_dir_all(root).unwrap();
     }

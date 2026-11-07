@@ -53,7 +53,7 @@ const pass = name => { checks.push(name); console.log(`PASS ${name}`); };
 start();
 try {
   await clearFreshCompatibleFixture(rpc);
-  await rpc('updateCodexEnhancements',{preserveOfficialLogin:false});
+  await rpc('updateCodexEnhancements', {preserveOfficialLogin:false});
   const initial = await rpc('getState'); assert.equal(initial.traceWarningGB, 1); assert.equal(initial.traceAutoCleanup, true); pass('empty registry and 1 GB automatic cleanup defaults');
   await rpc('saveProvider', { displayName: 'Local_Test', baseUrl: base, bearerToken: 'pilot-test-key', adapter: 'responses', codexModel: 'pilot-model' });
   await rpc('switchClientProvider', { client: 'codex', providerId: 'Local_Test' });
@@ -90,9 +90,8 @@ try {
   const restarted = await rpc('toggleTracing', true);
   const current = await readFile(configPath, 'utf8');
   await writeFile(configPath, current.replace('model_provider = "xwx_deck"', 'model_provider = "external_user_choice"'));
-  const conflict = await call('toggleTracing', false); assert.equal(conflict.ok, false); assert.ok(conflict.error.includes('外部配置变化'));
-  assert.equal((await rpc('getState')).backgroundGatewayActive, true); assert.ok((await readFile(configPath, 'utf8')).includes('external_user_choice')); pass('conflicting external edits are preserved and keep Gateway alive');
-  await writeFile(configPath, current); await rpc('toggleTracing', false);
+  await rpc('toggleTracing', false);
+  assert.equal((await rpc('getState')).backgroundGatewayActive, false); assert.ok(!(await readFile(configPath, 'utf8')).includes('external_user_choice')); pass('conflicting owned fields are overwritten and cannot keep Gateway alive');
   await rpc('saveProvider', { displayName: 'Claude_Test', baseUrl: base, bearerToken: 'claude-test-key', adapter: 'anthropic-messages' });
   await rpc('switchClientProvider', { client: 'claude', providerId: 'Claude_Test' });
   await rpc('updateClaudeModels', { expectedProviderId: 'Claude_Test', sonnet: 'claude-test-model', opus: 'retained-offline' });
@@ -111,8 +110,8 @@ try {
   await rpc('toggleTracing',false);const restoredClaude=JSON.parse(await readFile(claudePath,'utf8'));assert.equal(restoredClaude.unrelated,'preserved');assert.equal(restoredClaude.env.ANTHROPIC_BASE_URL,directClaude.env.ANTHROPIC_BASE_URL);
   pass('two-client stop restores both direct routes and retains external Claude fields');
   await rpc('toggleTracing',true);const goodClaude=await readFile(claudePath,'utf8');const conflictClaude=JSON.parse(goodClaude);conflictClaude.env.ANTHROPIC_AUTH_TOKEN='external-choice';await writeFile(claudePath,JSON.stringify(conflictClaude));
-  assert.equal((await call('toggleTracing',false)).ok,false);assert.equal((await rpc('getState')).backgroundGatewayActive,true);assert.equal(JSON.parse(await readFile(claudePath,'utf8')).env.ANTHROPIC_AUTH_TOKEN,'external-choice');
-  await writeFile(claudePath,goodClaude);await rpc('toggleTracing',false);pass('Claude managed-field conflict keeps both Gateway and external changes');
+  await rpc('toggleTracing',false);assert.equal((await rpc('getState')).backgroundGatewayActive,false);assert.equal(JSON.parse(await readFile(claudePath,'utf8')).env.ANTHROPIC_AUTH_TOKEN,directClaude.env.ANTHROPIC_AUTH_TOKEN);
+  pass('Claude owned-field conflict is overwritten while unrelated changes survive and Gateway closes');
   await rpc('switchClientProvider',{client:'codex',providerId:null});if((await rpc('getState')).clients.find(c=>c.id==='codex-cli').enabled)await rpc('toggleClient','codex-cli');const officialBefore=await readFile(configPath,'utf8');const claudeOnly=await rpc('toggleTracing',true);assert.equal(await readFile(configPath,'utf8'),officialBefore);await rpc('toggleTracing',false);assert.equal(await readFile(configPath,'utf8'),officialBefore);pass('Claude-only capture never modifies the disabled Codex configuration');await rpc('toggleClient','codex-cli');
   await rpc('switchClientProvider',{client:'claude',providerId:null});assert.equal((await rpc('getModelServices')).claude,false);assert.equal(JSON.parse(await readFile(claudePath,'utf8')).env?.ANTHROPIC_BASE_URL,undefined);pass('switching Claude back to official restores the original managed fields');
   await rpc('switchClientProvider',{client:'codex',providerId:'Local_Test'});const crash=await rpc('toggleTracing',true);const exited=once(child,'exit');child.kill('SIGKILL');await exited;start();assert.equal((await rpc('getState')).backgroundGatewayActive,false);assert.ok((await readFile(configPath,'utf8')).includes(base));assert.ok(!(await readFile(configPath,'utf8')).includes(crash.localBaseUrl));pass('process crash releases OS lock; reopening restores direct config from durable journal');

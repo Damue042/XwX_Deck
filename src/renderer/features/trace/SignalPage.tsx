@@ -2,13 +2,11 @@ import { t, useLanguage } from '@/lib/i18n';
 import * as React from 'react';
 import type { ClientStateRow, ManagerTraceStats } from '@/bridge/types';
 import { useBridge } from '@/bridge/store';
-import { clearLifecycleNotice, showLifecycleNotice, showToast } from '@/lib/toast';
-import { isTraceStopBusyError, lifecycleFailure, traceStartedNotice, traceStoppedNotice } from '../../../shared/lifecycleNotice';
-import { normalizeErrorMessage } from '../../../shared/errors';
+import { TRACE_ACTION_EVENT, clearLifecycleNotice, showLifecycleNotice, showToast } from '@/lib/toast';
+import { lifecycleFailure } from '../../../shared/lifecycleNotice';
 import { tokenCostPresentation, readoutRange } from '@/lib/format';
 import { isConfiguredModelClient, traceClientLabel } from '../../../shared/clientDownloads';
 import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs';
-import { useConfirm } from '@/components/ui/confirm-dialog';
 import { ParticleField, emitFieldRipple } from './ParticleField';
 import { AppearanceButton, AppearanceDrawer, customBackgroundStyle } from './AppearanceDrawer';
 import { ReadoutDigits } from './ReadoutDigits';
@@ -16,12 +14,10 @@ import { ReadoutDigits } from './ReadoutDigits';
 type PeriodKey = 'total' | 'today' | 'week';
 
 const CHATGPT_RESTART_TOAST_ID = 'chatgpt-restart-recommended';
-const TRACE_WAITING_TOAST_ID = 'trace-waiting-client';
 const CHATGPT_RESTART_DESCRIPTION = '当前对话通常可继续使用；若连接未切换、模型未更新或对话无法继续，再完全退出并重新打开 ChatGPT。';
 export const TRACE_TOGGLE_REQUEST_EVENT = 'xwxdeck:toggle-trace-request';
 // The page being left needs this long to fade out before the next one may
 // appear, even when the backend answers faster.
-const SWITCH_MIN_HIDDEN_MS = 260;
 
 interface TokenReadoutProps {
   readonly stats: ManagerTraceStats | null;
@@ -103,33 +99,18 @@ interface Props {
 export function SignalPage({ active }: Props): React.ReactElement {
   useLanguage();
   const bridge = useBridge();
-  const confirm = useConfirm();
   const [period, setPeriod] = React.useState<PeriodKey>('total');
   const [appearanceOpen, setAppearanceOpen] = React.useState(() => (
     typeof location !== 'undefined' && new URLSearchParams(location.search).get('appearance') === '1'
   ));
-  // True while a switch this page started is still running. Both layouts
-  // stay hidden until then: the click ripple is the immediate answer, and the
-  // next page appears as a whole only once its controls really work.
-  const [pending, setPending] = React.useState(false);
-  const [pendingTarget, setPendingTarget] = React.useState(false);
   const [busyClients, setBusyClients] = React.useState<ReadonlySet<string>>(() => new Set());
-  const togglingRef = React.useRef(false);
   const busyClientRef = React.useRef(new Set<string>());
   const statsTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const initialRestartNoticeCheckedRef = React.useRef(false);
 
   const capturing = bridge.runtime?.tracingEnabled === true;
-  // Tray and recovery Toast switches report through traceTransition and
-  // get the same hidden-until-ready treatment.
   const transition = bridge.runtime?.traceTransition;
-  const hidden = pending || !!transition;
-  const [showWaiting, setShowWaiting] = React.useState(false);
-  React.useEffect(() => {
-    if (!hidden) { setShowWaiting(false); return; }
-    const timer = setTimeout(() => setShowWaiting(true), 3000);
-    return () => clearTimeout(timer);
-  }, [hidden]);
+  const switching = !!transition;
   const clients = (bridge.runtime?.clients ?? []).filter(client => isConfiguredModelClient(bridge.modelClients, client.id));
   const appearance = bridge.runtime?.traceAppearance;
   const skin = appearance?.skin ?? 'classic';
@@ -142,10 +123,10 @@ export function SignalPage({ active }: Props): React.ReactElement {
   }, [capturing]);
 
   React.useEffect(() => {
-    if (hidden) document.body.dataset.traceSwitching = 'true';
+    if (switching) document.body.dataset.traceSwitching = 'true';
     else delete document.body.dataset.traceSwitching;
     return () => { delete document.body.dataset.traceSwitching; };
-  }, [hidden]);
+  }, [switching]);
 
   React.useEffect(() => {
     if (!bridge.booted || !bridge.runtime || initialRestartNoticeCheckedRef.current) return;
@@ -183,63 +164,10 @@ export function SignalPage({ active }: Props): React.ReactElement {
     return () => document.removeEventListener('visibilitychange', onVis);
   }, [syncTimers]);
 
-  const handleToggle = React.useCallback(async () => {
-    // Two surfaces can start this operation (this page and the recovery
-    // Toast), and the tray can start it from outside the renderer entirely.
-    // A transition reported by runtime means one is already in flight.
-    if (togglingRef.current || bridge.runtime?.traceTransition) return;
-    togglingRef.current = true;
-    setPendingTarget(!capturing);
-    setPending(true);
-    const startedAt = performance.now();
-    let cancelled = false;
-    try {
-      const next = await bridge.api.toggleTracing(!capturing);
-      if (!bridge.patch({ runtime: next })) return;
-      if (next.lastError) {
-        showLifecycleNotice(lifecycleFailure(next.lastError, next.tracingEnabled ? t('接入 Trace') : t('恢复客户端配置')));
-      } else if (next.tracingEnabled && next.clients.some(client => client.enabled && client.status === 'skipped')) {
-        // The shared recovery actions publish skipped-client guidance through Toast.
-        clearLifecycleNotice();
-      } else if (next.tracingEnabled) {
-        showLifecycleNotice(traceStartedNotice(next.claudeDesktopRestart, next.codexModelCatalogManaged), TRACE_WAITING_TOAST_ID);
-      } else {
-        showLifecycleNotice(traceStoppedNotice(next.backgroundGatewayAction === 'close', next.claudeDesktopRestart, next.connectionNotice, next.codexModelCatalogManaged));
-      }
-    } catch (e) {
-      void bridge.api.getState().then(runtime => bridge.patch({ runtime })).catch(() => undefined);
-      if (capturing && isTraceStopBusyError(e)) {
-        // One choice only: waiting keeps Trace on and leaves no notice behind.
-        // Trace is still on while the user decides, so the page shows it on.
-        setPending(false);
-        const force = await confirm({
-          title: t('关闭 Trace？'),
-          body: t("{0}现在关闭会中断它们；继续等待则保持 Trace 开启。", normalizeErrorMessage(e)),
-          cancelText: t('继续等待'),
-          confirmText: t('强制停止'),
-          tone: 'danger'
-        });
-        if (!force) { cancelled = true; return; }
-        setPending(true);
-        try {
-          const next = await bridge.api.toggleTracing(false, true);
-          if (!bridge.patch({ runtime: next })) return;
-          showLifecycleNotice(next.lastError
-            ? lifecycleFailure(next.lastError, t('恢复客户端配置'))
-            : traceStoppedNotice(next.backgroundGatewayAction === 'close', next.claudeDesktopRestart, next.connectionNotice, next.codexModelCatalogManaged));
-        } catch (forceError) {
-          showLifecycleNotice(lifecycleFailure(forceError, t('强制停止 Trace')));
-        }
-        return;
-      }
-      showLifecycleNotice(lifecycleFailure(e, capturing ? t('停止 Trace') : t('开启 Trace')));
-    } finally {
-      const left = SWITCH_MIN_HIDDEN_MS - (performance.now() - startedAt);
-      if (!cancelled && left > 0) await new Promise(resolve => setTimeout(resolve, left));
-      togglingRef.current = false;
-      setPending(false);
-    }
-  }, [capturing, bridge.api, bridge.patch, bridge.runtime?.traceTransition, confirm]);
+  const handleToggle = React.useCallback(() => {
+    const desired = transition ? transition === 'stopping' : !capturing;
+    window.dispatchEvent(new CustomEvent<boolean>(TRACE_ACTION_EVENT, { detail: desired }));
+  }, [capturing, transition]);
 
   const handleDialClick = React.useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -305,23 +233,19 @@ export function SignalPage({ active }: Props): React.ReactElement {
           />
         ) : null}
         <div className="signal-fade" aria-hidden="true" />
-        {hidden && showWaiting && <div className="trace-switch-status" role="status" aria-live="polite">
-          <span className="trace-switch-spinner" aria-hidden="true" />
-          <span>{t((pending ? pendingTarget : transition === 'starting') ? '正在开启 Trace…' : '正在关闭 Trace…')}</span>
-        </div>}
 
         <div className="appearance-idle-entry">
           <AppearanceButton id="appearanceTriggerIdle" onClick={() => setAppearanceOpen(true)} />
         </div>
 
         {/* Idle state */}
-        <div className="idle-state" inert={capturing || hidden}>
+        <div className="idle-state" inert={capturing}>
           <button
             type="button"
             className="capture-dial"
             id="captureBtn"
             aria-pressed={capturing}
-            aria-label={t("开启 Trace")}
+            aria-label={t(transition === 'starting' ? '关闭 Trace' : '开启 Trace')}
             onClick={handleDialClick}
           >
             <svg viewBox="0 0 30 30" aria-hidden="true">
@@ -338,7 +262,7 @@ export function SignalPage({ active }: Props): React.ReactElement {
         </div>
 
         {/* Live board */}
-        <div className="live-layout" id="liveBoard" inert={!capturing || hidden}>
+        <div className="live-layout" id="liveBoard" inert={!capturing}>
           <div className="signal-top">
             <div className="srcs" role="group" aria-label={t("捕获来源")}>
               {clients.map(c => (
@@ -360,7 +284,7 @@ export function SignalPage({ active }: Props): React.ReactElement {
                 type="button"
                 className="stop-dial"
                 id="stopCaptureBtn"
-                aria-label={t("关闭 Trace")}
+                aria-label={t(transition === 'stopping' ? '开启 Trace' : '关闭 Trace')}
                 onClick={handleDialClick}
               />
             </div>

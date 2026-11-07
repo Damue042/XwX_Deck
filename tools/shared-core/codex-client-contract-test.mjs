@@ -22,3 +22,13 @@ const unknownCapacity={id:'gpt-future',contextWindow:262144,codexContextWindow:5
 assert.equal(codexDefaultContextWindow(unknownCapacity),500000);
 assert.deepEqual(codexContextVariants(unknownCapacity),[{modelId:'gpt-future',label:'gpt-future[500K]',contextWindow:null}]);
 assert.equal(codexDefaultContextWindow({...unknownCapacity,codexContextWindowSource:'fallback'}),undefined);
+
+const opusModel={id:'claude-opus-5-5',contextWindow:1000000,codexContextWindow:1000000,codexContextWindowSource:'fallback',capabilitySources:{contextWindow:'models.dev'}};
+assert.deepEqual(codexContextVariants(opusModel),[
+  {modelId:'claude-opus-5-5',label:'claude-opus-5-5[256K]',contextWindow:262144},
+  {modelId:'claude-opus-5-5',label:'claude-opus-5-5[1M]',contextWindow:1000000},
+]);
+assert.deepEqual(codexContextVariants({...opusModel,codexContextWindow:500000,codexContextWindowSource:'provider'}),[
+  {modelId:'claude-opus-5-5',label:'claude-opus-5-5[500K]',contextWindow:null},
+  {modelId:'claude-opus-5-5',label:'claude-opus-5-5[1M]',contextWindow:1000000},
+]);

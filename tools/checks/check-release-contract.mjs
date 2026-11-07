@@ -15,7 +15,7 @@ check(tauri.identifier===contract.identity.appId&&tauri.version===pkg.version&&c
 check(cargo.includes('name = "'+editionBuild.nativeBinary+'"')&&builder.includes('editionBuild.nativeBinary'),'native executable identity');
 const namespace=contract.identity.dataNamespace??contract.identity.dataDirectory;
 check(new RegExp('DATA_DIRECTORY\\s*:\\s*&str\\s*=\\s*"'+namespace+'"').test(config)&&host.includes('config::DATA_DIRECTORY'),'edition data namespace');
-check(new RegExp('GATEWAY_PORT\\s*:\\s*u16\\s*=\\s*'+contract.identity.gatewayPort).test(config)&&core.includes('crate::edition::config::GATEWAY_PORT')&&core.includes('bind_gateway_listener(gateway_listen_port(self.isolated))'),'fixed edition Gateway port');
+check(new RegExp('GATEWAY_PORT\\s*:\\s*u16\\s*=\\s*'+contract.identity.gatewayPort).test(config)&&core.includes('crate::edition::config::GATEWAY_PORT')&&core.includes('let preferred_port = gateway_listen_port(self.isolated);')&&core.includes('bind_gateway_listener(if upstream_uses_port'),'edition Gateway default port with an alternate port for occupied or upstream-owned listeners');
 check(pkg.scripts.compile.includes('check:release-contract')&&pkg.scripts.compile.includes('check:runtime-boundary')&&pkg.scripts.compile.includes('check:shared-parity'),'compile executes native and shared-source gates');
 check(pkg.scripts['build:win'].includes('tools/native/build.mjs')&&pkg.scripts['build:win'].includes('--require-platform=win32'),'Windows uses guarded native builder');
 check(builder.includes('renderLicenseDocument')&&licenses.includes('meta charset="utf-8"')&&main.includes('licenses.html'),'native license document');

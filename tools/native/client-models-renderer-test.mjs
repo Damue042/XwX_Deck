@@ -90,7 +90,7 @@ try{
  pass('clipboard rejection is handled without false success, Retry copies the intended value and help dispatches its approved Qoder link');
  await choose(modelButton(),'a-new');await wait(()=>saved.model==='a-new'&&!modelButton().disabled,'manual selection saved');
  assert.equal(writes.at(-1).client,'qoder');assert.equal(writes.at(-1).model,'a-new');assert.equal(saved.automatic,false);assert.equal(notices.findLast(n=>n[0]==='success')[1],'模型配置已保存，请在客户端连接');
- assert.deepEqual(saved.configPaths,[]);assert.equal(writes.at(-1).takeoverConfirmed,false);
+ assert.deepEqual(saved.configPaths,[]);assert.equal(writes.at(-1).takeoverConfirmed,true);
  pass('manual Qoder saves the exact Deck model choice and asks for client connection without claiming automatic external configuration');
  bridge.runtime={tracingEnabled:false};await render(true,'qoder');assert.equal(address().disabled,true);assert.equal(key().disabled,true);const copyCount=copies.length;await act(async()=>key().click());assert.equal(copies.length,copyCount);
  pass('manual connection cannot copy a usable credential or address before the local Gateway is available');
@@ -98,9 +98,13 @@ try{
  pass('automatic clients retain their selector flow without advertising redundant manual Gateway fields');
  saved={client:'vscode',providerId:'a',model:'a-old',automatic:true,configDigest:'vscode'};bridge.runtime={tracingEnabled:true};await render(true,'vscode');await wait(()=>modelButton()&&!modelButton().disabled,'Copilot model controls');
  assert.ok(document.querySelector('[aria-label="VS Code Copilot 使用的模型服务"]'));
- const hint=document.querySelector('.fr-label[title]');assert.ok(hint.title.includes('Copilot Chat')&&hint.title.includes('代码补全'));assert.equal(document.body.textContent.includes('代码补全'),false);
+ const hint=document.querySelector('.fr-label[title]');assert.ok(hint.title.includes('Copilot Chat')&&hint.title.includes('关闭 Trace 时直连')&&hint.title.includes('代码补全'));assert.equal(document.body.textContent.includes('代码补全'),false);
  await choose(modelButton(),'a-new');await wait(()=>saved.model==='a-new'&&!modelButton().disabled,'Copilot saved');assert.equal(writes.at(-1).client,'vscode');assert.equal(notices.findLast(n=>n[0]==='success')[1],'模型已同步，可在 Copilot 中选择');
  pass('VS Code is clearly named Copilot, the scope stays in hover and saving directs model selection to Copilot');
+ bridge.runtime={tracingEnabled:false};await render(true,'vscode');
+ await choose(modelButton(),'a-old');await wait(()=>saved.model==='a-old'&&!modelButton().disabled,'Copilot direct saved');
+ assert.equal(notices.findLast(n=>n[0]==='success')[1],'模型已同步，可在 Copilot 中选择');
+ pass('Copilot saves a direct model without asking to enable Trace');
  saved={...saved,compatibilityNotice:'请更新 VS Code 至支持当前配置格式的版本'};
  await render(false,'vscode');await render(true,'vscode');
  await wait(()=>notices.some(n=>n[2]==='warning'&&n[1]==='客户端需要更新'),'version warning');

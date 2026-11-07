@@ -1,13 +1,14 @@
 import * as React from 'react';
 import { useBridge } from '@/bridge/store';
-import { isTraceStopBusyError, lifecycleFailure, traceStartedNotice, traceStoppedNotice } from '../../../shared/lifecycleNotice';
-import { normalizeErrorMessage } from '../../../shared/errors';
+import { lifecycleFailure, traceStartedNotice, traceStoppedNotice } from '../../../shared/lifecycleNotice';
 import { TRACE_ACTION_EVENT, closeToast, clearLifecycleNotice, openBackups, setLifecycleActionsBusy, showLifecycleNotice, showToast } from '@/lib/toast';
 import { useConfirm } from '@/components/ui/confirm-dialog';
 
 /** Trace recovery actions are shared by Toast, Signal and tray; no fixed banner. */
 export function TraceRecoveryActions(): null {
   const { api, runtime, patch } = useBridge();
+  const runtimeRef = React.useRef(runtime);
+  runtimeRef.current = runtime;
   const confirm = useConfirm();
   const busyRef = React.useRef(false);
   const pendingTraceAction = React.useRef<boolean | undefined>(undefined);
@@ -15,6 +16,7 @@ export function TraceRecoveryActions(): null {
     if (!runtime?.tracingEnabled) return;
     closeToast('model-trace-prerequisite');
     closeToast('claude-desktop-needs-trace');
+    closeToast('trace-start-prerequisite');
   }, [runtime?.tracingEnabled]);
   React.useEffect(() => {
     const handle = async (event: Event) => {
@@ -28,36 +30,11 @@ export function TraceRecoveryActions(): null {
       }
       busyRef.current = true;
       setLifecycleActionsBusy(true);
+      const currentRuntime = runtimeRef.current;
+      if (currentRuntime) patch({ runtime: { ...currentRuntime, traceTransition: enabled ? 'starting' : 'stopping' } });
       if (!enabled) showToast('正在恢复直连…', 'info', 'trace-recovery-progress');
       try {
-        let next;
-        try {
-          next = await api.toggleTracing(enabled);
-        } catch (error) {
-          if (enabled) throw error;
-          const busy = isTraceStopBusyError(error);
-          if (!busy && !/配置.*(?:恢复|冲突)|恢复直连|仍指向/.test(normalizeErrorMessage(error))) throw error;
-          if (!await confirm(busy ? {
-            title: '关闭 Trace？',
-            body: `${normalizeErrorMessage(error)}现在关闭会中断它们；继续等待则保持 Trace 开启。`,
-            cancelText: '继续等待', confirmText: '强制停止', tone: 'danger'
-          } : {
-            title: '恢复直连配置？',
-            body: '会备份当前客户端配置，再按已保存的服务和模型恢复直连并停止 Trace。',
-            confirmText: '备份并恢复', tone: 'danger'
-          })) {
-            pendingTraceAction.current = undefined;
-            return;
-          }
-          if (!busy) {
-            // The confirmation promises a backup and recovery, not just killing
-            // the helper. Resolve saved targets in main so late UI reads cannot
-            // restore an earlier service/model over the user's latest choice.
-            await api.repairClientProviderSwitch({ client: 'codex' });
-            await api.repairClientProviderSwitch({ client: 'claude' });
-          }
-          next = await api.toggleTracing(false, true);
-        }
+        const next = { ...await api.toggleTracing(enabled, !enabled), traceTransition: undefined };
         if (!patch({ runtime: next })) return;
         if (next.lastError) {
           showLifecycleNotice(lifecycleFailure(next.lastError, '更新 Trace'));
@@ -71,8 +48,13 @@ export function TraceRecoveryActions(): null {
           showLifecycleNotice(traceStoppedNotice(next.backgroundGatewayAction === 'close', next.claudeDesktopRestart, next.connectionNotice, next.codexModelCatalogManaged));
         }
       } catch (error) {
-        void api.getState().then(state => patch({ runtime: state })).catch(() => undefined);
-        showLifecycleNotice(lifecycleFailure(error, enabled ? '开启 Trace' : '关闭 Trace'));
+        let failure = error;
+        try {
+          const state = await api.getState();
+          patch({ runtime: { ...state, traceTransition: undefined } });
+          if (state.lastError) failure = state.lastError;
+        } catch { /* Keep the original failure if the state read also fails. */ }
+        showLifecycleNotice(lifecycleFailure(failure, enabled ? '开启 Trace' : '关闭 Trace'));
       } finally {
         closeToast('trace-recovery-progress');
         busyRef.current = false;
@@ -86,7 +68,7 @@ export function TraceRecoveryActions(): null {
     };
     window.addEventListener(TRACE_ACTION_EVENT, handle);
     return () => window.removeEventListener(TRACE_ACTION_EVENT, handle);
-  }, [api, patch, runtime?.traceTransition, confirm]);
+  }, [api, patch, runtime, confirm]);
   React.useEffect(() => {
     if (runtime?.traceTransition || busyRef.current || pendingTraceAction.current === undefined) return;
     const enabled = pendingTraceAction.current;

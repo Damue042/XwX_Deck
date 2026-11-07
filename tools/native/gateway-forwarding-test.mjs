@@ -97,14 +97,14 @@ try {
   await once(ws,'open');assert.equal(ws.protocol,'fixture.raw');assert.equal(requests.at(-1).path,'/origin/api/realtime?x=1&x=2');assert.equal(requests.at(-1).headers.authorization,'Bearer original-key');
   let echoed=once(ws,'message');ws.send('not JSON');let [bytes,isBinary]=await echoed;assert.equal(bytes.toString(),'not JSON');assert.equal(isBinary,false);
   echoed=once(ws,'message');ws.send(Buffer.from([0,255,128]));[bytes,isBinary]=await echoed;assert.deepEqual(bytes,Buffer.from([0,255,128]));assert.equal(isBinary,true);
-  await assert.rejects(rpc('toggleTracing',false),/回复正在生成/);
+
   const close=once(ws,'close');ws.close(4001,'preserve close');const [code,reason]=await close;assert.equal(code,4001);assert.equal(reason.toString(),'preserve close');
   const denied=new WebSocket(url.replace('http:','ws:')+'/v1/denied');const refused=await new Promise((resolve,reject)=>{denied.once('unexpected-response',(_,r)=>{const chunks=[];r.on('data',b=>chunks.push(b));r.on('end',()=>{denied.terminate();resolve({status:r.statusCode,body:Buffer.concat(chunks).toString()})})});denied.on('error',()=>{});setTimeout(()=>reject(Error('denied handshake timeout')),5000).unref()});assert.deepEqual(refused,{status:401,body:'denied'});
   pass('opaque WebSocket text, binary, subprotocol, close status and upstream handshake refusal');
-  const abort=new AbortController();const streaming=await fetch(url+'/v1/stream',{signal:abort.signal});const reader=streaming.body.getReader();assert.equal(new TextDecoder().decode((await reader.read()).value),'data: first\n\n');await assert.rejects(rpc('toggleTracing',false),/回复正在生成/);abort.abort();
+  const abort=new AbortController();const streaming=await fetch(url+'/v1/stream',{signal:abort.signal});const reader=streaming.body.getReader();assert.equal(new TextDecoder().decode((await reader.read()).value),'data: first\n\n');abort.abort();
   for(let i=0;i<100&&!streamClosed;i++)await new Promise(r=>setTimeout(r,10));assert.equal(streamClosed,true);
   // A second stream proves force-stop cancellation reaches the original source.
-  streamClosed=false;const streaming2=await fetch(url+'/v1/stream');const reader2=streaming2.body.getReader();await reader2.read();await rpc('toggleTracing',false,true);await assert.rejects(reader2.read());for(let i=0;i<100&&!streamClosed;i++)await new Promise(r=>setTimeout(r,10));assert.equal(streamClosed,true);
+  streamClosed=false;const streaming2=await fetch(url+'/v1/stream');const reader2=streaming2.body.getReader();await reader2.read();await rpc('toggleTracing',false);await assert.rejects(reader2.read());for(let i=0;i<100&&!streamClosed;i++)await new Promise(r=>setTimeout(r,10));assert.equal(streamClosed,true);
   assert.equal(JSON.parse(await readFile(join(root,'claude/settings.json'),'utf8')).env.KEEP,'keep');assert.equal(JSON.parse(await readFile(join(root,'claude/settings.json'),'utf8')).env.ANTHROPIC_BASE_URL,bases[1]+'/claude-root');
   pass('SSE arrives incrementally, client cancellation and force stop close upstream, source config restores');
   const restarted=await rpc('toggleTracing',true);

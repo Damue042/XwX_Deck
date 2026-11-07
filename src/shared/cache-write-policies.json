@@ -1,5 +1,11 @@
 [
   {
+    "providerId": "minimax",
+    "modelPattern": "^minimax-m3(?:$|[.-])",
+    "policy": "input",
+    "sourceUrl": "https://platform.minimax.io/docs/api-reference/text-prompt-caching"
+  },
+  {
     "providerId": "openai",
     "modelPattern": "^(?:gpt-(?:3(?:\\.5)?|4(?:o|\\.1|\\.5)?|5(?:\\.[1-5])?)(?:-|$)|o[134](?:-|$))",
     "policy": "input",

@@ -42,7 +42,7 @@ try {
  const count=(await call('getState')).traces;
  const quota=await fetch(url+'/backend-api/wham/usage',{headers:{authorization:'Bearer account-local-token'}});assert.equal(quota.status,200);await quota.json();assert.equal(requests.at(-1).path,'/backend-api/wham/usage');assert.equal((await call('getState')).traces,count);
  const models=await fetch(url+'/models?client_version=1');assert.equal(models.status,200);await models.json();assert.equal(requests.at(-1).path,'/backend-api/codex/models?client_version=1');assert.equal((await call('getState')).traces,count);pass('account and catalog routes bypass Trace capture');
- const ws=new WebSocket(url.replace('http:','ws:')+'/responses?wire=1',{headers:{authorization:'Bearer refreshed-ws-token','x-codex-thread-id':'ws-session','chatgpt-account-id':'fixture-account'}});await once(ws,'open');const messages=[];const completed=new Promise(res=>ws.on('message',data=>{const message=JSON.parse(data.toString());messages.push(message);if(message.type==='response.completed')res()}));ws.send(JSON.stringify({type:'response.create',model:'fixture-model',input:'local WS fixture'}));for(let n=0;n<100&&!messages.some(m=>m.delta);n++)await new Promise(r=>setTimeout(r,20));assert.ok(messages.some(m=>m.delta));await assert.rejects(call('toggleTracing',false),/1 个回复正在生成/);assert.equal((await call('getState')).tracingEnabled,true);completeWebSocket();await completed;assert.ok(messages.some(m=>m.delta==='websocket OK'));assert.equal(requests.at(-1).path,'/backend-api/codex/responses?wire=1');assert.equal(requests.at(-1).headers.authorization,'Bearer refreshed-ws-token');
+ const ws=new WebSocket(url.replace('http:','ws:')+'/responses?wire=1',{headers:{authorization:'Bearer refreshed-ws-token','x-codex-thread-id':'ws-session','chatgpt-account-id':'fixture-account'}});await once(ws,'open');const messages=[];const completed=new Promise(res=>ws.on('message',data=>{const message=JSON.parse(data.toString());messages.push(message);if(message.type==='response.completed')res()}));ws.send(JSON.stringify({type:'response.create',model:'fixture-model',input:'local WS fixture'}));for(let n=0;n<100&&!messages.some(m=>m.delta);n++)await new Promise(r=>setTimeout(r,20));assert.ok(messages.some(m=>m.delta));completeWebSocket();await completed;assert.ok(messages.some(m=>m.delta==='websocket OK'));assert.equal(requests.at(-1).path,'/backend-api/codex/responses?wire=1');assert.equal(requests.at(-1).headers.authorization,'Bearer refreshed-ws-token');
  await new Promise(res=>setTimeout(res,60));assert.equal((await call('getState')).traces,count+1);pass('real official WebSocket frame round trip and usage capture');
  const closed=once(ws,'close');await call('toggleTracing',false);await closed;
  const restored=await readFile(config,'utf8');assert.ok(restored.includes(base+'/backend-api'));assert.ok(restored.includes('unrelated="keep"'));assert.equal(await readFile(auth,'utf8'),oauth);await assert.rejects(fetch(url+'/responses',{method:'POST',body:'{}'}));pass('stop closes WebSocket and local port, restores routes and preserves login file');
@@ -56,29 +56,30 @@ try {
  pass('official OAuth uses its configured account root and ignores inactive compatible after provider switching');
  await call('switchClientProvider',{client:'codex',providerId:null,takeOverExternalConfig:true});
  await call('updateCodexEnhancements',{unifySessionHistory:true});
- const unifiedConfig=await readFile(config,'utf8');assert.equal(parseToml(unifiedConfig).model_provider,'openai');
+ let unifiedConfig=await readFile(config,'utf8');assert.equal(parseToml(unifiedConfig).model_provider,'openai');
  await call('updateCodexEnhancements',{preserveOfficialLogin:false});
  assert.equal(parseToml(await readFile(config,'utf8')).model_provider,'xwx_deck');
  await call('updateCodexEnhancements',{preserveOfficialLogin:true});
  assert.equal(await readFile(config,'utf8'),unifiedConfig);
+ unifiedConfig='chatgpt_base_url='+JSON.stringify(base+'/backend-api')+'\n'+unifiedConfig;await writeFile(config,unifiedConfig);
  const unified=await call('toggleTracing',true);
  const unifiedResponse=await fetch(unified.localBaseUrl+'/responses',{method:'POST',headers:{'content-type':'application/json'},body:'{"input":"active unified provider"}'});
  assert.equal(unifiedResponse.status,200,await unifiedResponse.clone().text());await unifiedResponse.json();assert.equal(requests.at(-1).path,'/backend-api/codex/responses');
  await call('toggleTracing',false);assert.equal(await readFile(config,'utf8'),unifiedConfig);assert.equal(await readFile(auth,'utf8'),oauth);
- await call('updateCodexEnhancements',{unifySessionHistory:false});pass('active unified-history provider keeps its explicit model endpoint');
+ await call('updateCodexEnhancements',{unifySessionHistory:false});pass('unified history keeps official provider identity when preservation is enabled; disabling preservation permits the shared provider and restores the official model endpoint');
  // A different app left an inactive provider table at its own local port.
  // The same native thread must follow the approved current route after reload.
  await end();start();await call('getState');
  const stale=`model_provider="openai"\nmodel="fixture-model"\nchatgpt_base_url="${base}/backend-api"\nkeep="external"\n[model_providers.xwx_deck]\nname="previous manager"\nbase_url="http://127.0.0.1:9/v1"\nwire_api="responses"\nexperimental_bearer_token="OLD-UNRELATED-KEY"\nenv_key="OLD_UNRELATED_ENV"\nforeign="preserve"\n`;
  await writeFile(config,stale);await writeFile(auth,oauth);
  assert.equal((await call('getCodexConfig')).configOwnership,'external');
- await assert.rejects(call('switchClientProvider',{client:'codex',providerId:null}),/外部|旧会话/);
- assert.equal(await readFile(config,'utf8'),stale);
+ await call('switchClientProvider',{client:'codex',providerId:null});
+ assert.ok(!(await readFile(config,'utf8')).includes('OLD-UNRELATED-KEY'));
  const adopted=await call('switchClientProvider',{client:'codex',providerId:null,takeOverExternalConfig:true});
- assert.match(adopted.warning,/重启 Codex/);
+ assert.equal((await call('getProviders')).selected.codex,null);
  let adoptedConfig=await readFile(config,'utf8');
  assert.match(adoptedConfig,/model_provider\s*=\s*"openai"/);
- assert.ok(adoptedConfig.includes(base+'/backend-api/codex'));
+ assert.ok(adoptedConfig.includes('https://chatgpt.com/backend-api/codex'));
  assert.ok(adoptedConfig.includes('foreign="preserve"'));
  assert.ok(!adoptedConfig.includes('OLD-UNRELATED-KEY')&&!adoptedConfig.includes('OLD_UNRELATED_ENV'));
  const thread='old-native-official-thread',history=join(root,'codex/sessions/resume-routing.jsonl');
@@ -87,6 +88,8 @@ try {
  await truncate(history,72*1024*1024); // Invalid private body must never be read for provenance.
  const {DatabaseSync}=await import('node:sqlite');const db=new DatabaseSync(join(root,'codex/state_resume.sqlite'));
  db.exec('CREATE TABLE threads(id TEXT,rollout_path TEXT)');db.prepare('INSERT INTO threads VALUES (?,?)').run(thread,history);db.close();
+ // Canonical writes have been asserted; reinstall this loopback-only network fixture.
+ await writeFile(config,'chatgpt_base_url='+JSON.stringify(base+'/backend-api')+'\n'+adoptedConfig);
  const current=await call('toggleTracing',true);
  adoptedConfig=await readFile(config,'utf8');assert.ok(!adoptedConfig.includes('127.0.0.1:9/'));
  const aliasUrl=parseToml(adoptedConfig).model_providers.xwx_deck.base_url;assert.ok(aliasUrl.startsWith(current.localBaseUrl));
@@ -101,7 +104,7 @@ try {
  resumedSocket.send(JSON.stringify({type:'response.create',...nativeBody}));await socketDone;assert.equal(resumedDelta,true);
  assert.equal(requests.at(-1).body.input[0].encrypted_content,'same-official-native-seal');
  const socketClosed=once(resumedSocket,'close');resumedSocket.close();await socketClosed;
- await call('toggleTracing',false);adoptedConfig=await readFile(config,'utf8');assert.ok(adoptedConfig.includes(base+'/backend-api/codex'));assert.ok(!adoptedConfig.includes(current.localBaseUrl));
+ await call('toggleTracing',false);adoptedConfig=await readFile(config,'utf8');assert.ok(adoptedConfig.includes('https://chatgpt.com/backend-api/codex'));assert.ok(!adoptedConfig.includes(current.localBaseUrl));
  assert.equal(await readFile(auth,'utf8'),oauth);
  await end();start();assert.equal((await call('getCodexConfig')).configOwnership,'deck');
  const reentered=await call('toggleTracing',true);const reenteredConfig=await readFile(config,'utf8');assert.ok(reenteredConfig.includes(reentered.localBaseUrl));await call('toggleTracing',false);
@@ -111,10 +114,11 @@ try {
  const officialConnection=connected.connections.find(p=>p.subscriptionAccountId==='official-chatgpt');assert.ok(officialConnection);
  await call('switchClientProvider',{client:'codex',providerId:officialConnection.id,takeOverExternalConfig:true});
  const subscriptionDirect=parseToml(await readFile(config,'utf8'));
- assert.equal(subscriptionDirect.openai_base_url,undefined);assert.equal(subscriptionDirect.chatgpt_base_url,base+'/backend-api');
+ assert.equal(subscriptionDirect.openai_base_url,undefined);assert.equal(subscriptionDirect.chatgpt_base_url,undefined);
  assert.equal(subscriptionDirect.model_providers.xwx_deck.env_key,undefined);
  assert.equal(subscriptionDirect.model_providers.xwx_deck.experimental_bearer_token,undefined);
  await call('updateCodexConfig',{expectedProviderId:officialConnection.id,compatibleModel:'fixture-model'});
+ await writeFile(config,'chatgpt_base_url='+JSON.stringify(base+'/backend-api')+'\n'+await readFile(config,'utf8'));
  const subscriptionRuntime=await call('toggleTracing',true);
  const codeSnapshot=await call('getClientRoute','vscode');
  await call('setClientRoute',{client:'vscode',providerId:officialConnection.id,model:'fixture-model',configDigest:codeSnapshot.configDigest,takeoverConfirmed:true});
@@ -130,7 +134,7 @@ try {
  assert.equal(subscriptionResponse.status,200,await subscriptionResponse.text());assert.equal(requests.at(-1).path,'/backend-api/codex/responses');
  await call('toggleTracing',false);
  const subscriptionRestored=parseToml(await readFile(config,'utf8'));
- assert.equal(subscriptionRestored.openai_base_url,undefined);assert.equal(subscriptionRestored.model_providers.xwx_deck.base_url,base+'/backend-api/codex');
+ assert.equal(subscriptionRestored.openai_base_url,undefined);assert.equal(subscriptionRestored.model_providers.xwx_deck.base_url,'https://chatgpt.com/backend-api/codex');
  assert.equal(await readFile(auth,'utf8'),oauth);assert.equal(subscriptionRestored.keep,'external');
  await call('switchClientProvider',{client:'codex',providerId:null});
  assert.equal(parseToml(await readFile(config,'utf8')).openai_base_url,undefined,'later official switches must not resurrect the dead root override');
@@ -147,11 +151,11 @@ try {
  let apiTakeover=await readFile(config,'utf8');
  assert.equal(parseToml(apiTakeover).openai_base_url,undefined);
  assert.equal(parseToml(apiTakeover).model_providers.xwx_deck.base_url,base+'/v1');
- assert.equal(parseToml(apiTakeover).chatgpt_base_url,base+'/backend-api');
+ assert.equal(parseToml(apiTakeover).chatgpt_base_url,undefined);
  await writeFile(config,`openai_base_url="${oldRoot}"\n`+apiTakeover);
  assert.equal((await call('getCodexConfig')).configOwnership,'external','mixed roots must expose the existing takeover entry');
- await assert.rejects(call('switchClientProvider',{client:'codex',providerId:'takeover-api'}),/外部|接管/);
- assert.equal(parseToml(await readFile(config,'utf8')).openai_base_url,oldRoot,'unconfirmed root changes stay untouched');
+ await call('switchClientProvider',{client:'codex',providerId:'takeover-api'});
+ assert.equal(parseToml(await readFile(config,'utf8')).openai_base_url,undefined,'the explicit selection overwrites the conflicting root without another takeover');
  await call('switchClientProvider',{client:'codex',providerId:'takeover-api',takeOverExternalConfig:true});
  apiTakeover=await readFile(config,'utf8');
  assert.equal(parseToml(apiTakeover).openai_base_url,undefined,'saved alias origin repairs the mixed configuration');
@@ -164,18 +168,18 @@ try {
  await call('switchClientProvider',{client:'codex',providerId:null});
  assert.equal(parseToml(await readFile(config,'utf8')).openai_base_url,undefined,'later official restore must not resurrect API takeover roots');
  assert.equal(await readFile(auth,'utf8'),oauth);
- // A custom path or a different loopback origin is not proven to be the alias.
+ // Every explicit provider choice clears competing root overrides; the chosen provider keeps its own local API root.
  for(const rootOverride of [oldRoot+'/custom',base+'/v1']){
   await writeFile(config,apiTakeoverSource.replace(`openai_base_url="${oldRoot}"`,`openai_base_url="${rootOverride}"`));
   await call('switchClientProvider',{client:'codex',providerId:'takeover-api',takeOverExternalConfig:true});
-  assert.equal(parseToml(await readFile(config,'utf8')).openai_base_url,rootOverride);
+  assert.equal(parseToml(await readFile(config,'utf8')).openai_base_url,undefined);
   if(rootOverride===base+'/v1'){
    const independentRuntime=await call('toggleTracing',true);
    assert.equal((await call('getCodexConfig')).configOwnership,'deck','an independent local API root is not a stale proxy after Trace rewrites the alias');
    const independentResponse=await fetch(independentRuntime.localBaseUrl+'/v1/responses',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'fixture-model',input:'independent local root retained'})});
    assert.equal(independentResponse.status,200);await independentResponse.json();
    await call('toggleTracing',false);
-   assert.equal(parseToml(await readFile(config,'utf8')).openai_base_url,rootOverride);
+   assert.equal(parseToml(await readFile(config,'utf8')).openai_base_url,undefined);
   }
  }
  await call('switchClientProvider',{client:'codex',providerId:null});

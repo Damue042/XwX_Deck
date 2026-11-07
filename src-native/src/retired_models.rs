@@ -67,6 +67,7 @@ pub(super) fn successful(wire: &str, value: &Value) -> bool {
         return false;
     }
     match wire {
+        "gemini" => value["candidates"][0]["finishReason"] == "STOP",
         "chat-completions" => ["stop", "length", "tool_calls", "function_call"]
             .contains(&text(&value["choices"][0], "finish_reason")),
         "anthropic-messages" => ["end_turn", "max_tokens", "tool_use", "stop_sequence"]
@@ -137,6 +138,31 @@ pub(super) fn overlay(root: &Path, p: &Provider, mut rows: Value) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gemini_retirement_is_cleared_only_by_a_valid_completed_stop() {
+        let response = |reason: &str| json!({"responseId":"synthetic","modelVersion":"gemini-fixture","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"fixture"}]},"finishReason":reason}]});
+        assert!(successful("gemini", &response("STOP")));
+        for reason in [
+            "MAX_TOKENS",
+            "SAFETY",
+            "RECITATION",
+            "MALFORMED_FUNCTION_CALL",
+            "UNEXPECTED_TOOL_CALL",
+            "OTHER",
+            "",
+        ] {
+            assert!(!successful("gemini", &response(reason)), "{reason}");
+        }
+        let mut malformed = response("STOP");
+        malformed["candidates"][0]["content"]["parts"] = json!([{"unknown":true}]);
+        assert!(!successful("gemini", &malformed));
+        let mut blocked = response("STOP");
+        blocked["promptFeedback"] = json!({"blockReason":"SAFETY"});
+        assert!(!successful("gemini", &blocked));
+        let mut errored = response("STOP");
+        errored["error"] = json!({"message":"synthetic upstream error"});
+        assert!(!successful("gemini", &errored));
+    }
     #[test]
     fn retirement_requires_definite_model_evidence() {
         assert!(definite(404, &json!({"error":{"code":"ModelDeprecated"}})));

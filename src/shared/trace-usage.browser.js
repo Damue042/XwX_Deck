@@ -12,9 +12,66 @@
   };
   const object = value => value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
   const positive = (first, mirror) => first > 0 ? first : mirror ?? first;
+  // The Viewer reads native Gemini evidence as well as canonical backend rows.
+  const gemini = (u, request) => {
+    if (!['promptTokenCount', 'candidatesTokenCount', 'thoughtsTokenCount', 'toolUsePromptTokenCount', 'cachedContentTokenCount', 'totalTokenCount'].some(key => Object.hasOwn(u, key))) {
+      return { incompleteFields: ['input', 'cacheRead', 'cacheWrite', 'output', 'total'] };
+    }
+    const invalid = [], defaults = [], derived = [];
+    const count = (key, field) => {
+      const value = u[key];
+      if (value === undefined) return undefined;
+      if (Number.isSafeInteger(value) && value >= 0) return value;
+      invalid.push(field);
+      return undefined;
+    };
+    const add = (a, b) => a !== undefined && b !== undefined ? number(a + b) : undefined;
+    const prompt = count('promptTokenCount', 'input');
+    const candidates = count('candidatesTokenCount', 'output');
+    let thoughts = count('thoughtsTokenCount', 'reasoning');
+    let toolPrompt = count('toolUsePromptTokenCount', 'toolUsePrompt');
+    let read = count('cachedContentTokenCount', 'cacheRead');
+    if (u.cachedContentTokenCount === undefined && prompt !== undefined) { read = 0; defaults.push('cacheRead'); }
+    const reportedTotal = count('totalTokenCount', 'total');
+    const rest = reportedTotal !== undefined && add(prompt, candidates) !== undefined ? number(reportedTotal - prompt - candidates) : undefined;
+    if (rest !== undefined) {
+      if (thoughts === undefined && !Object.hasOwn(u, 'thoughtsTokenCount') && toolPrompt !== undefined) {
+        thoughts = number(rest - toolPrompt); if (thoughts !== undefined) derived.push('reasoning');
+      }
+      if (toolPrompt === undefined && !Object.hasOwn(u, 'toolUsePromptTokenCount') && thoughts !== undefined) {
+        toolPrompt = number(rest - thoughts); if (toolPrompt !== undefined) derived.push('toolUsePrompt');
+      }
+      if (rest === 0 && thoughts === undefined && toolPrompt === undefined && !Object.hasOwn(u, 'thoughtsTokenCount') && !Object.hasOwn(u, 'toolUsePromptTokenCount')) {
+        thoughts = 0; toolPrompt = 0; derived.push('reasoning', 'toolUsePrompt');
+      }
+    }
+    const input = add(prompt, toolPrompt), output = add(candidates, thoughts);
+    if (prompt !== undefined && toolPrompt !== undefined && input === undefined) invalid.push('input');
+    if (candidates !== undefined && thoughts !== undefined && output === undefined) invalid.push('output');
+    const computed = add(input, output);
+    if (input !== undefined && output !== undefined && computed === undefined) invalid.push('total');
+    const minimum = [prompt, candidates, thoughts, toolPrompt].filter(v => v !== undefined).reduce((a, b) => add(a, b), 0);
+    if (minimum === undefined || reportedTotal !== undefined && (minimum > reportedTotal || computed !== undefined && computed !== reportedTotal)) invalid.push('total');
+    if (read !== undefined && prompt !== undefined && read > prompt) invalid.push('cacheRead');
+    const uncached = invalid.includes('cacheRead') || input === undefined || read === undefined ? undefined : number(input - read);
+    const total = Object.hasOwn(u, 'totalTokenCount') ? reportedTotal : computed;
+    if (!Object.hasOwn(u, 'totalTokenCount') && total !== undefined) derived.push('total');
+    const explicit = request?.cachedContent !== undefined && request.cachedContent !== null;
+    const missing = explicit ? ['cacheWrite'] : [];
+    if (!explicit) defaults.push('cacheWrite');
+    for (const [field, value] of [['input', uncached], ['cacheRead', read], ['output', output], ['reasoning', thoughts], ['toolUsePrompt', toolPrompt], ['total', total]]) {
+      if (value === undefined) missing.push(field);
+    }
+    return { inputTokens: input, inputUncachedTokens: uncached, inputTotalTokens: input, outputTokens: output,
+      cacheReadTokens: read, cacheCreationTokens: explicit ? undefined : 0, reasoningTokens: thoughts,
+      toolUsePromptTokens: toolPrompt, totalTokens: total, inputIncludesCache: true, incompleteFields: missing,
+      invalidFields: invalid.length ? [...new Set(invalid)].sort() : undefined,
+      optionalDefaults: defaults.length ? defaults : undefined, derivedFields: derived.length ? derived : undefined };
+  };
   return function normalize(raw, protocol, inclusiveOverride, request) {
     const u = object(raw);
     if (!u) return undefined;
+    if (protocol === 'gemini') return gemini(object(u.usageMetadata) || u, request);
     const details = object(u.prompt_tokens_details) || object(u.input_tokens_details) || object(u.input_token_details) || {};
     const outputDetails = object(u.completion_tokens_details) || object(u.output_tokens_details) || object(u.output_token_details) || {};
     const creation = object(u.cache_creation) || {};

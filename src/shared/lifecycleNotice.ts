@@ -57,14 +57,14 @@ export function lifecycleFailure(error: unknown, operation: string): LifecycleNo
   } else if (/ChatGPT config\.toml 格式错误|ChatGPT.*TOML.*(?:错误|解析)/i.test(reason)) {
     description = 'ChatGPT 配置格式错误。修复会先备份原文件，再按模型页已保存的选择重建最小可用配置。';
     action = 'repair-codex-config';
-  } else if (/客户端配置恢复未完成/.test(reason)) {
+  } else if (/客户端配置恢复未完成|Trace 已停止，部分直连恢复未完成/.test(reason)) {
     description = 'Trace 已停止，但客户端直连配置还没有全部恢复。原文件未删除；再次点“恢复直连”会重试，正在使用本地代理的客户端请随后重新打开。';
     action = 'stop-trace';
   } else if (/索引|index\.json|trace index/i.test(reason)) {
     description = 'Trace 记录索引无法读取，记录可能未开启。请保留 Trace 数据并联系维护者修复索引；不要清空记录或完全重置。';
   } else if (/ENOSPC|磁盘.*(?:空间|已满)/i.test(reason)) {
     description = '磁盘空间不足，配置或记录可能未能保存。请释放数据目录所在磁盘的空间，再重试。';
-  } else if (/EACCES|EPERM|EBUSY|权限|写入失败|配置写入|无法写入/i.test(reason)) {
+  } else if (/EACCES|EPERM|EBUSY|permission denied|access.*denied|拒绝访问|权限|写入失败|配置写入|无法写入/i.test(reason)) {
     description = '文件无法写入，配置可能尚未更新。请检查文件权限或占用，关闭正在修改配置的软件后重试；仍失败时查看运行日志。';
   } else if (/外部.*修改|其他软件修改|配置仍指向|恢复冲突|配置.*(?:恢复|还原).*失败|配置文件已被外部删除/i.test(reason)) {
     description = /其他软件修改|写入前被.*修改/i.test(reason)
@@ -73,14 +73,14 @@ export function lifecycleFailure(error: unknown, operation: string): LifecycleNo
     action = /ChatGPT.*(?:其他软件修改|写入前被.*修改)/i.test(reason) ? 'repair-codex-config'
       : /其他软件修改|写入前被.*修改/i.test(reason) ? 'repair' : 'models';
   } else if (/token_expired|authentication token is expired|provided authentication token is expired/i.test(reason)) {
-    description = 'ChatGPT / Codex 的官方登录令牌已过期。请在对应客户端重新登录后再发送请求；登录过期只影响上游认证，不应阻止停止 Trace 或退出 XwX Deck。';
+    description = 'ChatGPT 的官方登录令牌已过期。请在对应客户端重新登录后再发送请求；登录过期只影响上游认证，不应阻止停止 Trace 或退出 XwX Deck。';
   } else if (/401|403|认证|鉴权|密钥.*(?:无效|缺少)|缺少.*密钥/i.test(reason)) {
     description = '服务拒绝认证或连接信息不完整。官方服务请检查登录状态；第三方服务请检查地址、密钥和访问权限，再重试。';
     action = 'models';
   } else if (/429|rate.?limit|限流|额度不足/i.test(reason)) {
     description = '服务限制了请求或可用额度。请稍后重试，并到对应服务商检查额度与限制；重启 Trace 通常无法解决。';
   } else if (/Gateway.*(?:请求仍在传输|等待工具调用)|等待.*请求.*升级/i.test(reason)) {
-    description = '这是旧版 Gateway 的阻塞式切换提示。当前版本的服务切换不会等待正在生成的回复；若升级后仍看到此提示，请重新打开 Deck 并查看运行日志。';
+    description = '当前版本的服务切换不会等待正在生成的回复；若仍看到此提示，请重新打开 Deck 并查看运行日志。';
   } else if (/Gateway.*(?:后台版本切换|升级尚未完成)/i.test(reason)) {
     description = '后台组件正在完成版本切换，当前服务没有改变。应用会自动重试；稍候再切换，若持续出现请打开运行日志。';
   } else if (/状态不确定|cannot confirm|uncertain|控制.*(?:失败|超时|不可用)|control.*(?:failed|timeout|timed out)/i.test(reason)) {
@@ -96,8 +96,8 @@ export function lifecycleFailure(error: unknown, operation: string): LifecycleNo
   } else {
     const safeReason = userErrorMessage(reason, '').replace(/[。；;，,\s]+$/u, '');
     description = safeReason
-      ? `操作未完成：${safeReason}。请按提示检查后重试；完整技术信息已写入运行日志。`
-      : '操作未完成，但返回的信息不足以安全展示具体原因。请查看“诊断与修复”中的运行日志；不要仅凭此提示清空数据。';
+      ? `${safeReason}。请检查后重试，详情见运行日志。`
+      : '操作未完成，请打开“诊断与修复”查看运行日志；不要仅凭此提示清空数据。';
   }
   // Preserve concrete, localized backend reasons (for example HTTP 502 or a
   // restoration conflict) when they already explain how to proceed.
@@ -108,7 +108,7 @@ export function lifecycleFailure(error: unknown, operation: string): LifecycleNo
   } else if (/原配置未更改|已保留原.*配置|配置未切换到本地代理/.test(reason)) {
     description += ' 本次检查保留了原客户端配置。';
   }
-  const recoveryOnly = /客户端配置恢复未完成/.test(reason);
+  const recoveryOnly = /客户端配置恢复未完成|Trace 已停止，部分直连恢复未完成/.test(reason);
   const stopping = /关闭未完成|恢复直连未完成|重试恢复直连|本次关闭.*取消/.test(reason)
     && action !== 'repair-settings' && action !== 'repair-codex-config';
   if (recoveryOnly) action = 'stop-trace';
@@ -133,17 +133,17 @@ export function claudeDesktopRestartNote(hint: ClaudeDesktopRestartHint | undefi
     : hint === 'local' ? '重启 Claude Desktop 后才会记录它的对话。' : '';
 }
 
-export const CODEX_CATALOG_RESTART_NOTE = 'ChatGPT / Codex 的模型目录已更新。请等待当前回答结束，完全退出并重新打开客户端，再继续原会话。';
+export const CODEX_CATALOG_RESTART_NOTE = 'ChatGPT 的模型目录已更新。请等待当前回答结束，完全退出并重新打开客户端，再继续原会话。';
 
 export function traceStartedNotice(claudeDesktopRestart?: ClaudeDesktopRestartHint, codexCatalogChanged = false): LifecycleNotice {
   const description = [
     codexCatalogChanged ? CODEX_CATALOG_RESTART_NOTE : '',
     claudeDesktopRestart === 'local' ? claudeDesktopRestartNote('local') : ''
-  ].filter(Boolean).join('');
+  ].filter(Boolean).join('\n');
   return {
     message: 'Trace 已开启',
     type: description ? 'info' : 'success',
-    description: description || '客户端可能仍在使用旧连接。先发送一条新消息；若未出现在 Trace 中或对话无法继续，再完全退出并重新打开相应客户端。'
+    description: description || '先发送一条新消息；若未出现在 Trace 中或对话无法继续，请完全退出并重新打开客户端。'
   };
 }
 
@@ -156,12 +156,12 @@ export function traceStoppedNotice(
   const restart = !forwarding && claudeDesktopRestart === 'direct';
   const requiresTrace = !forwarding && connectionNotice?.action === 'start-trace';
   const description = [
-    requiresTrace ? '当前模型需重新开启 Trace 才能使用。' : '',
+    requiresTrace ? '模型选择和登录设置已保留。重新开启 Trace 后可继续使用。' : '',
     !forwarding && codexCatalogChanged ? CODEX_CATALOG_RESTART_NOTE : '',
     restart ? claudeDesktopRestartNote('direct') : ''
-  ].filter(Boolean).join('');
+  ].filter(Boolean).join('\n');
   return {
-    message: forwarding ? 'Trace 关闭未完成' : 'Trace 已关闭',
+    message: forwarding ? 'Trace 关闭未完成' : requiresTrace ? 'Trace 已关闭，当前第三方模型暂不可用' : 'Trace 已关闭',
     description: forwarding
       ? '后台仍在运行。请检查恢复结果后重试关闭。'
       : description || undefined,

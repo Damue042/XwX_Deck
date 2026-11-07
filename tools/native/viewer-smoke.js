@@ -25,13 +25,14 @@
   const fixtureUsage={version:2,input:20,inputTotal:100,inputTotalComplete:true,output:5,cacheRead:60,cacheCreation:20,total:105,invalidFields:['cacheWriteTtl']};
   const partial=estimateCostBreakdown(fixtureUsage,fixturePrice);
   check('native Viewer retains known input output and cache-read charges with invalid TTL',!partial.complete&&Math.abs(partial.cost-.000036)<1e-12);
-  PRICE_RULES.unshift(fixturePrice);
+  const fixtureRules=livePriceRules||PRICE_RULES;
+  fixtureRules.unshift(fixturePrice);
   const matrix=document.createElement('section');
   try {
     matrix.innerHTML=renderTokenMatrix([{usageByModel:{'native-partial-fixture':fixtureUsage}}]);document.body.append(matrix);
     const cells=matrix.querySelectorAll('tbody td');
     check('native Viewer marks invalid usage separately and keeps a normal positive tiny known amount',cells[1].textContent==='20'&&cells[2].textContent==='60'&&cells[3].textContent==='20'&&cells[4].textContent==='5'&&cells[5].textContent==='105'&&cells[6].textContent==='$0.000036'&&cells[6].getBoundingClientRect().height>0&&matrix.querySelector('tfoot td:last-child').textContent==='$0.000036');
-  } finally {matrix.remove();PRICE_RULES.splice(PRICE_RULES.indexOf(fixturePrice),1);}
+  } finally {matrix.remove();fixtureRules.splice(fixtureRules.indexOf(fixturePrice),1);}
   check('dashboard header, columns and table rows have no dividers',getComputedStyle(document.querySelector('.top')).borderBottomWidth==='0px'&&getComputedStyle(document.querySelector('.rail')).borderRightWidth==='0px'&&[...document.querySelectorAll('.dash-table th,.dash-table td')].every(element=>getComputedStyle(element).borderBottomWidth==='0px'));
   const idleRow=document.querySelector('.dash-table tbody tr');
   const blankContext=new MouseEvent('contextmenu',{bubbles:true,cancelable:true});document.querySelector('.dash-hero').dispatchEvent(blankContext);
@@ -102,6 +103,31 @@
     compactFixture.innerHTML = renderMessages(getMessages(compactTrace)) + railRowHtml(compactTrace,false); document.body.append(compactFixture);
     check('native WebKit decodes native compact summaries and shows the compact request label',compactFixture.innerText.includes('native compact summary') && compactFixture.innerText.includes('上下文压缩') && !compactFixture.innerText.includes('xwxc1:'));
   } finally { compactFixture.remove(); }
+
+  const readingFixtureState=state,readingFixtureSections={...sectionState};
+  try {
+    const input=Array.from({length:180},(_,i)=>({role:i%2?'assistant':'user',content:'Scroll message '+i+'\n'+('Local reading line with **bold** and `code`.\n'.repeat(40))}));
+    input.push({role:'assistant',content:'Long final message\n'+('Long reading line with **bold** and `code`.\n'.repeat(3000))});
+    const trace={id:'native-scroll-reading',sessionId:'native-scroll-reading',source:'codex-cli',startedAt:'2026-10-16T00:00:00Z',request:{method:'POST',body:{input,tools:[{type:'function',name:'lookup',parameters:{type:'object',properties:{query:{type:'string'}}}}]}},response:{statusCode:200}};
+    for(const key of ['messages','tools','system']) delete sectionState[key];
+    applyState({sessions:[{id:trace.sessionId,source:trace.source,traceCount:1,startedAt:trace.startedAt}],sessionTraces:{[trace.sessionId]:[trace]},traces:[]});gotoSession(trace.sessionId);
+    const root=document.querySelector('#detail');
+    check('native reading initially collapses only outer Messages Tools and System groups',['messages','tools','system'].every(key=>root.querySelector('[data-sec="'+key+'"] .sec-h').getAttribute('aria-expanded')==='false')&&!root.querySelector('.msg'));
+    root.querySelector('[data-sec="tools"] .sec-h').click();
+    check('native tool declarations expose their contents without another opening action',root.querySelector('.tool-block.open .tool-body').textContent.includes('query'));
+    root.querySelector('[data-sec="messages"] .sec-h').click();
+    const initialCount=root.querySelectorAll('.msg').length;
+    check('native long reading starts at the first message with a bounded initial batch',initialCount>0&&initialCount<input.length&&root.querySelector('.msg').textContent.includes('Scroll message 0')&&!root.querySelector('.message-history,.message-history-root'));
+    for(let batch=0;root.querySelector('.scroll-detail-next')&&batch<100;batch++){
+      const next=root.querySelector('.scroll-detail-next'),container=next.parentElement,count=container.dataset.scrollCount;
+      next.scrollIntoView({block:'center',behavior:'instant'});
+      await wait(()=>!next.isConnected||container.dataset.scrollCount!==count,'native scroll appends the next reading batch');
+    }
+    check('native WebKit scrolling reveals every message and every long-text line in source order',!root.querySelector('.scroll-detail-next')&&root.querySelectorAll('.msg').length===input.length&&[...root.querySelectorAll('.msg')].slice(0,180).every((node,i)=>node.querySelector('.md-p').textContent==='Scroll message '+i)&&root.querySelectorAll('.msg:last-child .md-p').length===3001);
+  } finally {
+    for(const key of Object.keys(sectionState)) delete sectionState[key];Object.assign(sectionState,readingFixtureSections);
+    state=readingFixtureState;
+  }
 
   report={passed:environmentBlocks.length===0,checks,environmentBlocks,userAgent:navigator.userAgent};
  }catch(error){report={...report,passed:false,checks,error:String(error)};}

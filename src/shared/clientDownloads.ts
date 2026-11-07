@@ -44,7 +44,7 @@ export function clientDownloadLabel(client: typeof CLIENT_DOWNLOADS[number]): st
 
 /** Product names for the directory; version names belong in download details. */
 export function clientCatalogLabel(client: typeof CLIENT_DOWNLOADS[number]): string {
-  return client.id === 'codex' ? 'ChatGPT / Codex' : client.label;
+  return client.label;
 }
 
 /** Short product names in Trace navigation; configuration pages keep full names. */

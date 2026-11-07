@@ -23,13 +23,18 @@ impl Pilot {
     }
 
     pub(super) fn set_service_switching(&mut self, input: &Value) -> Result<Value> {
-        self.check_settings_source()?;
         let client = text(input, "client");
         if !["codex", "claude"].contains(&client) {
             return Err("无效客户端".into());
         }
         let policy: Policy = serde_json::from_value(input["policy"].clone()).map_err(err)?;
-        let mut policies = self.service_switching_snapshot()?;
+        let mut policies = self
+            .settings
+            .other
+            .get("serviceSwitching")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or(json!({}));
         let mut unique = HashSet::new();
         for id in &policy.provider_ids {
             let saved = policies[client]["providerIds"]
@@ -42,14 +47,10 @@ impl Pilot {
             }
         }
         policies[client] = json!(policy);
-        let previous = self.settings.clone();
         self.settings
             .other
             .insert("serviceSwitching".into(), policies.clone());
-        if let Err(error) = self.persist() {
-            self.settings = previous;
-            return Err(error);
-        }
+        self.persist()?;
         if let Some(gateway) = &self.gateway {
             gateway
                 .routes
@@ -62,7 +63,6 @@ impl Pilot {
     }
 
     pub(super) async fn update_provider_client_model(&mut self, input: &Value) -> Result<Value> {
-        self.check_settings_source()?;
         let client = text(input, "client");
         if !["codex", "claude"].contains(&client) {
             return Err("无效客户端".into());
@@ -71,7 +71,6 @@ impl Pilot {
         if model.is_empty() {
             return Err("请选择模型".into());
         }
-        let previous = self.settings.clone();
         let provider = self
             .settings
             .connections
@@ -87,10 +86,7 @@ impl Pilot {
             }
             provider.claude_models[role] = json!(model);
         }
-        if let Err(error) = self.persist() {
-            self.settings = previous;
-            return Err(error);
-        }
+        self.persist()?;
         if self.settings.selected[client].as_str() == Some(text(input, "providerId")) {
             if client == "codex" {
                 self.write_direct(false)?;

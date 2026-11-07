@@ -38,7 +38,172 @@ fn positive(primary: Option<u64>, mirror: Option<u64>) -> Option<u64> {
 pub(super) fn normalize(value: &Value, wire: &str) -> Value {
     normalize_for_request(value, wire, &Value::Null)
 }
+fn gemini(value: &Value, request: &Value) -> Value {
+    // Gemini's total is prompt + tool-use prompt + candidates + thoughts.
+    // Prompt already includes cached tokens; thoughts are part of billed output.
+    // Stored evidence wraps the same native object as `usage`.
+    let raw = if value["usageMetadata"].is_object() {
+        &value["usageMetadata"]
+    } else {
+        &value["usage"]
+    };
+    if ![
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "thoughtsTokenCount",
+        "toolUsePromptTokenCount",
+        "cachedContentTokenCount",
+        "totalTokenCount",
+    ]
+    .iter()
+    .any(|key| raw.get(*key).is_some())
+    {
+        // No usage was received (for example, failure before HTTP headers).
+        // A free implicit cache write is not evidence of a known zero charge.
+        return json!({"incompleteFields":["input","cacheRead","cacheWrite","output","total"]});
+    }
+    let mut invalid = vec![];
+    let mut counter = |key: &str, field: &'static str| {
+        let supplied = raw.get(key);
+        let count = supplied
+            .and_then(Value::as_u64)
+            .filter(|n| *n <= 9_007_199_254_740_991);
+        if supplied.is_some() && count.is_none() {
+            invalid.push(field);
+        }
+        count
+    };
+    let prompt = counter("promptTokenCount", "input");
+    let candidates = counter("candidatesTokenCount", "output");
+    let mut thoughts = counter("thoughtsTokenCount", "reasoning");
+    let mut tool_prompt = counter("toolUsePromptTokenCount", "toolUsePrompt");
+    let mut defaults = vec![];
+    // The field is omitted when no cached prefix was used.
+    let read = if raw.get("cachedContentTokenCount").is_none() && prompt.is_some() {
+        defaults.push("cacheRead");
+        Some(0)
+    } else {
+        counter("cachedContentTokenCount", "cacheRead")
+    };
+    let explicit_total = counter("totalTokenCount", "total");
+    let mut derived = vec![];
+    // Missing counters are unknown. Derive only a unique nonnegative solution,
+    // never replace a present invalid/null counter or assume thinking is free.
+    if let Some(rest) = prompt
+        .zip(candidates)
+        .and_then(|(p, c)| add(p, c))
+        .zip(explicit_total)
+        .and_then(|(base, total)| total.checked_sub(base))
+    {
+        if thoughts.is_none() && raw.get("thoughtsTokenCount").is_none() {
+            if let Some(count) = tool_prompt.and_then(|t| rest.checked_sub(t)) {
+                thoughts = Some(count);
+                derived.push("reasoning");
+            }
+        }
+        if tool_prompt.is_none() && raw.get("toolUsePromptTokenCount").is_none() {
+            if let Some(count) = thoughts.and_then(|t| rest.checked_sub(t)) {
+                tool_prompt = Some(count);
+                derived.push("toolUsePrompt");
+            }
+        }
+        if rest == 0
+            && thoughts.is_none()
+            && tool_prompt.is_none()
+            && raw.get("thoughtsTokenCount").is_none()
+            && raw.get("toolUsePromptTokenCount").is_none()
+        {
+            thoughts = Some(0);
+            tool_prompt = Some(0);
+            derived.extend(["reasoning", "toolUsePrompt"]);
+        }
+    }
+    let input = prompt.zip(tool_prompt).and_then(|(p, t)| add(p, t));
+    let output = candidates.zip(thoughts).and_then(|(c, t)| add(c, t));
+    if prompt.zip(tool_prompt).is_some() && input.is_none() {
+        invalid.push("input");
+    }
+    if candidates.zip(thoughts).is_some() && output.is_none() {
+        invalid.push("output");
+    }
+    let computed_total = input.zip(output).and_then(|(i, o)| add(i, o));
+    if input.zip(output).is_some() && computed_total.is_none() {
+        invalid.push("total");
+    }
+    let minimum_total = [prompt, candidates, thoughts, tool_prompt]
+        .into_iter()
+        .flatten()
+        .try_fold(0, add);
+    if explicit_total
+        .zip(computed_total)
+        .is_some_and(|(a, b)| a != b)
+        || minimum_total.is_none()
+        || minimum_total
+            .zip(explicit_total)
+            .is_some_and(|(minimum, total)| minimum > total)
+    {
+        invalid.push("total");
+    }
+    if read.zip(prompt).is_some_and(|(cache, p)| cache > p) {
+        invalid.push("cacheRead");
+    }
+    let uncached = input.zip(read).and_then(|(i, r)| {
+        if read.zip(prompt).is_some_and(|(cache, p)| cache > p) {
+            None
+        } else {
+            i.checked_sub(r)
+        }
+    });
+    let total = if raw.get("totalTokenCount").is_some() {
+        explicit_total
+    } else {
+        if computed_total.is_some() {
+            derived.push("total");
+        }
+        computed_total
+    };
+    // generateContent never writes cache tokens: implicit caching is free and
+    // explicit caches are created by cachedContents. Only a request that names
+    // an explicit cache keeps storage cost unknown.
+    let explicit_cache = request.get("cachedContent").is_some_and(|v| !v.is_null());
+    let mut missing = if explicit_cache {
+        vec!["cacheWrite"]
+    } else {
+        vec![]
+    };
+    for (field, known) in [
+        ("input", uncached.is_some()),
+        ("cacheRead", read.is_some()),
+        ("output", output.is_some()),
+        ("reasoning", thoughts.is_some()),
+        ("toolUsePrompt", tool_prompt.is_some()),
+        ("total", total.is_some()),
+    ] {
+        if !known {
+            missing.push(field);
+        }
+    }
+    invalid.sort_unstable();
+    invalid.dedup();
+    let mut normalized = json!({"inputTokens":input,"inputUncachedTokens":uncached,"inputTotalTokens":input,"outputTokens":output,"cacheReadTokens":read,"cacheCreationTokens":if explicit_cache { Value::Null } else { json!(0) },"cacheCreation5mTokens":null,"cacheCreation1hTokens":null,"reasoningTokens":thoughts,"toolUsePromptTokens":tool_prompt,"totalTokens":total,"inputIncludesCache":true,"incompleteFields":missing});
+    if !explicit_cache {
+        defaults.push("cacheWrite");
+    }
+    if !defaults.is_empty() {
+        normalized["optionalDefaults"] = json!(defaults);
+    }
+    if !invalid.is_empty() {
+        normalized["invalidFields"] = json!(invalid);
+    }
+    if !derived.is_empty() {
+        normalized["derivedFields"] = json!(derived);
+    }
+    normalized
+}
 pub(super) fn normalize_for_request(value: &Value, wire: &str, request: &Value) -> Value {
+    if wire == "gemini" {
+        return gemini(value, request);
+    }
     let u = &value["usage"];
     if !u.is_object() {
         return json!({"incompleteFields":["input","cacheRead","cacheWrite","output","total"]});
@@ -340,6 +505,119 @@ pub(super) fn normalize_for_request(value: &Value, wire: &str, request: &Value) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gemini_usage_keeps_cache_and_thoughts_distinct_without_double_counting() {
+        let value = json!({"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":40,"candidatesTokenCount":20,"thoughtsTokenCount":10,"toolUsePromptTokenCount":5,"totalTokenCount":135}});
+        let got = normalize(&value, "gemini");
+        for (key, n) in [
+            ("inputTokens", 105),
+            ("inputTotalTokens", 105),
+            ("inputUncachedTokens", 65),
+            ("outputTokens", 30),
+            ("reasoningTokens", 10),
+            ("cacheReadTokens", 40),
+            ("toolUsePromptTokens", 5),
+            ("totalTokens", 135),
+        ] {
+            assert_eq!(got[key], json!(n), "{key}");
+        }
+        assert_eq!(got["incompleteFields"], json!([]));
+        assert_eq!(got["cacheCreationTokens"], 0);
+        assert_eq!(got["optionalDefaults"], json!(["cacheWrite"]));
+        assert!(got["invalidFields"].is_null());
+        let explicit = normalize_for_request(
+            &value,
+            "gemini",
+            &json!({"cachedContent":"cachedContents/fixture"}),
+        );
+        assert_eq!(explicit["incompleteFields"], json!(["cacheWrite"]));
+        assert!(explicit["cacheCreationTokens"].is_null());
+        let stored = normalize(
+            &json!({"usage":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}),
+            "gemini",
+        );
+        assert_eq!(stored["cacheReadTokens"], 0);
+        assert_eq!(stored["inputUncachedTokens"], 10);
+        assert_eq!(
+            stored["optionalDefaults"],
+            json!(["cacheRead", "cacheWrite"])
+        );
+    }
+    #[test]
+    fn gemini_missing_counters_are_derived_only_when_uniquely_determined() {
+        let got = normalize(
+            &json!({"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":0,"candidatesTokenCount":20,"thoughtsTokenCount":10,"totalTokenCount":130}}),
+            "gemini",
+        );
+        assert_eq!(got["toolUsePromptTokens"], 0);
+        assert_eq!(got["outputTokens"], 30);
+        assert_eq!(got["derivedFields"], json!(["toolUsePrompt"]));
+        let got = normalize(
+            &json!({"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":0,"candidatesTokenCount":20,"totalTokenCount":130}}),
+            "gemini",
+        );
+        assert!(got["toolUsePromptTokens"].is_null());
+        assert!(got["reasoningTokens"].is_null());
+        assert!(got["outputTokens"].is_null());
+        assert_eq!(got["totalTokens"], 130);
+        let got = normalize(
+            &json!({"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":0,"candidatesTokenCount":20,"totalTokenCount":120}}),
+            "gemini",
+        );
+        assert_eq!(got["reasoningTokens"], 0);
+        assert_eq!(got["toolUsePromptTokens"], 0);
+        assert_eq!(got["outputTokens"], 20);
+        let got = normalize(
+            &json!({"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":0,"candidatesTokenCount":20,"thoughtsTokenCount":10,"toolUsePromptTokenCount":5}}),
+            "gemini",
+        );
+        assert_eq!(got["totalTokens"], 135);
+        assert_eq!(got["derivedFields"], json!(["total"]));
+    }
+    #[test]
+    fn gemini_invalid_or_inconsistent_usage_cannot_be_replaced_with_zero() {
+        let raw = json!({"promptTokenCount":100,"cachedContentTokenCount":0,"candidatesTokenCount":20,"thoughtsTokenCount":10,"toolUsePromptTokenCount":0,"totalTokenCount":130});
+        for bad in [
+            json!(null),
+            json!(-1),
+            json!(1.5),
+            json!("10"),
+            json!(9007199254740992u64),
+        ] {
+            let mut value = raw.clone();
+            value["thoughtsTokenCount"] = bad;
+            let got = normalize(&json!({"usageMetadata":value}), "gemini");
+            assert!(got["reasoningTokens"].is_null());
+            assert!(got["outputTokens"].is_null());
+            assert!(got["invalidFields"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("reasoning")));
+        }
+        let mut wrong = raw.clone();
+        wrong["totalTokenCount"] = json!(1);
+        assert!(
+            normalize(&json!({"usageMetadata":wrong}), "gemini")["invalidFields"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("total"))
+        );
+        let mut wrong = raw;
+        wrong["cachedContentTokenCount"] = json!(101);
+        let got = normalize(&json!({"usageMetadata":wrong}), "gemini");
+        assert!(got["inputUncachedTokens"].is_null());
+        assert!(got["invalidFields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("cacheRead")));
+        let got = normalize(
+            &json!({"usage":{"input_tokens":1,"output_tokens":1}}),
+            "gemini",
+        );
+        assert!(got["inputTokens"].is_null());
+        assert!(got["outputTokens"].is_null());
+        assert!(got["totalTokens"].is_null());
+    }
     #[test]
     fn shared_usage_corpus() {
         let cases: Vec<Value> = serde_json::from_str(include_str!(

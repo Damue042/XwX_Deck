@@ -112,24 +112,32 @@ export function ChatgptAccounts({ visible, snapshot, setSnapshot, busy, begin, c
   };
 
   if (resetAccount) return <>
-    <Button variant="ghost" size="sm" type="button" className="provider-text-action reset-back" disabled={resetBusy} onClick={() => { setResetAccount(null); setError(''); }}><ArrowLeft size={15} />{t('返回账号')}</Button>
-    <div className="configuration-detail-heading"><h3>{t(confirmCredit ? '确认使用重置卡' : '使用重置卡')}</h3></div>
-    <div className="reset-identity"><strong title={resetAccount.label}>{resetAccount.label}</strong>{resetAccount.email && resetAccount.email !== resetAccount.label && <span title={resetAccount.email}>{resetAccount.email}</span>}</div>
-    {confirmCredit && chosen ? <>
-      <div className="reset-summary"><strong>{chosen.expiresAt ? t('{0} 失效', resetDate(chosen.expiresAt)) : t('未提供失效时间')}</strong><span>{chosen.title || t('额度重置卡')}</span></div>
-      <div className="reset-actions"><Button variant="outline" type="button" disabled={resetBusy} onClick={() => setConfirmCredit(false)}>{t('重新选择')}</Button><Button variant="outline" type="button" disabled={resetBusy} onClick={() => void consume()}>{t(resetBusy ? '正在使用…' : '确认使用')}</Button></div>
-    </> : <>
-      <p className="reset-label">{t(resetBusy ? '正在读取重置卡…' : credits.length ? '选择重置卡' : '暂无可用重置卡')}</p>
-      <div className="reset-cards" role="radiogroup" aria-label={t('选择重置卡')}>{credits.map(credit => <label className="reset-card" key={credit.id}><input type="radio" name="chatgpt-reset-credit" checked={creditId === credit.id} disabled={resetBusy} onChange={() => { setCreditId(credit.id); redemption.current = null; }} /><span><strong>{credit.expiresAt ? t('{0} 失效', resetDate(credit.expiresAt)) : t('未提供失效时间')}</strong><small>{credit.title || t('额度重置卡')}</small></span></label>)}</div>
-      <div className="reset-actions"><Button variant="outline" type="button" disabled={resetBusy} onClick={() => void openCredits(resetAccount)}>{t('重试读取')}</Button><Button variant="outline" type="button" disabled={!chosen || resetBusy} onClick={() => setConfirmCredit(true)}>{t('继续')}</Button></div>
-    </>}
-    {error && <p className="provider-field-error" role="alert">{error}</p>}
+    <div className="subscription-detail-content">
+      <Button variant="ghost" size="sm" type="button" className="provider-text-action reset-back" disabled={resetBusy} onClick={() => { setResetAccount(null); setError(''); }}><ArrowLeft size={15} />{t('返回账号')}</Button>
+      <div className="configuration-detail-heading"><h3>{t(confirmCredit ? '确认使用重置卡' : '使用重置卡')}</h3></div>
+      <div className="reset-identity"><strong title={resetAccount.label}>{resetAccount.label}</strong>{resetAccount.email && resetAccount.email !== resetAccount.label && <span title={resetAccount.email}>{resetAccount.email}</span>}</div>
+      {confirmCredit && chosen ? (
+        <div className="reset-summary"><strong>{chosen.expiresAt ? t('{0} 失效', resetDate(chosen.expiresAt)) : t('未提供失效时间')}</strong></div>
+      ) : <>
+        {(resetBusy || !credits.length) && <p className="reset-label">{t(resetBusy ? '正在读取重置卡…' : '暂无可用重置卡')}</p>}
+        <div className="reset-cards" role="radiogroup" aria-label={t('选择重置卡')}>{credits.map(credit => <label className="reset-card" key={credit.id}><input type="radio" name="chatgpt-reset-credit" checked={creditId === credit.id} disabled={resetBusy} onChange={() => { setCreditId(credit.id); redemption.current = null; }} /><strong>{credit.expiresAt ? t('{0} 失效', resetDate(credit.expiresAt)) : t('未提供失效时间')}</strong></label>)}</div>
+      </>}
+      {error && <p className="provider-field-error" role="alert">{error}</p>}
+    </div>
+    <div className="prov-save-bar reset-actions">
+      {confirmCredit && chosen ? <>
+        <Button variant="outline" type="button" disabled={resetBusy} onClick={() => setConfirmCredit(false)}>{t('重新选择')}</Button>
+        <Button variant="default" type="button" disabled={resetBusy} onClick={() => void consume()}>{t(resetBusy ? '正在使用…' : '确认使用')}</Button>
+      </> : (
+        <Button variant="default" type="button" disabled={!chosen || resetBusy} onClick={() => setConfirmCredit(true)}>{t('重置')}</Button>
+      )}
+    </div>
   </>;
   return <>
     <div className="subscription-detail-content">
     <div className="configuration-detail-heading"><h3><ProviderIcon kind="chatgpt" />ChatGPT</h3>{tab === 'official' && officialIds && <RefreshButton className="provider-menu-trigger" label={t('刷新额度')} busy={refreshing} onClick={() => void refresh()} />}</div>
     <Tabs value={tab} onValueChange={value => { setTab(value as 'official' | 'api'); setError(''); }}>
-      <TabsList aria-label={t('授权方式')}><TabsTab value="official">{t('官方账号登录')}</TabsTab><TabsTab value="api">{t('API 授权')}</TabsTab></TabsList>
+      <TabsList aria-label={t('授权方式')}><TabsTab value="official"><span>{t('官方账号登录')}</span></TabsTab><TabsTab value="api"><span>{t('API 授权')}</span></TabsTab></TabsList>
       {accounts.length > 0 && <AccountRoutingControls policy={policy} accounts={ordered} disabled={!bridge.api.setSubscriptionRouting} quotaSupported={tab === 'official'} onChange={save} />}
       {policies.errors[group] && <p className="provider-field-error" role="status">{policies.errors[group]} <Button variant="ghost" size="sm" type="button" className="provider-text-action" onClick={() => policies.retry(group)}>{t('重试保存')}</Button></p>}
       {(['official', 'api'] as const).map(kind => <TabsPanel value={kind} key={kind}>

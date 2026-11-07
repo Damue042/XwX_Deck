@@ -326,7 +326,15 @@ pub(super) fn needs_ark_cost_repair(point: &Value) -> bool {
         && rule["referenceOnly"] == true
         && rule["cacheWrite"].as_f64().is_none()
         && rule["cacheWritePolicy"] != "input";
-    point["version"] == 1 && (legacy_official || omitted_standard_policy)
+    // Apply documented input-rate semantics without repricing frozen requests.
+    // This also repairs MiniMax M3 snapshots captured before its policy was known.
+    let omitted_owner_policy =
+        super::model_metadata::normalize_cached_price(rule.clone())["cacheWritePolicy"] == "input"
+            && rule["source"] == "models.dev"
+            && rule["referenceOnly"] == true
+            && rule["cacheWrite"].as_f64().is_none()
+            && rule["cacheWritePolicy"] != "input";
+    point["version"] == 1 && (legacy_official || omitted_standard_policy || omitted_owner_policy)
 }
 
 fn cost_gap_reasons(point: &Value, usage: &Value) -> Vec<&'static str> {
@@ -369,7 +377,9 @@ pub(super) fn repaired_cost_point(prices: &[Value], record: &Value) -> Value {
         let mut rule = point["priceRule"].clone();
         rule["cacheWritePolicy"] = json!("input");
         rule["cacheWritePolicySource"] = json!("official");
-        rule["cacheStorageScope"] = json!("explicit");
+        if rule["providerId"] == "volcengine" || rule["providerId"] == "bytedance-seed" {
+            rule["cacheStorageScope"] = json!("explicit");
+        }
         let mut corrected = billing_record(record);
         corrected["referencePrice"] = rule.clone();
         corrected["referencePriceVersion"] = json!(1);
@@ -560,6 +570,32 @@ mod tests {
     }
     #[test]
     fn ark_token_charges_do_not_require_a_cache_write_counter() {
+        // Matches captured native Gemini usage: implicit cache read, no write counter.
+        let gemini = crate::core::trace_usage::normalize(
+            &json!({"usageMetadata":{"promptTokenCount":356387,"cachedContentTokenCount":343100,"candidatesTokenCount":130,"thoughtsTokenCount":111,"totalTokenCount":356628}}),
+            "gemini",
+        );
+        let gemini_rule = json!({"tokens":["gemini-4-argon"],"match":"exact","modelId":"gemini-4-argon","providerId":"google","source":"models.dev","referenceOnly":true,"input":2,"output":10,"cacheRead":0.1,"cacheWritePolicy":"storage","cacheWritePolicySource":"official"});
+        let point = usage_cost_point(
+            std::slice::from_ref(&gemini_rule),
+            &json!({"request":{"model":"gemini-4-argon","body":{}},"startedAtMs":1,"usage":gemini}),
+        );
+        assert_eq!(point["costComplete"], true);
+        assert!((point["costUsd"].as_f64().unwrap() - 0.063294).abs() < 1e-9);
+        // Long-context tier: Google prices the whole request at the higher band
+        // once the prompt (cached included) exceeds 200K.
+        let long = crate::core::trace_usage::normalize(
+            &json!({"usageMetadata":{"promptTokenCount":250000,"cachedContentTokenCount":200000,"candidatesTokenCount":900,"thoughtsTokenCount":100,"totalTokenCount":251000}}),
+            "gemini",
+        );
+        let tiered = json!({"tokens":["gemini-3.1-pro-preview"],"match":"exact","modelId":"gemini-3.1-pro-preview","providerId":"google","source":"models.dev","referenceOnly":true,"input":2,"output":12,"cacheRead":0.2,"cacheWritePolicy":"storage","cacheWritePolicySource":"official","tiers":[{"fromInputTokens":0,"input":2,"output":12,"cacheRead":0.2},{"fromInputTokens":200001,"input":4,"output":18,"cacheRead":0.4}]});
+        let point = usage_cost_point(
+            std::slice::from_ref(&tiered),
+            &json!({"request":{"model":"gemini-3.1-pro-preview","body":{}},"startedAtMs":1,"usage":long}),
+        );
+        assert_eq!(point["costComplete"], true);
+        // 50000×4 + 200000×0.4 + 1000×18 = 298000 per million.
+        assert!((point["costUsd"].as_f64().unwrap() - 0.298).abs() < 1e-9);
         let rule = json!({"tokens":["deepseek-v4-1-flash-260910"],"match":"exact","modelId":"deepseek-v4-1-flash-260910","providerId":"volcengine","source":"official","input":2,"output":8,"cacheRead":0.04,"cacheWritePolicy":"input","cacheWritePolicySource":"official","cacheStoragePerHour":0.017,"cacheStorageScope":"explicit"});
         let mut record = json!({"request":{"model":"deepseek-v4-1-flash-260910","body":{}},"startedAtMs":1,"usage":{"inputUncachedTokens":900000,"inputTotalTokens":1000000,"inputIncludesCache":true,"cacheReadTokens":100000,"outputTokens":1000,"incompleteFields":["cacheWrite"]}});
         let point = usage_cost_point(std::slice::from_ref(&rule), &record);
@@ -590,6 +626,46 @@ mod tests {
         );
         assert_eq!(repaired["knownCostUsd"], explicit["knownCostUsd"]);
         assert!(!needs_ark_cost_repair(&repaired));
+    }
+
+    #[test]
+    fn cloud_priced_deepseek_snapshot_correction_preserves_frozen_rates() {
+        let rule = json!({"tokens":["deepseek-v4.1-flash"],"modelId":"deepseek-v4.1-flash","canonicalModelId":"deepseek/deepseek-v4.1-flash","providerId":"azure","source":"models.dev","referenceOnly":true,"input":0.3,"output":1.2,"cacheRead":0.006});
+        let mut record = json!({"request":{"model":"deepseek-v4.1-flash","body":{}},"startedAtMs":1,"referencePriceVersion":1,"referencePrice":rule,"usage":{"inputUncachedTokens":1222,"inputTotalTokens":486470,"inputIncludesCache":true,"cacheReadTokens":485248,"cacheCreationTokens":null,"outputTokens":131,"reasoningTokens":105,"totalTokens":486601,"incompleteFields":["cacheWrite"]}});
+        record["costSnapshot"] = usage_cost_point(&[], &record);
+        assert_eq!(record["costSnapshot"]["costComplete"], false);
+        let repaired = repaired_cost_point(
+            &[json!({"tokens":["deepseek-v4.1-flash"],"input":999,"output":999})],
+            &record,
+        );
+        assert_eq!(repaired["costComplete"], true);
+        assert!((repaired["costUsd"].as_f64().unwrap() - 0.003435288).abs() < 1e-12);
+        assert_eq!(repaired["priceRule"]["input"], 0.3);
+        assert!(repaired["priceRule"]["cacheStorageScope"].is_null());
+        assert!(!needs_ark_cost_repair(&repaired));
+    }
+
+    #[test]
+    fn minimax_m3_policy_repairs_preserve_frozen_rates_and_unknown_usage() {
+        let rule = json!({"tokens":["minimax-m3"],"modelId":"minimax-m3","canonicalModelId":"minimax/minimax-m3","providerId":"minimax","source":"models.dev","referenceOnly":true,"input":0.6,"output":2.4,"cacheRead":0.12});
+        let mut record = json!({"request":{"model":"MiniMax-M3","body":{}},"startedAtMs":1,"referencePriceVersion":1,"referencePrice":rule,"usage":{"inputUncachedTokens":40,"inputTotalTokens":100,"inputIncludesCache":true,"cacheReadTokens":60,"cacheCreationTokens":null,"outputTokens":5,"totalTokens":105,"incompleteFields":["cacheWrite"]}});
+        record["costSnapshot"] = usage_cost_point(&[], &record);
+        assert_eq!(record["costSnapshot"]["costComplete"], false);
+        let original = record.clone();
+        let repaired = repaired_cost_point(
+            &[json!({"tokens":["minimax-m3"],"input":999,"output":999})],
+            &record,
+        );
+        assert_eq!(repaired["costComplete"], true);
+        assert!((repaired["costUsd"].as_f64().unwrap() - 0.0000432).abs() < 1e-12);
+        assert_eq!(repaired["priceRule"]["input"], 0.6);
+        assert_eq!(repaired["priceRule"]["cacheWritePolicy"], "input");
+        assert!(!needs_ark_cost_repair(&repaired));
+        assert_eq!(record, original);
+        record["usage"] = json!({"inputUncachedTokens":null,"outputTokens":null,"incompleteFields":["input","output"]});
+        let missing = repaired_cost_point(&[], &record);
+        assert_eq!(missing["costComplete"], false);
+        assert!(missing["costUsd"].is_null());
     }
 
     #[test]

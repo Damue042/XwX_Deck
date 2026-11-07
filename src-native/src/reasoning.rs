@@ -60,6 +60,15 @@ fn fixed_sampling(out: &mut Value) {
 /// Ark's Responses reasoning effort does not consistently enable thinking.
 /// Preserve explicit provider-native controls; only translate an omitted toggle.
 pub(super) fn responses(out: &mut Value, provider: &Provider) {
+    // Kimi K3 always reasons; its Responses API rejects "none". Use the
+    // lowest tier, matching the Chat conversion below.
+    if kimi_k3(&normalized(text(out, "model")))
+        && out["reasoning"]["effort"]
+            .as_str()
+            .is_some_and(|effort| ["none", "off", "disabled", "minimal"].contains(&effort))
+    {
+        out["reasoning"]["effort"] = json!("low");
+    }
     let ark = provider.provider_preset == "volcengine-ark"
         || reqwest::Url::parse(&provider.base_url).is_ok_and(|url| {
             url.host_str()
@@ -851,5 +860,21 @@ mod response_tests {
         let original = body.clone();
         responses(&mut body, &other);
         assert_eq!(body, original);
+    }
+
+    #[test]
+    fn kimi_k3_responses_never_sends_disabled_effort() {
+        let provider: Provider =
+            serde_json::from_value(json!({"id":"hub","baseUrl":"https://hub.example/v1"})).unwrap();
+        for (model, effort, sent) in [
+            ("kimi-k3.1-pro", "none", "low"),
+            ("kimi-k3", "minimal", "low"),
+            ("kimi-k3.1-pro", "medium", "medium"),
+            ("kimi-k2.6", "none", "none"),
+        ] {
+            let mut body = json!({"model":model,"reasoning":{"effort":effort}});
+            responses(&mut body, &provider);
+            assert_eq!(body["reasoning"]["effort"], sent, "{model} {effort}");
+        }
     }
 }

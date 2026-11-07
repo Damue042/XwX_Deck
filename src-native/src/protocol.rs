@@ -17,6 +17,53 @@ fn items(v: &Value) -> Vec<Value> {
         _ => vec![],
     }
 }
+// These Responses tools need an upstream implementation or a conversion that
+// this service can reliably execute. Function/MCP wrappers and tool_search are
+// client tools and must stay available.
+pub(super) fn disable_upstream_builtins(body: &mut Value) -> Result<()> {
+    let mut kept = vec![];
+    let mut disabled = vec![];
+    for tool in items(&body["tools"]) {
+        let kind = text(&tool, "type");
+        if matches!(
+            kind,
+            "web_search"
+                | "web_search_preview"
+                | "web_search_preview_2025_03_11"
+                | "file_search"
+                | "code_interpreter"
+                | "image_generation"
+                | "computer"
+                | "computer_use_preview"
+                | "mcp"
+        ) {
+            if !disabled.iter().any(|s| s == kind) {
+                disabled.push(kind.to_owned());
+            }
+        } else {
+            kept.push(tool);
+        }
+    }
+    if disabled.is_empty() {
+        return Ok(());
+    }
+    if disabled
+        .iter()
+        .any(|kind| body["tool_choice"]["type"] == *kind)
+        || (body["tool_choice"] == "required" && kept.is_empty())
+    {
+        return Err(format!(
+            "当前服务已停用上游内置工具 {}；请关闭强制工具选择后重试，或使用已配置的客户端工具",
+            disabled.join(", ")
+        ));
+    }
+    body["tools"] = json!(kept);
+    body["instructions"] = json!(format!(
+        "{}\nUnavailable upstream built-in tools: {}. These capabilities are disabled for this service. Do not claim to have executed an unavailable built-in or obtained live results without a successful available tool call. Use available client tools, or explain that the requested capability is unavailable.",
+        text(body, "instructions"), disabled.join(", ")
+    ));
+    Ok(())
+}
 fn string(v: &Value) -> String {
     v.as_str()
         .map(str::to_string)
@@ -39,6 +86,8 @@ fn frame(event: &str, value: Value) -> String {
 
 #[derive(Default, Clone)]
 pub(super) struct ToolContext {
+    pub(super) gemini_single_tool: bool,
+    pub(super) gemini_call_scope: String,
     specs: BTreeMap<String, Value>,
     tools: Vec<Value>,
 }
@@ -51,7 +100,22 @@ impl ToolContext {
             .iter()
             .find(|(_, v)| v["name"] == name && v["namespace"].as_str().unwrap_or("") == namespace)
             .map(|(k, _)| k.clone())
-            .unwrap_or_else(|| name.into())
+            .unwrap_or_else(|| Self::wire_name(name, namespace))
+    }
+    fn wire_name(name: &str, namespace: &str) -> String {
+        let joined = if namespace.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{namespace}__{name}")
+        };
+        if joined.len() <= 64 {
+            return joined;
+        }
+        let hash = joined.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+        let prefix: String = joined.chars().take(46).collect();
+        format!("{prefix}_{hash:016x}")
     }
     fn add(&mut self, tool: &Value, namespace: &str) -> Result<()> {
         let name = text(tool, "name");
@@ -78,20 +142,7 @@ impl ToolContext {
         if original.is_empty() {
             return Err("工具缺少名称".into());
         }
-        let joined = if namespace.is_empty() {
-            original.to_string()
-        } else {
-            format!("{namespace}__{original}")
-        };
-        let flat = if joined.len() > 64 {
-            let hash = joined.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-            });
-            let prefix: String = joined.chars().take(46).collect();
-            format!("{prefix}_{hash:016x}")
-        } else {
-            joined
-        };
+        let flat = Self::wire_name(original, namespace);
         if self.specs.contains_key(&flat) {
             return Ok(());
         }
@@ -104,7 +155,7 @@ impl ToolContext {
             ));
             function["parameters"] = json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"]});
         }
-        if tool["type"] == "tool_search" {
+        if tool["type"] == "tool_search" && tool.get("parameters").is_none() {
             function["parameters"] = json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]});
         }
         if let Some(strict) = tool.get("strict") {
@@ -121,16 +172,33 @@ impl ToolContext {
     fn from_body(body: &Value) -> Result<Self> {
         let mut c = Self::default();
         for tool in items(&body["tools"]) {
-            c.add(&tool, "")?;
+            c.add_available(&tool, "")?;
         }
+        let search = c.specs.values().any(|spec| spec["type"] == "tool_search");
         for item in items(&body["input"]) {
-            if item["type"] == "additional_tools" {
+            if item["type"] == "additional_tools" || search && item["type"] == "tool_search_output"
+            {
                 for tool in items(&item["tools"]) {
                     c.add(&tool, "")?;
                 }
             }
         }
         Ok(c)
+    }
+    fn add_available(&mut self, tool: &Value, namespace: &str) -> Result<()> {
+        if tool["defer_loading"] == true {
+            return Ok(());
+        }
+        if tool["type"] == "namespace" {
+            for child in items(&tool["tools"]) {
+                self.add_available(&child, text(tool, "name"))?;
+            }
+            return Ok(());
+        }
+        if tool["type"] == "tool_search" && tool["execution"] != "client" {
+            return Err("当前转换协议只支持由客户端执行的工具搜索".into());
+        }
+        self.add(tool, namespace)
     }
 }
 
@@ -223,6 +291,12 @@ pub(super) fn grok_response(value: &mut Value, context: &ToolContext) {
 }
 
 pub(super) fn responses_chat(body: &Value) -> Result<(Value, ToolContext)> {
+    responses_chat_inner(body, false)
+}
+pub(super) fn responses_chat_history(body: &Value) -> Result<(Value, ToolContext)> {
+    responses_chat_inner(body, true)
+}
+fn responses_chat_inner(body: &Value, history_ids: bool) -> Result<(Value, ToolContext)> {
     let context = ToolContext::from_body(body)?;
     let mut messages = vec![];
     let mut systems = vec![];
@@ -232,11 +306,32 @@ pub(super) fn responses_chat(body: &Value) -> Result<(Value, ToolContext)> {
     }
     let mut pending = vec![];
     let mut thought = String::new();
+    // Tool images follow the whole group of tool results as one user message.
+    // Chat, Messages and Gemini all require every result of a parallel call
+    // group to come before any other user content.
+    let mut tool_images: Vec<Value> = vec![];
     for item in items(&body["input"]) {
-        match text(&item, "type") {
+        let kind = text(&item, "type");
+        let answers_call = matches!(
+            kind,
+            "function_call_output" | "custom_tool_call_output" | "tool_search_output"
+        ) && !text(&item, "call_id").is_empty();
+        if !answers_call && !tool_images.is_empty() {
+            messages.push(json!({"role":"user","content":std::mem::take(&mut tool_images)}));
+        }
+        match kind {
             "additional_tools" => continue,
-            "function_call" | "custom_tool_call" => {
-                let name = context.name(text(&item, "name"), text(&item, "namespace"));
+            "function_call" | "custom_tool_call" | "tool_search_call" => {
+                let name = if item["type"] == "tool_search_call" {
+                    context
+                        .specs
+                        .iter()
+                        .find(|(_, spec)| spec["type"] == "tool_search")
+                        .map(|(name, _)| name.clone())
+                        .unwrap_or_else(|| "tool_search".into())
+                } else {
+                    context.name(text(&item, "name"), text(&item, "namespace"))
+                };
                 let arguments = if item["type"] == "custom_tool_call" {
                     json!({"input":item["input"]}).to_string()
                 } else {
@@ -262,7 +357,30 @@ pub(super) fn responses_chat(body: &Value) -> Result<(Value, ToolContext)> {
             }
             messages.push(message);
         }
+        if !answers_call
+            && matches!(
+                kind,
+                "function_call_output" | "custom_tool_call_output" | "tool_search_output"
+            )
+        {
+            // An app-injected output (for example a delegated chat message)
+            // answers no call. Keep its text as user context instead of an
+            // unpaired tool result with a null id.
+            let output = &item["output"];
+            let content = if output.is_string() {
+                string(output)
+            } else {
+                parts_text(output)
+            };
+            if !content.trim().is_empty() {
+                messages.push(json!({"role":"user","content":content}));
+            }
+            continue;
+        }
         match text(&item, "type") {
+            "tool_search_output" => {
+                messages.push(json!({"role":"tool","tool_call_id":item["call_id"],"content":json!({"tools":item["tools"]}).to_string()}));
+            }
             "function_call_output" | "custom_tool_call_output" => {
                 if item["output"].is_array() {
                     let mut text_parts = vec![];
@@ -282,9 +400,18 @@ pub(super) fn responses_chat(body: &Value) -> Result<(Value, ToolContext)> {
                             }
                         }
                     }
-                    messages.push(json!({"role":"tool","tool_call_id":item["call_id"],"content":text_parts.join("\n")}));
+                    let mut content = text_parts.join("\n");
+                    if content.is_empty() && !images.is_empty() {
+                        content =
+                            "[The tool returned an image; it follows after the tool results.]"
+                                .into();
+                    }
+                    messages.push(
+                        json!({"role":"tool","tool_call_id":item["call_id"],"content":content}),
+                    );
                     if !images.is_empty() {
-                        messages.push(json!({"role":"user","content":images}));
+                        tool_images.push(json!({"type":"text","text":format!("Image output of tool call {}:",text(&item,"call_id"))}));
+                        tool_images.extend(images);
                     }
                 } else {
                     messages.push(json!({"role":"tool","tool_call_id":item["call_id"],"content":string(&item["output"])}));
@@ -326,6 +453,9 @@ pub(super) fn responses_chat(body: &Value) -> Result<(Value, ToolContext)> {
                     json!(content)
                 };
                 messages.push(json!({"role":role,"content":content}));
+                if history_ids && role == "assistant" && !text(&item, "id").is_empty() {
+                    messages.last_mut().unwrap()["_xwx_item_id"] = item["id"].clone();
+                }
                 if role == "assistant" && !thought.is_empty() {
                     messages.last_mut().unwrap()["reasoning_content"] =
                         json!(std::mem::take(&mut thought));
@@ -339,6 +469,9 @@ pub(super) fn responses_chat(body: &Value) -> Result<(Value, ToolContext)> {
             message["reasoning_content"] = json!(thought);
         }
         messages.push(message);
+    }
+    if !tool_images.is_empty() {
+        messages.push(json!({"role":"user","content":tool_images}));
     }
     if !systems.is_empty() {
         messages.insert(0, json!({"role":"system","content":systems.join("\n\n")}));
@@ -485,7 +618,48 @@ pub(super) fn responses_messages(
     body: &Value,
     model_output_limit: Option<u64>,
 ) -> Result<(Value, ToolContext)> {
-    let (chat, context) = responses_chat(body)?;
+    let mut portable = body.clone();
+    let mut searches = vec![];
+    let mut client_tools = vec![];
+    for tool in items(&body["tools"]) {
+        if matches!(
+            text(&tool, "type"),
+            "web_search" | "web_search_preview" | "web_search_preview_2025_03_11"
+        ) {
+            if tool["external_web_access"] == false {
+                return Err("Anthropic 原生搜索无法执行仅缓存搜索，请允许联网搜索后重试".into());
+            }
+            let mut native = json!({"type":"web_search_20250305","name":"web_search"});
+            if let Some(domains) = tool["filters"].get("allowed_domains") {
+                native["allowed_domains"] = domains.clone();
+            }
+            if let Some(location) = tool.get("user_location").filter(|v| v.is_object()) {
+                let mut location = location.clone();
+                location.as_object_mut().unwrap().remove("type");
+                location["type"] = json!("approximate");
+                native["user_location"] = location;
+            }
+            searches.push(native);
+        } else {
+            client_tools.push(tool);
+        }
+    }
+    portable["tools"] = json!(client_tools);
+    // A server search has no client tool output. Retain its visible action and
+    // sources as assistant context when crossing protocols or continuing.
+    portable["input"] = json!(items(&body["input"]).into_iter().map(|item| {
+        if item["type"] == "web_search_call" {
+            json!({"role":"assistant","content":format!("[Completed web search] {}", item["action"])})
+        } else { item }
+    }).collect::<Vec<_>>());
+    let search_choice = matches!(
+        text(&body["tool_choice"], "type"),
+        "web_search" | "web_search_preview"
+    );
+    if search_choice {
+        portable.as_object_mut().unwrap().remove("tool_choice");
+    }
+    let (chat, context) = responses_chat(&portable)?;
     let mut messages = vec![];
     let mut system = vec![];
     for message in items(&chat["messages"]) {
@@ -549,11 +723,12 @@ pub(super) fn responses_messages(
             json!({"role":"user","content":[{"type":"text","text":"[Conversation resumed]"}]}),
         );
     }
-    let mut out = json!({"model":body["model"],"messages":messages,"max_tokens":body["max_output_tokens"].as_u64().filter(|n|*n>0).unwrap_or_else(||model_output_limit.filter(|n|*n>0).map_or(8192,|n|n.min(8192))),"stream":body["stream"]==true});
+    let mut out = json!({"model":body["model"],"messages":messages,"max_tokens":body["max_output_tokens"].as_u64().filter(|n|*n>0).unwrap_or_else(||model_output_limit.filter(|n|*n>0).unwrap_or(16384)),"stream":body["stream"]==true});
     if !system.is_empty() {
         out["system"] = json!(system.join("\n\n"));
     }
-    let tools:Vec<_>=context.tools.iter().map(|t|json!({"name":t["function"]["name"],"description":t["function"]["description"],"input_schema":t["function"]["parameters"]})).collect();
+    let mut tools:Vec<_>=context.tools.iter().map(|t|json!({"name":t["function"]["name"],"description":t["function"]["description"],"input_schema":t["function"]["parameters"]})).collect();
+    tools.extend(searches);
     if !tools.is_empty() {
         out["tools"] = json!(tools);
         if let Some(parallel) = body["parallel_tool_calls"].as_bool() {
@@ -573,6 +748,14 @@ pub(super) fn responses_messages(
             }
             out["tool_choice"] = choice;
         }
+        if search_choice {
+            out["tool_choice"] = json!({"type":"tool","name":"web_search"});
+        } else if client_tools.is_empty() {
+            if let Some(choice) = body["tool_choice"].as_str() {
+                out["tool_choice"] =
+                    json!({"type":match choice {"required"=>"any","none"=>"none",_=>"auto"}});
+            }
+        }
     }
     for key in ["temperature", "top_p"] {
         if let Some(v) = body.get(key) {
@@ -586,6 +769,7 @@ pub(super) fn responses_messages(
             json!([stops])
         };
     }
+    prompt_cache::apply(&mut out);
     Ok((out, context))
 }
 
@@ -608,7 +792,11 @@ pub(super) fn chat_response(value: &Value, context: &ToolContext) -> Value {
         let spec = context.specs.get(wire_name);
         let custom = spec.is_some_and(|s| s["type"] == "custom");
         let args = text(&call["function"], "arguments");
-        let mut item = json!({"id":format!("fc_{}",text(&call,"id")),"type":if custom{"custom_tool_call"}else{"function_call"},"status":"completed","call_id":call["id"],"name":spec.map(|s|s["name"].clone()).unwrap_or(json!(wire_name))});
+        if spec.is_some_and(|s| s["type"] == "tool_search") {
+            output.push(json!({"id":format!("ts_{}",text(&call,"id")),"type":"tool_search_call","status":"completed","execution":"client","call_id":call["id"],"arguments":serde_json::from_str::<Value>(args).unwrap_or(json!({}))}));
+            continue;
+        }
+        let mut item = json!({"id":format!("{}_{}",if custom {"ctc"} else {"fc"},text(&call,"id")),"type":if custom{"custom_tool_call"}else{"function_call"},"status":"completed","call_id":call["id"],"name":spec.map(|s|s["name"].clone()).unwrap_or(json!(wire_name))});
         if custom {
             let parsed = serde_json::from_str::<Value>(args).ok();
             item["input"] = parsed
@@ -668,13 +856,38 @@ pub(super) fn messages_response(value: &Value, context: &ToolContext) -> Value {
     let mut content = String::new();
     let mut calls = vec![];
     let mut reasoning = String::new();
+    let mut annotations = vec![];
+    let mut searches = vec![];
     for part in items(&value["content"]) {
         if part["type"] == "text" {
+            // Responses citation offsets use Unicode code points, not bytes.
+            let start = content.chars().count();
             content.push_str(text(&part, "text"));
+            let end = content.chars().count();
+            for citation in items(&part["citations"]) {
+                if citation["type"] == "web_search_result_location" {
+                    annotations.push(json!({"type":"url_citation","start_index":start,"end_index":end,"url":citation["url"],"title":citation["title"]}));
+                }
+            }
         } else if part["type"] == "thinking" {
             reasoning.push_str(text(&part, "thinking"));
         } else if part["type"] == "tool_use" {
             calls.push(json!({"id":part["id"],"type":"function","function":{"name":part["name"],"arguments":part["input"].to_string()}}));
+        } else if part["type"] == "server_tool_use" && part["name"] == "web_search" {
+            searches.push(json!({"id":format!("ws_{}",text(&part,"id")),"type":"web_search_call","status":"completed","action":{"type":"search","query":part["input"]["query"]}}));
+        } else if part["type"] == "web_search_tool_result" {
+            let id = format!("ws_{}", text(&part, "tool_use_id"));
+            if let Some(search) = searches.iter_mut().find(|search| search["id"] == id) {
+                let sources: Vec<_> = items(&part["content"])
+                    .iter()
+                    .filter(|result| result["type"] == "web_search_result")
+                    .map(|result| json!({"type":"url","url":result["url"]}))
+                    .collect();
+                search["action"]["sources"] = json!(sources);
+                if part["content"]["type"] == "web_search_tool_result_error" {
+                    search["status"] = json!("failed");
+                }
+            }
         }
     }
     let normalized_usage = converted_response_usage(value, "messages");
@@ -683,6 +896,13 @@ pub(super) fn messages_response(value: &Value, context: &ToolContext) -> Value {
         context,
     );
     result["usage"] = normalized_usage;
+    if let Some(output) = result["output"].as_array_mut() {
+        for item in output.iter_mut().filter(|item| item["type"] == "message") {
+            item["content"][0]["annotations"] = json!(annotations);
+        }
+        searches.extend(std::mem::take(output));
+        *output = searches;
+    }
     result
 }
 
@@ -724,7 +944,7 @@ pub(super) fn responses_message(value: &Value) -> Value {
     if let Some(reasoning) = normalized["reasoningTokens"].as_u64() {
         usage["output_tokens_details"] = json!({"thinking_tokens":reasoning});
     }
-    json!({"id":format!("msg_{}",text(value,"id")),"type":"message","role":"assistant","model":value["model"],"content":content,"stop_reason":if tool{"tool_use"}else if value["status"]=="incomplete"{"max_tokens"}else{"end_turn"},"stop_sequence":null,"usage":usage})
+    json!({"id":format!("msg_{}",text(value,"id")),"type":"message","role":"assistant","model":value["model"],"content":content,"stop_reason":if value["status"]=="incomplete"{"max_tokens"}else if tool{"tool_use"}else{"end_turn"},"stop_sequence":null,"usage":usage})
 }
 
 pub(super) fn response_sse(value: &Value) -> String {
@@ -744,6 +964,9 @@ pub(super) fn response_sse(value: &Value) -> String {
     for (index, item) in items(&value["output"]).iter().enumerate() {
         let mut start = item.clone();
         start["status"] = json!("in_progress");
+        if item["type"] == "tool_search_call" {
+            start["arguments"] = json!({});
+        }
         emit(
             "response.output_item.added",
             json!({"output_index":index,"item":start}),
@@ -853,6 +1076,23 @@ pub(super) fn is_sse_body(raw: &[u8]) -> bool {
     raw[at..].starts_with(b"data:") || raw[at..].starts_with(b"event:")
 }
 pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> {
+    if wire == "gemini" {
+        let mut stream = super::gemini_outbound::Stream::default();
+        for block in raw.replace("\r\n", "\n").split("\n\n") {
+            let data = block
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if data.is_empty() {
+                continue;
+            }
+            let value: Value =
+                serde_json::from_str(&data).map_err(|_| "Gemini SSE JSON 损坏，回复未完成")?;
+            stream.push(&value)?;
+        }
+        return stream.finish();
+    }
     let mut result = json!({"id":format!("native_{}",millis()),"model":model});
     let mut content = String::new();
     let mut reasoning = String::new();
@@ -1028,8 +1268,10 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
         let mut values = vec![];
         for mut block in blocks.into_values() {
             if let Some(raw) = block.get("partial_json").and_then(Value::as_str) {
-                block["input"] =
-                    serde_json::from_str(raw).map_err(|_| "工具参数 JSON 不完整".to_string())?;
+                if !raw.is_empty() {
+                    block["input"] = serde_json::from_str(raw)
+                        .map_err(|_| "工具参数 JSON 不完整".to_string())?;
+                }
                 block.as_object_mut().unwrap().remove("partial_json");
             }
             values.push(block);
@@ -1042,6 +1284,9 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
 }
 
 pub(super) fn validate_response(value: &Value, wire: &str) -> Result<()> {
+    if wire == "gemini" {
+        return super::gemini_outbound::validate(value);
+    }
     if value["error"].is_object() {
         return Err("上游返回错误，任务未完成".into());
     }
@@ -1096,11 +1341,155 @@ pub(super) fn validate_response(value: &Value, wire: &str) -> Result<()> {
 #[cfg(test)]
 mod usage_tests {
     use super::*;
+    #[test]
+    fn custom_item_ids_match_the_responses_schema() {
+        let (_, context) =
+            responses_chat(&json!({"tools":[{"type":"custom","name":"edit"}]})).unwrap();
+        let response = chat_response(
+            &json!({"id":"one","choices":[{"message":{"tool_calls":[{"id":"invocation","function":{"name":"edit","arguments":"{\"input\":\"patch\"}"}}]}}]}),
+            &context,
+        );
+        assert_eq!(response["output"][0]["id"], "ctc_invocation");
+        assert_eq!(response["output"][0]["call_id"], "invocation");
+    }
+
+    #[test]
+    fn native_web_search_keeps_domains_results_citations_and_continuation() {
+        let body = json!({"model":"claude-opus-5-5","input":"search","tools":[{"type":"web_search","filters":{"allowed_domains":["example.test"]}},{"type":"function","name":"lookup"}]});
+        let (native, context) = responses_messages(&body, None).unwrap();
+        assert_eq!(
+            native["tools"][1],
+            json!({"type":"web_search_20250305","name":"web_search","allowed_domains":["example.test"],"cache_control":{"type":"ephemeral"}})
+        );
+        let raw = json!({"id":"native","content":[
+            {"type":"server_tool_use","id":"search-one","name":"web_search","input":{"query":"test"}},
+            {"type":"web_search_tool_result","tool_use_id":"search-one","content":[{"type":"web_search_result","url":"https://example.test","encrypted_content":"private-native-result"}]},
+            {"type":"text","text":"中文 answer","citations":[{"type":"web_search_result_location","url":"https://example.test","title":"Source"}]}
+        ],"stop_reason":"end_turn"});
+        let converted = messages_response(&raw, &context);
+        assert_eq!(converted["output"][0]["type"], "web_search_call");
+        assert_eq!(
+            converted["output"][0]["action"]["sources"][0]["url"],
+            "https://example.test"
+        );
+        assert_eq!(
+            converted["output"][1]["content"][0]["annotations"][0]["end_index"],
+            9
+        );
+        assert!(!converted.to_string().contains("private-native-result"));
+        let mut next = body.clone();
+        next["input"] = converted["output"].clone();
+        let history = responses_messages(&next, None).unwrap().0;
+        assert_eq!(history["messages"][1]["role"], "assistant");
+        assert!(history.to_string().contains("https://example.test"));
+    }
+    #[test]
+    fn messages_empty_argument_delta_preserves_the_complete_initial_object() {
+        let stream = |fragment: &str| {
+            [
+                json!({"type":"message_start","message":{"id":"fixture","model":"opus","content":[]}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"profile","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":fragment}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                json!({"type":"message_stop"}),
+            ].iter().map(|v| format!("data: {v}\n\n")).collect::<String>()
+        };
+        let value = collapse_sse(&stream(""), "messages", "opus").unwrap();
+        assert_eq!(value["content"][0]["input"], json!({}));
+        validate_response(&value, "messages").unwrap();
+        assert!(collapse_sse(&stream("{"), "messages", "opus").is_err());
+    }
+    #[test]
+    fn client_search_round_trip_loads_only_returned_tools() {
+        let parameters = json!({"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}}},"required":["paths"],"additionalProperties":false});
+        let search = json!({"type":"tool_search","execution":"client","description":"Discover installed tools","parameters":parameters});
+        let loaded = json!({"type":"namespace","name":"plugin","tools":[{"type":"function","name":"read","defer_loading":true,"parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]});
+        let mut tools = vec![search.clone()];
+        for index in 0..551 {
+            tools.push(json!({"type":"function","name":format!("deferred_{index}"),"defer_loading":true,"parameters":{"type":"object","properties":{}}}));
+        }
+        let input = json!([
+            {"type":"tool_search_call","execution":"client","call_id":"search-1","arguments":{"paths":["plugin.read"]}},
+            {"type":"tool_search_output","execution":"client","call_id":"search-1","tools":[loaded.clone()]},
+            {"type":"function_call","namespace":"plugin","name":"read","call_id":"read-1","arguments":"{\"path\":\"fixture\"}"},
+            {"type":"function_call_output","call_id":"read-1","output":"fixture contents"}
+        ]);
+        let (chat, context) =
+            responses_chat(&json!({"model":"fixture","tools":tools,"input":input})).unwrap();
+        assert_eq!(context.tools.len(), 2);
+        assert_eq!(chat["tools"][0]["function"]["parameters"], parameters);
+        assert_eq!(chat["messages"][0]["tool_calls"][0]["id"], "search-1");
+        assert_eq!(
+            chat["messages"][0]["tool_calls"][0]["function"]["arguments"],
+            "{\"paths\":[\"plugin.read\"]}"
+        );
+        assert_eq!(chat["messages"][1]["tool_call_id"], "search-1");
+        assert_eq!(
+            chat["messages"][2]["tool_calls"][0]["function"]["name"],
+            "plugin__read"
+        );
+        let response = chat_response(
+            &json!({"id":"fixture","choices":[{"message":{"tool_calls":[{"id":"search-2","function":{"name":"tool_search","arguments":"{\"paths\":[\"plugin.read\"]}"}}]}}]}),
+            &context,
+        );
+        let call = &response["output"][0];
+        assert_eq!(call["type"], "tool_search_call");
+        assert_eq!(call["execution"], "client");
+        assert!(call["arguments"].is_object());
+        assert!(call.get("name").is_none());
+        let stream = response_sse(&response);
+        assert!(stream.contains("response.output_item.done"));
+        assert!(!stream.contains("function_call_arguments"));
+        let (compacted, _) =
+            responses_chat(&json!({"model":"fixture","input":input,"tools":[]})).unwrap();
+        assert!(compacted.get("tools").is_none());
+        assert_eq!(compacted["messages"][1]["tool_call_id"], "search-1");
+        assert_eq!(
+            compacted["messages"][2]["tool_calls"][0]["function"]["name"],
+            "plugin__read"
+        );
+        assert!(responses_chat(&json!({"model":"fixture","input":"hello","tools":[{"type":"tool_search","execution":"server"}]})).is_err());
+    }
+    #[test]
+    fn gemini_collapse_requires_real_terminal_and_preserves_max_tokens() {
+        let chunk = json!({"responseId":"fixture","modelVersion":"synthetic-gemini","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"你好"}]}}]});
+        let first = format!("data: {chunk}\r\n\r\n");
+        assert!(collapse_sse(&first, "gemini", "synthetic-gemini").is_err());
+        let terminal = json!({"candidates":[{"index":0,"finishReason":"MAX_TOKENS"}]});
+        let raw = format!("{first}data: {terminal}\n\n");
+        let upstream = collapse_sse(&raw, "gemini", "synthetic-gemini").unwrap();
+        validate_response(&upstream, "gemini").unwrap();
+        let response =
+            super::super::gemini_outbound::response(&upstream, &ToolContext::default()).unwrap();
+        assert_eq!(response["status"], "incomplete");
+        assert_eq!(responses_message(&response)["stop_reason"], "max_tokens");
+        assert!(collapse_sse(
+            &format!("{first}data: {{\"error\":{{\"message\":\"synthetic\"}}}}\n\n"),
+            "gemini",
+            "synthetic-gemini"
+        )
+        .is_err());
+        assert!(collapse_sse(
+            &format!("{first}data: {{broken\n\n"),
+            "gemini",
+            "synthetic-gemini"
+        )
+        .is_err());
+    }
+    #[test]
+    fn incomplete_responses_tools_do_not_become_messages_tool_use_completion() {
+        let response = json!({"id":"fixture","status":"incomplete","output":[{"type":"function_call","call_id":"call-one","name":"lookup","arguments":"{\"id\":1}"}]});
+        assert_eq!(responses_message(&response)["stop_reason"], "max_tokens");
+        let mut completed = response;
+        completed["status"] = json!("completed");
+        assert_eq!(responses_message(&completed)["stop_reason"], "tool_use");
+    }
 
     #[test]
     fn messages_default_budget_respects_known_model_limit() {
         let mut body = json!({"model":"fixture","input":"hello"});
-        for (limit, expected) in [(None, 8192), (Some(4096), 4096), (Some(32768), 8192)] {
+        for (limit, expected) in [(None, 16384), (Some(4096), 4096), (Some(128000), 128000)] {
             assert_eq!(
                 responses_messages(&body, limit).unwrap().0["max_tokens"],
                 expected
@@ -1166,14 +1555,129 @@ mod usage_tests {
             assert_eq!(chat["messages"][1]["tool_call_id"], "call_fixture");
             assert_eq!(chat["messages"][1]["content"], "image result");
             assert_eq!(
-                chat["messages"][2]["content"][0]["image_url"]["url"],
+                chat["messages"][2]["content"][0]["text"],
+                "Image output of tool call call_fixture:"
+            );
+            assert_eq!(
+                chat["messages"][2]["content"][1]["image_url"]["url"],
                 image["image_url"]
             );
             assert_eq!(
-                chat["messages"][2]["content"][0]["image_url"]["detail"],
+                chat["messages"][2]["content"][1]["image_url"]["detail"],
                 detail
             );
         }
+    }
+
+    #[test]
+    fn parallel_tool_images_keep_every_result_next_to_its_call() {
+        let image = |id: &str| json!({"type":"function_call_output","call_id":id,"output":[{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8=","detail":"original"}]});
+        let body = json!({"model":"claude-opus-5-5","input":[
+            {"role":"user","content":"look"},
+            {"type":"function_call","call_id":"a","name":"view_image","arguments":"{}"},
+            {"type":"function_call","call_id":"b","name":"view_image","arguments":"{}"},
+            {"type":"function_call","call_id":"c","name":"view_image","arguments":"{}"},
+            image("a"), image("b"), image("c"),
+            {"role":"user","content":"continue"}
+        ]});
+        let (chat, _) = responses_chat(&body).unwrap();
+        let roles: Vec<_> = items(&chat["messages"])
+            .iter()
+            .map(|m| text(m, "role").to_owned())
+            .collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "tool", "tool", "tool", "user", "user"]
+        );
+        assert_eq!(chat["messages"][5]["content"].as_array().unwrap().len(), 6);
+
+        let (messages, _) = responses_messages(&body, None).unwrap();
+        let turns = items(&messages["messages"]);
+        assert_eq!(turns.len(), 3);
+        let results = items(&turns[2]["content"]);
+        let kinds: Vec<_> = results.iter().map(|p| text(p, "type").to_owned()).collect();
+        assert_eq!(&kinds[..3], ["tool_result", "tool_result", "tool_result"]);
+        assert_eq!(results.iter().filter(|p| p["type"] == "image").count(), 3);
+    }
+
+    #[test]
+    fn output_without_call_id_becomes_user_context_not_a_tool_result() {
+        let body = json!({"model":"claude-opus-5-5","input":[
+            {"role":"user","content":"start"},
+            {"type":"function_call","call_id":"a","name":"exec","arguments":"{}"},
+            {"type":"function_call_output","call_id":"a","output":"done"},
+            {"type":"function_call_output","name":"send_message_to_thread","output":"delegated note"}
+        ]});
+        let (messages, _) = responses_messages(&body, None).unwrap();
+        let raw = messages.to_string();
+        assert!(!raw.contains("\"tool_use_id\":null"));
+        let last = items(&messages["messages"]).pop().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["content"][0]["tool_use_id"], "a");
+        assert_eq!(last["content"][1]["text"], "delegated note");
+    }
+
+    // Replays a real client history exported to XWX_REPLAY_HISTORY. Every
+    // tool_use must be answered by the next message and every id must exist.
+    #[test]
+    #[ignore]
+    fn replay_real_history_keeps_messages_tool_pairs_valid() {
+        let path = std::env::var("XWX_REPLAY_HISTORY").unwrap();
+        let raw: Value = serde_json::from_str(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .trim_start_matches('\u{feff}'),
+        )
+        .unwrap();
+        // A copied Trace record also needs its content database; the log path
+        // is the record path with ".failed.json" replaced by ".jsonl".
+        let body = if let Some(refs) = raw["_traceContent"]["refs"].as_object() {
+            use std::io::Read;
+            let db = rusqlite::Connection::open(path.replace(".failed.json", ".content.sqlite"))
+                .unwrap();
+            let mut record = raw.clone();
+            for (pointer, hash) in refs {
+                let compressed: Vec<u8> = db
+                    .query_row(
+                        "SELECT zstd FROM content WHERE hash=?1",
+                        [hash.as_str().unwrap()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let mut bytes = vec![];
+                zstd::stream::read::Decoder::new(compressed.as_slice())
+                    .unwrap()
+                    .read_to_end(&mut bytes)
+                    .unwrap();
+                *record.pointer_mut(pointer).unwrap() = serde_json::from_slice(&bytes).unwrap();
+            }
+            record["request"]["body"].clone()
+        } else {
+            raw
+        };
+        let (out, _) = responses_messages(&body, None).unwrap();
+        let turns = items(&out["messages"]);
+        for (index, turn) in turns.iter().enumerate() {
+            for part in items(&turn["content"]) {
+                if part["type"] == "tool_result" {
+                    assert!(part["tool_use_id"].is_string(), "message {index}");
+                }
+                if part["type"] == "tool_use" {
+                    let id = &part["id"];
+                    let next = turns.get(index + 1).expect("missing result turn");
+                    // Results must lead the next message, before any text or image.
+                    let leading: Vec<_> = items(&next["content"])
+                        .into_iter()
+                        .take_while(|p| p["type"] == "tool_result")
+                        .collect();
+                    assert!(
+                        leading.iter().any(|p| p["tool_use_id"] == *id),
+                        "message {index} {id}"
+                    );
+                }
+            }
+        }
+        println!("checked {} messages", turns.len());
     }
 
     #[test]

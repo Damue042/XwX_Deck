@@ -63,6 +63,19 @@ try {
   assert.ok(resetText, 'transport failure body must be readable: ' + JSON.stringify(Object.fromEntries(reset.headers)));
   const body = JSON.parse(resetText); assert.equal(body.error.type, 'upstream_connection_error'); assert.match(body.error.message, /upstream service.*try again/i); assert.doesNotMatch(JSON.stringify(body), /Rust|pilot|Deck|official-private|connection reset/i);
   let rows = await records(1); assert.equal(rows[0].event, 'upstream_transport_error'); assert.equal(rows[0].httpResponseReceived, false);
+  assert.equal(rows[0].firstResponseTimeoutMs, 600000);
+  assert.equal(rows[0].readTimeoutMs, 300000);
+  // A transport failure before HTTP headers is still a request in the user's history.
+  const failedIndex = JSON.parse(await readFile(join(root, 'traces/index.json'), 'utf8'));
+  assert.equal(failedIndex.sessions.length, 1);
+  assert.equal(failedIndex.sessions[0].errorCount, 1);
+  const failedRows = (await readFile(failedIndex.sessions[0].jsonlPath, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(failedRows.length, 1);
+  assert.equal(failedRows[0].response.statusCode, 502);
+  assert.match(failedRows[0].error, /upstream service/);
+  assert.equal(failedRows[0].upstream.statusCode, undefined, 'no HTTP response must not invent an upstream status');
+  assert.ok(failedRows[0].usage.inputTotalTokens == null);
+  assert.ok(failedRows[0].costSnapshot.knownCostUsd == null, 'unknown usage must not become a known zero charge');
   assert.equal(rows[0].official, true); assert.equal(rows[0].oauth, true); assert.ok(rows[0].errorChain.length > 1, 'underlying cause must survive'); assert.equal(requests, 1, 'must not replay an ambiguous generation');
   assert.equal((await rpc('getProviders')).selected.codex, null);
   console.log('PASS failed official-route transport retains cause, neutral JSON, one request and explicit provider');

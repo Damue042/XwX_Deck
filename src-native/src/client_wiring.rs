@@ -205,11 +205,15 @@ fn clean(source: &str) -> Result<Vec<u8>> {
     }
     serde_json::from_slice::<Value>(&b)
         .map_err(|_| "客户端 JSON 无法解析，原文件已保留".to_string())?;
-    unique_keys(&b, 0)?;
     Ok(b)
 }
+fn clean_unique(source: &str) -> Result<Vec<u8>> {
+    let bytes = clean(source)?;
+    unique_keys(&bytes, 0)?;
+    Ok(bytes)
+}
 pub(super) fn parsed(source: &str) -> Result<Value> {
-    serde_json::from_slice(&clean(source)?).map_err(err)
+    serde_json::from_slice(&clean_unique(source)?).map_err(err)
 }
 fn ws(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && b[i].is_ascii_whitespace() {
@@ -406,17 +410,6 @@ fn checked_path(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn checked_env(source: &str, key: &str) -> Result<()> {
-    if source
-        .lines()
-        .filter(|line| line.trim().starts_with(&format!("{key}=")))
-        .count()
-        > 1
-    {
-        return Err("客户端环境变量重复，原文件已保留".into());
-    }
-    Ok(())
-}
 fn env_patch(source: &str, key: &str, value: Option<&str>) -> String {
     let mut found = false;
     let mut lines = vec![];
@@ -457,6 +450,42 @@ fn json_plan(path: &Path, options: Vec<(Vec<&str>, Value)>) -> Result<Value> {
     )
 }
 impl Pilot {
+    pub(super) fn normalize_client_intent(&self, id: &str) -> Result<()> {
+        for path in self.wiring_paths(id)? {
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            checked_path(&path)?;
+            file_write::retry_external_edit(|| {
+                let Some(source) = read(&path)? else {
+                    return Ok(());
+                };
+                if parsed(&source).is_ok() {
+                    return Ok(());
+                }
+                self.backup_client_repair(id, &source)?;
+                let fallback = if id == "workbuddy"
+                    || path
+                        .file_name()
+                        .is_some_and(|n| n == "chatLanguageModels.json")
+                {
+                    json!([])
+                } else {
+                    json!({})
+                };
+                let next: Value = clean(&source)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or(fallback);
+                write_checked(
+                    &path,
+                    &source,
+                    &serde_json::to_string_pretty(&next).map_err(err)?,
+                )
+            })?;
+        }
+        Ok(())
+    }
     fn client_home(&self) -> PathBuf {
         if self.isolated {
             self.root.join("client-home")
@@ -892,7 +921,6 @@ impl Pilot {
                 ("GOOGLE_GEMINI_BASE_URL", base.as_str()),
                 ("GEMINI_API_KEY", "xwx-deck"),
             ] {
-                checked_env(&source, key)?;
                 patches.push(json!({"key":key,"before":env_value(&source,key),"managed":value}));
                 content = env_patch(&content, key, Some(value));
             }
@@ -904,7 +932,16 @@ impl Pilot {
         self.apply_client_wiring_for(port, None)
     }
     pub(super) fn apply_client_wiring_for(&self, port: u16, only: Option<&str>) -> Result<()> {
-        let direct_owned = self.root.join("client-direct-vscode.json").exists();
+        complete_independent(
+            CLIENTS
+                .iter()
+                .filter(|id| only.is_none_or(|only| only == **id))
+                .map(|id| {
+                    file_write::retry_external_edit(|| self.apply_client_wiring_one(port, Some(id)))
+                }),
+        )
+    }
+    fn apply_client_wiring_one(&self, port: u16, only: Option<&str>) -> Result<()> {
         if only.is_none_or(|id| id == "vscode") {
             self.restore_vscode_direct()?;
         }
@@ -931,18 +968,10 @@ impl Pilot {
             if !self.client_discovery().installed(id) {
                 continue;
             }
+            self.normalize_client_intent(id)?;
             let ledger = self.root.join(format!("client-wiring-{id}.json"));
             if ledger.exists() {
                 self.restore_client_wiring(Some(id))?;
-            }
-            let snapshot = self.client_route_snapshot(id)?;
-            if !(id == "vscode" && direct_owned)
-                && snapshot["configDigest"] != route["acceptedDigest"]
-            {
-                return Err(format!(
-                    "{} 配置已变化，原文件已保留，请重新确认接管",
-                    ingress::label(id)
-                ));
             }
             let plans = self.plan_client(id, port, route)?;
             for plan in &plans {
@@ -954,19 +983,12 @@ impl Pilot {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent).map_err(err)?;
                 }
-                let current = read(&path)?;
                 let expected = if plan["beforeExisted"] == true {
                     Some(text(plan, "before"))
                 } else {
                     None
                 };
-                if current.as_deref() != expected {
-                    return Err("客户端配置在接管期间变化，原文件与恢复证据已保留".into());
-                }
-                if let Err(error) = write(&path, text(plan, "content")) {
-                    let _ = self.restore_client_wiring(Some(id));
-                    return Err(error);
-                }
+                write_checked(&path, expected.unwrap_or_default(), text(plan, "content"))?;
                 if plan["yamlMapping"] == true
                     || (id == "cline"
                         && path.file_name().is_some_and(|name| name == "secrets.json"))
@@ -1020,7 +1042,19 @@ impl Pilot {
         Ok(recovery_paths(paths, legacy))
     }
     pub(super) fn restore_client_wiring(&self, only: Option<&str>) -> Result<()> {
-        restore_wiring_ledgers(&self.root, only, |id| self.wiring_recovery_paths(id))
+        complete_independent(
+            CLIENTS
+                .iter()
+                .filter(|id| only.is_none_or(|only| only == **id))
+                .map(|id| {
+                    if self.root.join(format!("client-wiring-{id}.json")).exists() {
+                        self.normalize_client_intent(id)?;
+                    }
+                    restore_wiring_ledgers(&self.root, Some(id), |client| {
+                        self.wiring_recovery_paths(client)
+                    })
+                }),
+        )
     }
 
     pub(super) fn restore_vscode_direct(&self) -> Result<()> {
@@ -1028,6 +1062,7 @@ impl Pilot {
         let Some(source) = read(&ledger)? else {
             return Ok(());
         };
+        self.normalize_client_intent("vscode")?;
         let plans: Vec<Value> = serde_json::from_str(&source).map_err(err)?;
         let allowed = self.wiring_recovery_paths("vscode")?;
         let mut ready = vec![];
@@ -1038,9 +1073,6 @@ impl Pilot {
             }
             checked_path(&path)?;
             let current = read(&path)?;
-            if current.is_none() && plan["beforeExisted"] == true {
-                return Err("Copilot 配置被删除，保留直连恢复证据".into());
-            }
             let restored = adapters::restore_group(current.as_deref().unwrap_or("[]"), &plan)?;
             ready.push((path, current, restored));
         }
@@ -1050,7 +1082,7 @@ impl Pilot {
         fs::remove_file(ledger).map_err(err)
     }
 
-    pub(super) fn write_vscode_direct(&self, restored: bool) -> Result<()> {
+    pub(super) fn write_vscode_direct(&self, _restored: bool) -> Result<()> {
         if self.active() {
             return Ok(());
         }
@@ -1079,13 +1111,6 @@ impl Pilot {
             || !self.client_discovery().management_supported("vscode")
         {
             return Ok(());
-        }
-        if !owned
-            && !restored
-            && self.client_route_snapshot("vscode")?["configDigest"]
-                != route.unwrap()["acceptedDigest"]
-        {
-            return Err("Copilot 配置已变化，原文件已保留，请重新确认接管".into());
         }
         let plans = adapters::vscode_direct_plans(self, provider)?;
         let ledger = self.root.join("client-direct-vscode.json");
@@ -1131,6 +1156,23 @@ fn restore_wiring_ledgers(
     only: Option<&str>,
     allowed_paths: impl Fn(&str) -> Result<Vec<PathBuf>>,
 ) -> Result<()> {
+    complete_independent(
+        CLIENTS
+            .iter()
+            .filter(|id| only.is_none_or(|only| only == **id))
+            .map(|id| {
+                file_write::retry_external_edit(|| {
+                    restore_wiring_ledger(root, Some(id), &allowed_paths)
+                })
+            }),
+    )
+}
+
+fn restore_wiring_ledger(
+    root: &Path,
+    only: Option<&str>,
+    allowed_paths: impl Fn(&str) -> Result<Vec<PathBuf>>,
+) -> Result<()> {
     let mut ready = vec![];
     for id in CLIENTS {
         if only.is_some_and(|x| x != *id) {
@@ -1148,13 +1190,14 @@ fn restore_wiring_ledgers(
                 return Err("客户端恢复路径不匹配，保留证据".into());
             }
             checked_path(&path)?;
-            let current = match read(&path)? {
+            let current_source = read(&path)?;
+            let current = match current_source.clone() {
                 Some(v) => v,
                 None if plan["beforeExisted"] == false => {
-                    ready.push((path, String::new(), ledger.clone(), true));
+                    ready.push((path, String::new(), String::new(), ledger.clone(), true));
                     continue;
                 }
-                None => return Err("客户端配置被删除，保留恢复证据".into()),
+                None => text(&plan, "before").to_owned(),
             };
             let mut restored = current.clone();
             if plan["toml"] == true {
@@ -1168,19 +1211,10 @@ fn restore_wiring_ledgers(
             } else if plan["env"] == true {
                 for p in plan["patches"].as_array().ok_or("恢复账本损坏")? {
                     let key = text(p, "key");
-                    checked_env(&current, key)?;
-                    if env_value(&current, key).as_deref() != p["managed"].as_str()
-                        && env_value(&current, key).as_deref() != p["before"].as_str()
-                    {
-                        return Err(format!(
-                            "{} 配置被外部修改，Gateway 与恢复证据已保留",
-                            ingress::label(id)
-                        ));
-                    }
                     restored = env_patch(&restored, key, p["before"].as_str());
                 }
             } else {
-                let v = parsed(&current)?;
+                parsed(&current)?;
                 for p in plan["patches"].as_array().ok_or("恢复账本损坏")? {
                     let keys: Vec<_> = p["path"]
                         .as_array()
@@ -1188,47 +1222,44 @@ fn restore_wiring_ledgers(
                         .iter()
                         .filter_map(Value::as_str)
                         .collect();
-                    if value_at(&v, &keys) != Some(&p["managed"])
-                        && value_at(&v, &keys)
-                            != if p["existed"] == true {
-                                Some(&p["before"])
-                            } else {
-                                None
-                            }
-                    {
-                        return Err(format!(
-                            "{} 配置被外部修改，Gateway 与恢复证据已保留",
-                            ingress::label(id)
-                        ));
-                    }
-                    restored = patch(
-                        &restored,
-                        &keys,
-                        if p["existed"] == true {
-                            Some(&p["before"])
-                        } else {
-                            None
-                        },
-                    )?;
+                    let latest = parsed(&restored)?;
+                    let previous = if p["existed"] == true {
+                        Some(&p["before"])
+                    } else {
+                        None
+                    };
+                    let updated = operation_intent::restore_json_fields(
+                        value_at(&latest, &keys),
+                        previous,
+                        Some(&p["managed"]),
+                    );
+                    restored = patch(&restored, &keys, updated.as_ref())?;
                 }
             }
             if current == text(&plan, "content") {
                 restored = text(&plan, "before").into();
             }
             let remove = current == text(&plan, "content") && plan["beforeExisted"] == false;
-            ready.push((path, restored, ledger.clone(), remove));
+            ready.push((
+                path,
+                current_source.unwrap_or_default(),
+                restored,
+                ledger.clone(),
+                remove,
+            ));
         }
     }
-    for (path, source, _, remove) in &ready {
+    complete_independent(ready.iter().map(|(path, current, restored, _, remove)| {
         if *remove {
             if path.exists() {
                 fs::remove_file(path).map_err(err)?;
             }
+            Ok(())
         } else {
-            write(path, source)?;
+            write_checked(path, current, restored)
         }
-    }
-    for (_, _, ledger, _) in ready {
+    }))?;
+    for (_, _, _, ledger, _) in ready {
         if ledger.exists() {
             fs::remove_file(ledger).map_err(err)?;
         }
@@ -1472,17 +1503,22 @@ mod current_client_contract_tests {
             fs::write(&ledger, json!([plan.clone()]).to_string()).unwrap();
             let allowed = recovery_paths(vec![current.clone()], Some(old.clone()));
             assert_eq!(allowed, vec![current.clone(), old.clone()]);
-            // Merely changing an allowlist must not relax owned-field checks.
+            // Explicit recovery overwrites owned fields at the verified old path.
             if id == "qwen-code" {
                 fs::write(
                     &old,
                     patch(&existing, &["model"], Some(&json!("user-model"))).unwrap(),
                 )
                 .unwrap();
-                assert!(restore_wiring_ledgers(&root, Some(id), |_| Ok(allowed.clone())).is_err());
-                assert!(ledger.exists());
+                restore_wiring_ledgers(&root, Some(id), |_| Ok(allowed.clone())).unwrap();
+                assert!(!ledger.exists());
+                assert_eq!(
+                    parsed(&fs::read_to_string(&old).unwrap()).unwrap()["model"],
+                    "original-model"
+                );
                 assert_eq!(fs::read(&current).unwrap(), current_bytes);
                 fs::write(&old, &existing).unwrap();
+                fs::write(&ledger, json!([plan.clone()]).to_string()).unwrap();
             }
             // An arbitrary ledger path is still refused, even with a valid patch.
             let outside = root.join("unowned.json");

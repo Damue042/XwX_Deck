@@ -1,6 +1,65 @@
 use super::*;
 pub(super) const ID: &str = "00000000-0000-4000-8000-000000157220";
 pub(super) const LEGACY_IDS: [&str; 2] = crate::edition::config::DESKTOP_LEGACY_IDS;
+const AUTH_FIELDS: [&str; 5] = [
+    "inferenceGatewayBaseUrl",
+    "inferenceGatewayApiKey",
+    "inferenceProvider",
+    "inferenceCredentialKind",
+    "inferenceGatewayAuthScheme",
+];
+#[derive(Clone)]
+pub(super) struct Partition {
+    snapshot: String,
+    prefixes: Vec<String>,
+    legacy_root: bool,
+}
+impl Partition {
+    pub(super) fn blocks(&self, path: &str) -> bool {
+        if matches!(path, "/responses" | "/v1/responses") {
+            return false;
+        }
+        if self.snapshot.len() != 64 {
+            return true;
+        }
+        if self
+            .prefixes
+            .iter()
+            .any(|prefix| path == prefix || path.starts_with(&format!("{prefix}/")))
+        {
+            return true;
+        }
+        // Unscoped Messages aliases cannot identify Desktop versus another
+        // caller. Quarantine rejects them before normalization or credentials;
+        // healthy CLI requests retain their explicit /_xwx/claude scope.
+        let unscoped = path.trim_matches('/');
+        if ["messages", "v1/messages", "anthropic/v1/messages"]
+            .iter()
+            .any(|base| unscoped == *base || unscoped.starts_with(&format!("{base}/")))
+        {
+            return true;
+        }
+        // Legacy Desktop used the root mount. Its private Messages/catalog
+        // traffic must not reconnect through a newly bound fixed-port server.
+        self.legacy_root
+            && !matches!(path, "/responses" | "/v1/responses")
+            && !["/_xwx/", "/clients/", "/backend-api/", "/codex/"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+    }
+}
+fn partition_snapshot(configs: &[Value], metadata: &Value, profile: &Value) -> String {
+    let auth = AUTH_FIELDS
+        .iter()
+        .map(|key| {
+            (
+                (*key).to_string(),
+                profile.get(*key).cloned().unwrap_or(Value::Null),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    storage::digest(json!({"modes":configs.iter().map(|v|v.get("deploymentMode")).collect::<Vec<_>>(),"appliedId":metadata.get("appliedId"),"auth":auth}).to_string().as_bytes())
+}
 fn object(path: &Path) -> Result<Value> {
     parse_object(&read(path)?)
 }
@@ -11,6 +70,63 @@ fn parse_object(source: &Option<String>) -> Result<Value> {
         return Err("Claude Desktop 配置不是对象".into());
     }
     Ok(value)
+}
+fn restore_profile(source: &Option<String>, ledger: &Value) -> Result<Option<String>> {
+    let previous = ledger["profile"].as_str().map(str::to_owned);
+    let mut current = parse_object(source)?;
+    let before = parse_object(&previous)?;
+    let written = parse_object(&ledger["writtenProfile"].as_str().map(str::to_owned))?;
+    for (key, value) in before.as_object().unwrap() {
+        if current.get(key).is_none() && written.get(key).is_none() {
+            current[key] = value.clone();
+        }
+    }
+    // Only the generated connection fields belong to this operation.
+    for key in [
+        "chatTabEnabled",
+        "disableDeploymentModeChooser",
+        "inferenceProvider",
+        "inferenceCredentialKind",
+        "inferenceGatewayAuthScheme",
+        "modelDiscoveryEnabled",
+        "modelCatalogEnabled",
+        "inferenceGatewayBaseUrl",
+        "inferenceGatewayApiKey",
+        "inferenceModels",
+    ] {
+        if let Some(value) = before.get(key) {
+            current[key] = value.clone();
+        } else {
+            current.as_object_mut().unwrap().remove(key);
+        }
+    }
+    if current == before {
+        return Ok(previous);
+    }
+    Ok(
+        if previous.is_none() && current.as_object().unwrap().is_empty() {
+            None
+        } else {
+            Some(current.to_string())
+        },
+    )
+}
+fn rebase_change(
+    current: &Option<String>,
+    before: &Option<String>,
+    after: &Option<String>,
+) -> Result<Option<String>> {
+    if current == before || current == after {
+        return Ok(after.clone());
+    }
+    let Some(after) = after else {
+        return Ok(None);
+    };
+    let mut latest = parse_object(current)?;
+    let previous = parse_object(before)?;
+    let desired = parse_object(&Some(after.clone()))?;
+    settings::merge_intent(&previous, &desired, &mut latest);
+    Ok(Some(latest.to_string()))
 }
 fn native(id: &str) -> bool {
     static FOREIGN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -44,6 +160,7 @@ fn conversational(entry: &Value) -> bool {
                         "openai-responses",
                         "responses",
                         "chat-completions",
+                        "gemini",
                     ]
                     .iter()
                     .any(|p| v == p)
@@ -93,6 +210,89 @@ pub(super) fn request_model(
 }
 
 impl Pilot {
+    fn desktop_context(&self) -> (Option<u16>, Option<Partition>) {
+        self.gateway
+            .as_ref()
+            .map(|g| {
+                (
+                    Some(g.port),
+                    g.routes
+                        .read()
+                        .ok()
+                        .and_then(|r| r.desktop_partition.clone()),
+                )
+            })
+            .unwrap_or((None, None))
+    }
+    pub(super) fn desktop_partition(&self) -> Result<Option<Partition>> {
+        let Some(source) = read(&self.root.join("desktop-partition.json"))? else {
+            return Ok(None);
+        };
+        let proof: Value = serde_json::from_str(&source).unwrap_or_else(|_| json!({
+            "snapshot": storage::digest(source.as_bytes()), "prefixes":["/claude-desktop"], "legacyRoot":true
+        }));
+        Ok(Some(Partition {
+            snapshot: proof["snapshot"].as_str().unwrap_or("").to_string(),
+            prefixes: proof["prefixes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            legacy_root: proof["legacyRoot"] == true,
+        }))
+    }
+    fn retain_desktop_partition(&self, ledger: &Value) -> Result<()> {
+        if ledger["local"] != true && ledger.get("quarantine").is_none() {
+            return Ok(());
+        }
+        let (_, _, profile) = self.desktop_paths();
+        let current = object(&profile)?;
+        let written: Value = ledger["writtenProfile"]
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let mut prefixes = vec!["/claude-desktop".to_string()];
+        let mut legacy_root = ledger["quarantine"]["legacyRoot"] == true;
+        for value in [&current, &written] {
+            if let Some(base) = value["inferenceGatewayBaseUrl"].as_str() {
+                if let Ok(url) = reqwest::Url::parse(base) {
+                    if matches!(
+                        url.host_str(),
+                        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+                    ) {
+                        let path = url.path().trim_end_matches('/');
+                        if path.is_empty() {
+                            legacy_root = true;
+                        } else if !prefixes.iter().any(|p| p == path) {
+                            prefixes.push(path.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(previous) = self.desktop_partition()? {
+            legacy_root |= previous.legacy_root;
+            for prefix in previous.prefixes {
+                if !prefixes.contains(&prefix) {
+                    prefixes.push(prefix);
+                }
+            }
+        }
+        // Preserve stale ingress evidence separately from routing restoration.
+        // Stopping can restore files and close its listener without accepting old credentials on the next listener.
+        write(&self.root.join("desktop-partition.json"), &json!({
+            "snapshot":partition_snapshot(&[], &Value::Null, &current), "prefixes":prefixes, "legacyRoot":legacy_root
+        }).to_string())
+    }
+    pub(super) fn prepare_desktop_partition(&mut self) -> Result<()> {
+        if let Some(source) = read(&self.root.join("desktop-ledger.json"))? {
+            let ledger: Value = serde_json::from_str(&source).map_err(err)?;
+            self.retain_desktop_partition(&ledger)?;
+        }
+        Ok(())
+    }
     pub(super) fn refresh_desktop_selection(&mut self) -> Result<()> {
         let result = self.desktop_apply(self.gateway.as_ref().map(|g| g.port));
         if let Err(error) = result {
@@ -126,7 +326,10 @@ impl Pilot {
     }
     pub(super) fn desktop_snapshot(&self) -> Result<Value> {
         let mut snapshot = self.desktop_snapshot_inner()?;
-        if let Some(warning) = self.settings.claude_desktop["syncWarning"].as_str() {
+        if snapshot["quarantined"] == true {
+            snapshot["warning"] = json!("Claude Desktop 的外部认证已保留，该入口已暂停；请确认该客户端后重新授权。其他客户端可继续使用。");
+            snapshot["detail"] = snapshot["warning"].clone();
+        } else if let Some(warning) = self.settings.claude_desktop["syncWarning"].as_str() {
             snapshot["warning"] = json!(warning);
             snapshot["detail"] = json!(warning);
         }
@@ -141,6 +344,21 @@ impl Pilot {
             );
         };
         let ledger: Value = serde_json::from_str(&source).map_err(err)?;
+        if ledger.get("quarantine").is_some() {
+            return Ok(
+                json!({"enabled":enabled,"supported":true,"active":false,"quarantined":true,"ownershipReleased":true,"modelCount":0}),
+            );
+        }
+        if ledger["released"] == true {
+            return Ok(
+                json!({"enabled":enabled,"supported":true,"active":false,"ownershipReleased":true,"modelCount":0,"detail":"外部 Claude Desktop 选择已保留，自动同步已暂停"}),
+            );
+        }
+        if ledger["restored"] == true {
+            return Ok(
+                json!({"enabled":enabled,"supported":true,"active":false,"modelCount":0,"detail":"外部 Claude Desktop 字段已保留，等待连接刷新"}),
+            );
+        }
         let (configs, meta, profile) = self.desktop_paths();
         if ledger["writtenMode"] == "1p" {
             let active = configs
@@ -151,7 +369,12 @@ impl Pilot {
             );
         }
         let config = object(&profile)?;
-        let active = read(&profile)?.as_deref() == ledger["writtenProfile"].as_str()
+        let written = parse_object(&ledger["writtenProfile"].as_str().map(str::to_string))?;
+        let active = written
+            .as_object()
+            .unwrap()
+            .iter()
+            .all(|(key, value)| config.get(key) == Some(value))
             && object(&meta)?["appliedId"] == ID
             && configs
                 .iter()
@@ -161,28 +384,29 @@ impl Pilot {
         )
     }
     pub(super) fn desktop_restore(&self) -> Result<()> {
-        self.desktop_restore_impl(true)
+        file_write::retry_external_edit(|| self.desktop_restore_impl(true, None, None))
     }
-    pub(super) fn desktop_preflight(&self) -> Result<()> {
-        self.desktop_restore_impl(false)
-    }
-    fn desktop_restore_impl(&self, apply: bool) -> Result<()> {
+    fn desktop_restore_impl(
+        &self,
+        apply: bool,
+        _active_port: Option<u16>,
+        _partition: Option<&Partition>,
+    ) -> Result<()> {
+        if !apply {
+            return Ok(());
+        }
         let file = self.root.join("desktop-ledger.json");
         let Some(source) = read(&file)? else {
             return Ok(());
         };
         let ledger: Value = serde_json::from_str(&source).map_err(err)?;
+        self.retain_desktop_partition(&ledger)?;
         let (configs, meta, profile) = self.desktop_paths();
         let mut writes = vec![];
         for (index, path) in configs.iter().enumerate() {
             let source = read(path)?;
             let mut current = parse_object(&source)?;
             let before = &ledger["configs"][index];
-            if current["deploymentMode"] != ledger["writtenMode"]
-                && current.get("deploymentMode") != before.get("deploymentMode")
-            {
-                return Err("外部 Claude Desktop 模式变化已保留".into());
-            }
             if let Some(value) = before.get("deploymentMode") {
                 current["deploymentMode"] = value.clone();
             } else {
@@ -199,26 +423,9 @@ impl Pilot {
         }
         if ledger["writtenMode"] == "3p" {
             let profile_source = read(&profile)?;
-            if profile_source.as_deref() != ledger["writtenProfile"].as_str()
-                && profile_source.as_deref() != ledger["profile"].as_str()
-            {
-                return Err("外部 Claude Desktop profile 变化已保留".into());
-            }
             let meta_source = read(&meta)?;
             let mut current = parse_object(&meta_source)?;
-            if current["appliedId"] != ID
-                && current.get("appliedId") != ledger["meta"].get("appliedId")
-            {
-                return Err("Claude Desktop 已选择其他 profile，选择已保留".into());
-            }
             let entries = current["entries"].as_array().cloned().unwrap_or_default();
-            let owned = entries.iter().find(|e| e["id"] == ID);
-            let previous_entry = ledger["meta"]["entries"]
-                .as_array()
-                .and_then(|e| e.iter().find(|e| e["id"] == ID));
-            if owned.is_some_and(|e| e["name"] != "XwX Deck" && Some(e) != previous_entry) {
-                return Err("外部 Claude Desktop profile 名称变化已保留".into());
-            }
             let mut entries: Vec<_> = entries.into_iter().filter(|e| e["id"] != ID).collect();
             if let Some(entry) = ledger["meta"]["entries"]
                 .as_array()
@@ -246,27 +453,47 @@ impl Pilot {
             writes.push((meta, meta_source, next));
             writes.push((
                 profile,
-                profile_source,
-                ledger["profile"].as_str().map(str::to_string),
+                profile_source.clone(),
+                restore_profile(&profile_source, &ledger)?,
             ));
-        }
-        // All conflicts are checked before the first write.
-        if !apply {
-            return Ok(());
         }
         writes.push((file, Some(source), None));
         self.desktop_commit(writes)
     }
     pub(super) fn desktop_apply(&self, port: Option<u16>) -> Result<()> {
+        let (_, partition) = self.desktop_context();
+        self.desktop_apply_for(port, partition.as_ref())
+    }
+    pub(super) fn desktop_apply_for(
+        &self,
+        port: Option<u16>,
+        partition: Option<&Partition>,
+    ) -> Result<()> {
         if self.settings.claude_desktop["syncEnabled"] != true {
             return Ok(());
         }
         let file = self.root.join("desktop-ledger.json");
+        if read(&file)?
+            .map(|s| serde_json::from_str::<Value>(&s).map_err(err))
+            .transpose()?
+            .is_some_and(|ledger| ledger["released"] == true || ledger["restored"] == true)
+        {
+            // Recheck actual dependency before either released/restored
+            // shortcut, and persist any fresh external takeover first.
+            self.desktop_restore_impl(true, port, partition)?;
+            if read(&file)?
+                .map(|s| serde_json::from_str::<Value>(&s).map_err(err))
+                .transpose()?
+                .is_some_and(|ledger| ledger["released"] == true)
+            {
+                return Ok(());
+            }
+        }
         let Some(provider) = self.selected_for("claude") else {
-            return self.desktop_apply_official();
+            return self.desktop_apply_official(port, partition);
         };
         if self.needs_gateway(provider, "claude") && port.is_none() {
-            self.desktop_restore()?;
+            self.desktop_restore_impl(true, port, partition)?;
             return Ok(());
         }
         let mut models = vec![];
@@ -375,25 +602,17 @@ impl Pilot {
             let source = read(path)?;
             let current = parse_object(&source)?;
             config_sources.push(source);
-            if original
-                .as_ref()
-                .is_some_and(|l| current["deploymentMode"] != l["writtenMode"])
-            {
-                return Err("外部 Claude Desktop 配置变化已保留".into());
-            }
             config_values.push(current);
         }
         let meta_source = read(&meta)?;
         let profile_source = read(&profile)?;
         let mut metadata = parse_object(&meta_source)?;
-        if let Some(ref ledger) = original {
-            if ledger["writtenMode"] == "3p"
-                && (profile_source.as_deref() != ledger["writtenProfile"].as_str()
-                    || metadata["appliedId"] != ID)
-            {
-                return Err("外部 Claude Desktop profile 变化已保留".into());
-            }
+        let mut profile_value = parse_object(&profile_source)?;
+        let written_profile: Value = serde_json::from_str(&profile_content).map_err(err)?;
+        for (key, value) in written_profile.as_object().ok_or("Desktop profile 无效")? {
+            profile_value[key] = value.clone();
         }
+        let profile_content = profile_value.to_string();
         let mut ledger=original.unwrap_or_else(||json!({"configs":config_values,"configExisted":config_sources.iter().map(Option::is_some).collect::<Vec<_>>(),"meta":metadata,"metaExisted":meta_source.is_some(),"profile":profile_source}));
         // Official mode only owns deploymentMode. The user may have edited or
         // selected a library profile since then; capture that current baseline
@@ -404,7 +623,9 @@ impl Pilot {
             ledger["profile"] = json!(profile_source);
         }
         ledger["writtenMode"] = json!("3p");
-        ledger["writtenProfile"] = json!(profile_content);
+        // Only record fields Deck actually wrote. Recording the merged
+        // document here would adopt user additions and delete them on stop.
+        ledger["writtenProfile"] = json!(written_profile.to_string());
         ledger["aliases"] = json!(aliases);
         ledger["local"] = json!(port.is_some());
         // Durable ownership evidence is written before routing a Desktop client to localhost.
@@ -416,19 +637,32 @@ impl Pilot {
             changes.push((path, before, Some(current.to_string())));
         }
         let mut entries = metadata["entries"].as_array().cloned().unwrap_or_default();
-        entries.retain(|e| e["id"] != ID);
-        entries.push(json!({"id":ID,"name":"XwX Deck"}));
+        if !entries.iter().any(|entry| entry["id"] == ID) {
+            entries.push(json!({"id":ID,"name":"XwX Deck"}));
+        }
         metadata["entries"] = json!(entries);
         metadata["appliedId"] = json!(ID);
         changes.push((meta, meta_source, Some(metadata.to_string())));
         changes.push((profile, profile_source, Some(profile_content)));
-        self.desktop_commit(changes)
+        self.desktop_commit(changes)?;
+        if port.is_some() {
+            match fs::remove_file(self.root.join("desktop-partition.json")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(err(e)),
+            }
+        }
+        Ok(())
     }
-    fn desktop_apply_official(&self) -> Result<()> {
+    fn desktop_apply_official(
+        &self,
+        port: Option<u16>,
+        partition: Option<&Partition>,
+    ) -> Result<()> {
         let file = self.root.join("desktop-ledger.json");
         if let Some(source) = read(&file)? {
             let ledger: Value = serde_json::from_str(&source).map_err(err)?;
-            if ledger["writtenMode"] == "1p" {
+            if ledger["writtenMode"] == "1p" && ledger["restored"] != true {
                 let (configs, _, _) = self.desktop_paths();
                 if configs
                     .iter()
@@ -436,9 +670,9 @@ impl Pilot {
                 {
                     return Ok(());
                 }
-                return Err("Claude Desktop 官方模式已被外部修改，原配置已保留".into());
+                // Continue through restoration and apply the requested official mode.
             }
-            self.desktop_restore()?;
+            self.desktop_restore_impl(true, port, partition)?;
         }
         let (configs, meta, profile) = self.desktop_paths();
         let sources: Vec<_> = configs.iter().map(|p| read(p)).collect::<Result<_>>()?;
@@ -446,19 +680,58 @@ impl Pilot {
         let meta_source = read(&meta)?;
         let metadata = parse_object(&meta_source)?;
         let profile_source = read(&profile)?;
-        let ledger = json!({"configs":values,"configExisted":sources.iter().map(Option::is_some).collect::<Vec<_>>(),"meta":metadata,"metaExisted":meta_source.is_some(),"profile":profile_source,"writtenMode":"1p","local":false,"aliases":{}});
-        let mut changes = vec![(file, None, Some(ledger.to_string()))];
-        for ((path, source), mut current) in configs.into_iter().zip(sources).zip(values) {
+        let ledger_source = read(&file)?;
+        let previous = ledger_source
+            .as_ref()
+            .map(|s| serde_json::from_str::<Value>(s).map_err(err))
+            .transpose()?
+            .unwrap_or(Value::Null);
+        let preserved_modes = previous["preservedConfigIndices"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let ledger = json!({"configs":values,"configExisted":sources.iter().map(Option::is_some).collect::<Vec<_>>(),"meta":metadata,"metaExisted":meta_source.is_some(),"profile":profile_source,"writtenMode":"1p","local":false,"aliases":{},"preservedProfileFields":previous["preservedProfileFields"],"preservedConfigIndices":preserved_modes});
+        let mut changes = vec![(file, ledger_source, Some(ledger.to_string()))];
+        for (index, ((path, source), mut current)) in
+            configs.into_iter().zip(sources).zip(values).enumerate()
+        {
+            if preserved_modes.contains(&json!(index)) {
+                continue;
+            }
             current["deploymentMode"] = json!("1p");
             changes.push((path, source, Some(current.to_string())));
         }
         self.desktop_commit(changes)
     }
+    pub(super) fn desktop_reauthorize(&self) -> Result<()> {
+        let path = self.root.join("desktop-ledger.json");
+        if let Some(source) = read(&path)? {
+            let ledger: Value = serde_json::from_str(&source).map_err(err)?;
+            if ledger["released"] == true
+                || ledger["restored"] == true
+                || ledger["preservedProfileFields"]
+                    .as_array()
+                    .is_some_and(|fields| !fields.is_empty())
+                || ledger["preservedConfigIndices"]
+                    .as_array()
+                    .is_some_and(|indices| !indices.is_empty())
+            {
+                write(
+                    &self
+                        .root
+                        .join(format!("desktop-released-{}.json", millis())),
+                    &source,
+                )?;
+                self.desktop_commit(vec![(path, Some(source), None)])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn replace(path: &Path, before: &Option<String>, after: &Option<String>) -> Result<()> {
     if read(path)? != *before {
-        return Err("Claude Desktop 文件被外部修改，原内容已保留".into());
+        return Err("配置在写入前被其他软件修改，正在合并最新内容".into());
     }
     if before == after {
         return Ok(());
@@ -477,9 +750,9 @@ fn replace(path: &Path, before: &Option<String>, after: &Option<String>) -> Resu
                 return Err("Claude Desktop 配置目录发生变化，未写入".into());
             }
             if read(path)? != *before {
-                return Err("Claude Desktop 写入前内容发生变化，已保留".into());
+                return Err("配置在写入前被其他软件修改，正在合并最新内容".into());
             }
-            write(path, content)
+            write_checked(path, before.as_deref().unwrap_or_default(), content)
         }
         None => {
             if before.is_some() {
@@ -510,17 +783,15 @@ impl Pilot {
         changes: Vec<(PathBuf, Option<String>, Option<String>)>,
     ) -> Result<()> {
         let journal = self.root.join("desktop-recovery.json");
-        if read(&journal)?.is_some() {
-            return Err("Claude Desktop 先前操作尚待恢复，未覆盖恢复记录".into());
+        if let Some(pending) = read(&journal)? {
+            self.backup_client_repair("pending-desktop-transaction", &pending)?;
+            fs::remove_file(&journal).map_err(err)?;
         }
         let allowed = self.desktop_allowed_paths();
         let mut unique = std::collections::HashSet::new();
-        for (path, before, _) in &changes {
+        for (path, _, _) in &changes {
             if !allowed.contains(path) || !unique.insert(path.clone()) {
                 return Err("Claude Desktop 事务路径无效".into());
-            }
-            if read(path)? != *before {
-                return Err("Claude Desktop 配置已被外部修改，未开始写入".into());
             }
         }
         let rows: Vec<_> = changes
@@ -528,18 +799,19 @@ impl Pilot {
             .map(|(path, before, after)| json!({"path":path,"before":before,"after":after}))
             .collect();
         let source = json!({"version":1,"changes":rows}).to_string();
+        self.backup_client_repair("desktop-transaction", &source)?;
         write(&journal, &source)?;
-        for (path, before, after) in &changes {
-            if let Err(error) = replace(path, before, after) {
-                let rollback = self.recover_desktop_transaction();
-                return Err(match rollback {
-                    Ok(()) => error,
-                    Err(e) => format!("{error}；{e}"),
-                });
-            }
-        }
+        complete_independent(changes.iter().map(|(path, before, after)| {
+            file_write::retry_external_edit(|| {
+                let current = read(path)?;
+                let updated = rebase_change(&current, before, after)?;
+                replace(path, &current, &updated)
+            })
+        }))?;
         if read(&journal)?.as_deref() != Some(&source) {
-            return Err("Claude Desktop 提交期间恢复账本被外部修改，已保留".into());
+            if let Some(external) = read(&journal)? {
+                self.backup_client_repair("desktop-journal", &external)?;
+            }
         }
         fs::remove_file(journal).map_err(err)
     }
@@ -558,38 +830,27 @@ impl Pilot {
             return Err("Claude Desktop 恢复版本无效".into());
         }
         let allowed = self.desktop_allowed_paths();
-        let mut rows = vec![];
         let mut unique = std::collections::HashSet::new();
-        let mut complete = true;
+        let mut results = vec![];
         for row in changes {
             let file = PathBuf::from(text(row, "path"));
             if !allowed.contains(&file) || !unique.insert(file.clone()) {
-                return Err("Claude Desktop 恢复路径不匹配，未写入".into());
-            }
-            for key in ["before", "after"] {
-                if !row[key].is_null() && !row[key].is_string() {
-                    return Err("Claude Desktop 恢复内容无效".into());
-                }
+                results.push(Err("Claude Desktop 恢复路径不匹配，未写入".into()));
+                continue;
             }
             let before = row["before"].as_str().map(str::to_string);
             let after = row["after"].as_str().map(str::to_string);
-            let current = read(&file)?;
-            if current != before && current != after {
-                return Err(
-                    "Claude Desktop 外部修改已保留；事务与加密备份仍保留，可恢复后重试".into(),
-                );
-            }
-            complete &= current == after;
-            rows.push((file, current, before));
+            results.push(file_write::retry_external_edit(|| {
+                let current = read(&file)?;
+                let updated = rebase_change(&current, &before, &after)?;
+                replace(&file, &current, &updated)
+            }));
         }
-        // Check every file before restoring any; repeat byte comparison per write.
-        if !complete {
-            for (file, current, before) in rows.into_iter().rev() {
-                replace(&file, &current, &before)?;
-            }
-        }
+        complete_independent(results)?;
         if read(&path)?.as_deref() != Some(&source) {
-            return Err("Claude Desktop 恢复账本被外部修改，已保留".into());
+            if let Some(external) = read(&path)? {
+                self.backup_client_repair("desktop-journal", &external)?;
+            }
         }
         fs::remove_file(path).map_err(err)
     }
@@ -598,6 +859,20 @@ impl Pilot {
 #[cfg(test)]
 mod role_model_tests {
     use super::*;
+
+    #[test]
+    fn gemini_conversation_is_bridgeable_but_not_a_native_desktop_model_id() {
+        assert!(conversational(
+            &json!({"id":"gemini-test","protocols":["gemini"],"outputModalities":["text"]})
+        ));
+        assert!(!native("gemini-test"));
+        assert!(!conversational(
+            &json!({"id":"embedding-test","protocols":["gemini"],"outputModalities":["embedding"]})
+        ));
+        assert!(!conversational(
+            &json!({"id":"unknown","protocols":["unsupported"]})
+        ));
+    }
 
     #[test]
     fn concrete_role_targets_are_not_remapped_through_another_role() {

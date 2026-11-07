@@ -170,7 +170,7 @@ export function CodexEnhancements({ enhancements, usageOnly = false, onUpdate, o
             checked={enhancements.preserveOfficialLogin === true}
             busy={busyAuth}
             ariaLabel={t("切换第三方模型服务时保留现有的 OAuth 或 OpenAI API Key")}
-            title={t("适用于 ChatGPT OAuth 和 OpenAI API Key")}
+            title={t("开启时保留客户端的官方登录状态。关闭不会删除登录凭据，Trace 的 xwx_deck 标识也不代表第三方账号。")}
             onToggle={handleAuth}
           />
         </div>

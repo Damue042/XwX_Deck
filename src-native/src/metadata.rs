@@ -273,6 +273,7 @@ impl Metadata {
             if store.prices != prices {
                 store.prices = prices;
                 store.refresh_legacy_costs();
+                let _ = store.events.send("event: pricing\ndata: {}\n\n".into());
             }
         }
         let result = json!({"status":if errors.is_empty(){"ready"}else{"partial"},"atMs":millis(),"revision":event["revision"],"reason":event["reason"],"topics":topics,"errors":errors,"refreshedModels":refreshed_models,"modelsDevCount":cache["modelsDev"].as_array().map(Vec::len).unwrap_or(0)});

@@ -85,10 +85,9 @@ try{
   const conflict=join(sandbox,'trace-restore-conflict');await seed(conflict);await rpc('switchClientProvider',{client:'codex',providerId:'reset-fixture'});
   const active=await rpc('toggleTracing',true);const activeSource=await readFile(join(conflict,'codex/config.toml'),'utf8');
   assert.ok(activeSource.includes(active.localBaseUrl));await writeFile(join(conflict,'codex/config.toml'),activeSource.replaceAll(active.localBaseUrl,'http://127.0.0.1:9999/v1'));
-  const blocked=await call('resetApplication',{resetClientConfigs:false});assert.equal(blocked.ok,false);assert.match(blocked.error,/外部|恢复|冲突/);
-  assert.equal((await rpc('getState')).tracingEnabled,true);assert.equal(await exists(join(conflict,'application-reset-result.json')),false);
-  await writeFile(join(conflict,'codex/config.toml'),activeSource);await rpc('toggleTracing',false);await stop();
-  pass('a Trace restoration conflict rejects reset before manager exit or archiving, preserves the live recovery route and allows an explicit corrected retry');
+  await reset(conflict,false);assert.equal((await result(conflict)).status,'completed');
+  assert.equal(await readFile(join(conflict,'codex/sessions/history.jsonl'),'utf8'),'opaque conversation body\n');
+  pass('reset completes despite a conflicting Trace overlay, stops the Gateway and preserves client history');
 
   const drift=join(sandbox,'external-drift');await seed(drift);const driftReset=await reset(drift,false);
   const source=await readFile(join(drift,'settings.json'),'utf8');await writeFile(join(drift,'settings.json'),source+' ');

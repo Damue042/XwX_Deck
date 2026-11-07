@@ -13,7 +13,7 @@ export interface OverflowTab { id: string; label: string; }
 export function OverflowTabs({ items, value, label, onSelect, disabled, id, tabId, tabData, action }: {
   items: readonly OverflowTab[]; value: string; label: string; onSelect: (id: string) => void;
   disabled?: boolean; id?: string; tabId?: (id: string) => string; tabData?: string;
-  action?: { label: string; onClick: () => void; id?: string };
+  action?: { label: string; onClick: () => void; id?: string; iconOnly?: boolean };
 }): React.ReactElement {
   const container = React.useRef<HTMLDivElement>(null);
   const measurements = React.useRef<HTMLDivElement>(null);
@@ -64,8 +64,8 @@ export function OverflowTabs({ items, value, label, onSelect, disabled, id, tabI
     <div ref={measurements} className="overflow-tab-measure" aria-hidden="true">
       {items.map(item => <span key={item.id}>{item.label}</span>)}
     </div>
-    {action && <span ref={actionMeasurement} className="btn control-ghost overflow-tabs-action overflow-tabs-action-measure" aria-hidden="true">
-      <Plus aria-hidden="true" /><span>{action.label}</span>
+    {action && <span ref={actionMeasurement} className={`btn control-ghost overflow-tabs-action overflow-tabs-action-measure${action.iconOnly ? ' overflow-tabs-action-icon' : ''}`} aria-hidden="true">
+      <Plus aria-hidden="true" />{!action.iconOnly && <span>{action.label}</span>}
     </span>}
     <Group className="overflow-tabs-surface" aria-label={label}>
     <TabsList id={id} aria-label={label} className="overflow-tabs-list">
@@ -94,9 +94,9 @@ export function OverflowTabs({ items, value, label, onSelect, disabled, id, tabI
         </div>}
       </ComboboxPopup>
     </Combobox>}
-    {!overflow && action && <Button id={action.id} variant="ghost" className="overflow-tabs-action"
-      disabled={disabled} onClick={action.onClick}>
-      <Plus aria-hidden="true" /><span>{action.label}</span>
+    {!overflow && action && <Button id={action.id} variant="ghost" className={`overflow-tabs-action${action.iconOnly ? ' overflow-tabs-action-icon' : ''}`}
+      disabled={disabled} onClick={action.onClick} aria-label={action.iconOnly ? action.label : undefined} title={action.iconOnly ? action.label : undefined}>
+      <Plus aria-hidden="true" />{!action.iconOnly && <span>{action.label}</span>}
     </Button>}
     </Group>
   </div>;

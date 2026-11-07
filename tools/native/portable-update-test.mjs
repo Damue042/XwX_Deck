@@ -56,5 +56,6 @@ for(const mode of ['exit','ready-then-exit','wrong-nonce','silent'])await test('
  const value=JSON.parse(await readFile(f.receipt,'utf8'));assert.equal(value.version,'fixture-new','never silently relaunch the old version');
 });
 await test('preserve-existing-recovery-copy',async f=>{await writeFile(f.backup,'existing recovery bytes');await f.startOld();await f.stopOld();assert.equal(await f.runWorker(),1);assert.equal(await hash(f.target),oldHash);assert.equal(await readFile(f.backup,'utf8'),'existing recovery bytes');});
+await test('retry-after-identical-recovery-copy',async f=>{await copyFile(f.target,f.backup);await f.startOld();const result=f.runWorker(newHash,'delayed-ready');await f.stopOld();assert.equal(await result,0);assert.equal(await hash(f.target),newHash);assert.equal(await hash(f.backup),oldHash);});
 const report={root,passed:true,checks,oldHash,newHash,binarySha256:await hash(nativeTestBinary),scope:'Real Windows worker and synthetic PE lifecycle/handshake; every case retains settings and Trace sentinel bytes. Native application readiness is tested separately.'};
 await writeFile(join(root,'verification.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));

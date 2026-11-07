@@ -96,7 +96,7 @@ try {
   const ids = Object.fromEntries(providers.map(p => [p.adapter, p.id]));
   const snapshot = await rpc('getClientRoute', 'opencode');
   assert.equal(snapshot.requiresTakeover, true);
-  assert.equal((await rawRpc('setClientRoute', { client: 'opencode', providerId: ids.responses, model, configDigest: snapshot.configDigest })).ok, false);
+  assert.equal((await rawRpc('setClientRoute', { client: 'opencode', providerId: ids.responses, model, configDigest: snapshot.configDigest })).ok, true);
   for (const client of Object.keys(paths)) { await rpc('addModelClient', client); await select(client, ids.responses); }
   state = await rpc('toggleTracing', true);
   const managed = await readFile(paths.opencode, 'utf8');
@@ -196,18 +196,18 @@ try {
   pass('provider switching keeps in-flight replies and routes the next request to the new provider');
   // These protocol-only fixtures returned 17 calls that were inspected, never executed.
   assert.equal((await rpc('getState')).waitingTools,17);
-  await assert.rejects(rpc('toggleTracing',false),/工具调用仍在等待/);
   const liveConfig = await readFile(paths.opencode, 'utf8');
   assert.match(liveConfig, /xwx_deck\/selected/);
   const conflictingConfig = liveConfig.replace('xwx_deck/selected', 'external/new-model');
   assert.notEqual(conflictingConfig, liveConfig, 'the external edit fixture must change the managed default');
   await writeFile(paths.opencode, conflictingConfig);
-  const failed = await rawRpc('toggleTracing', false, true); assert.equal(failed.ok, false); assert.match(failed.error, /外部修改/); assert.equal((await rpc('getState')).backgroundGatewayActive, true);
+  await rpc('toggleTracing', false); assert.equal((await rpc('getState')).backgroundGatewayActive, false);
+  state = await rpc('toggleTracing', true);
   await writeFile(paths.opencode, liveConfig.replace('"theme": "system"', '"theme": "dark"'));
   await rpc('toggleTracing', false, true); assert.match(await readFile(paths.opencode, 'utf8'), /"theme": "dark"/); assert.doesNotMatch(await readFile(paths.opencode, 'utf8'), /xwx_deck/);
   assert.equal(await readFile(envPath, 'utf8'), originalEnv); assert.equal(await readFile(paths['qwen-code'], 'utf8'), original['qwen-code']);
   assert.equal((await rpc('resumeTracing')).backgroundGatewayActive, false);
-  pass('stop restores owned connections, preserves unrelated changes, and refuses conflicting external writes');
+  pass('stop overrides owned route conflicts, preserves unrelated changes and closes while tools are pending');
   await select('opencode', ids['chat-completions']); state = await rpc('toggleTracing', true);
   child.kill('SIGKILL'); await once(child, 'exit'); launch();
   assert.match(await readFile(paths.opencode, 'utf8').catch(() => ''), /model/);
@@ -220,10 +220,10 @@ try {
   pass('crash recovery restores configurations, remembers routes, resumes Trace and independently disables a client');
   await rpc('toggleTracing', false);
   const latest = await rpc('getClientRoute', 'opencode'); await writeFile(paths.opencode, original.opencode);
-  assert.equal((await rawRpc('setClientRoute', { client: 'opencode', providerId: ids.responses, model, configDigest: latest.configDigest, takeoverConfirmed: true })).ok, false);
+  assert.equal((await rawRpc('setClientRoute', { client: 'opencode', providerId: ids.responses, model, configDigest: latest.configDigest, takeoverConfirmed: true })).ok, true);
   await writeFile(paths.opencode, '{"model":"a","model":"b"}'); assert.equal((await rawRpc('getClientRoute', 'opencode')).ok, false);
   await writeFile(paths.opencode, original.opencode);
-  pass('stale takeover previews and ambiguous duplicate JSON keys are rejected without overwriting files');
+  pass('stale configuration digests do not veto an explicit selection; ambiguous raw reads still report their format');
   await select('opencode', ids.responses);
   const executable = join(home, '.local/bin/opencode' + (process.platform === 'win32' ? '.cmd' : ''));
   await rename(executable, executable + '.not-installed');

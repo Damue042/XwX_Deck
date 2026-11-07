@@ -28,7 +28,13 @@
       const preferred = matches.filter(row => (row.referencePriority || 0) === best);
       const canonical = new Set(preferred.map(row => norm(row.canonicalModelId || row.modelId || row.tokens?.[0])));
 
-      if (canonical.size !== 1) return undefined;
+      if (canonical.size !== 1) {
+        // Resolve contradictory reseller aliases only when a unique primary
+        // spelling exists at the same source priority (4.5 vs 4-5, not a date).
+        if (level !== 1 || id.includes('/')) return undefined;
+        const primary = rows.filter(row => (row.referencePriority || 0) === best && (row.canonicalModelId || !String(row.modelId || row.tokens?.[0] || '').includes('/')) && [row.modelId || row.tokens?.[0],row.canonicalModelId].filter(Boolean).some(name => key(name) === key(id)));
+        return new Set(primary.map(row => norm(row.canonicalModelId || row.modelId || row.tokens?.[0]))).size === 1 ? primary[0] : undefined;
+      }
       return preferred[0];
     }
     return undefined;
@@ -46,10 +52,31 @@
     for (const [field,source] of Object.entries({cacheRead:'cache_read',cacheWrite:'cache_write',cacheWrite1h:'cache_write_1h',reasoning:'reasoning',inputAudio:'input_audio',outputAudio:'output_audio'})) if (finite(cost[source])) out[field]=cost[source];
     return out;
   }
+  // models.dev can point a separately priced owner variant, such as a highspeed
+  // tier, at its base model. The owner's own list price keeps that variant distinct.
+  function pricedVariantTarget(provider,id,model,catalog,target) {
+    const slash = target.indexOf('/'), owner = target.slice(0,slash), base = target.slice(slash+1);
+    if (slash < 0 || ownerId(owner) !== ownerId(provider) || !base || base === norm(id)) return target;
+    const baseModel = Object.entries(catalog.models || {}).find(([other]) => norm(other) === base)?.[1];
+    const own = rates(model.cost), other = rates(baseModel?.cost);
+    return own && other && (own.input !== other.input || own.output !== other.output) ? norm(owner+'/'+id) : target;
+  }
   function parseModelsDevReferencePrices(data) {
+    // A lab can also host another lab's models. A unique declared identity is
+    // stronger evidence than assuming every row belongs to its provider.
+    const declared = new Map();
+    for (const [provider,p] of Object.entries(data || {})) for (const [id,model] of Object.entries(p.models || {})) {
+      if (!model.canonical_model_id) continue;
+      const target = pricedVariantTarget(provider,id,model,p,norm(model.canonical_model_id));
+      const identity = key(id);
+      if (!declared.has(identity)) declared.set(identity,new Set());
+      declared.get(identity).add(target);
+    }
     const entries = [], ids = new Map();
     for (const [provider,p] of Object.entries(data || {})) for (const [id,model] of Object.entries(p.models || {})) {
-      const canonical = norm(model.canonical_model_id || (owners.has(ownerId(provider)) ? ownerId(provider)+'/'+id : ''));
+      const targets = declared.get(key(id));
+      const inferred = targets?.size === 1 ? [...targets][0] : ownerId(provider)+'/'+id;
+      const canonical = pricedVariantTarget(provider,id,model,p,norm(model.canonical_model_id || (owners.has(ownerId(provider)) ? inferred : '')));
       entries.push({ provider,id,model,canonical });
       if (canonical) { if (!ids.has(norm(id))) ids.set(norm(id),new Set()); ids.get(norm(id)).add(canonical); }
     }

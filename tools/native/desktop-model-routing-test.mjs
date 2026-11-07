@@ -11,8 +11,8 @@ const root = await mkdtemp(join(await realpath(tmpdir()), 'xwxdeck-desktop-model
 const hash = id => BigInt('0x' + createHash('sha256').update(id).digest('hex').slice(0, 32)).toString();
 const collision = 'claude-sonnet-4-6-v' + hash('chat-fixture');
 const native = ['claude-sonnet-primary', 'claude-sonnet-secondary', collision];
-const bridged = ['chat-fixture', 'responses-fixture', 'claude-sonnet-mimo-fixture', 'claude-sonnet-chat-fixture'];
-const excluded = ['text-embedding-fixture', 'gpt-image-fixture', 'qwen-vl-ocr', 'gemini-only-fixture', 'retired-text-fixture', 'alias-embedding', 'alias-video'];
+const bridged = ['chat-fixture', 'responses-fixture', 'claude-sonnet-mimo-fixture', 'claude-sonnet-chat-fixture', 'gemini-only-fixture'];
+const excluded = ['text-embedding-fixture', 'gpt-image-fixture', 'qwen-vl-ocr', 'retired-text-fixture', 'alias-embedding', 'alias-video'];
 const requests = [], checks = [];
 let failure = false;
 const pass = name => { checks.push(name); console.log('PASS ' + name); };
@@ -20,13 +20,23 @@ const sse = (event, body) => `event: ${event}\ndata: ${JSON.stringify(body)}\n\n
 const upstream = createServer(async (req, res) => {
   res.setHeader('content-type', 'application/json');
   if (req.method === 'GET') {
-    res.end(JSON.stringify({ data: [...native, ...bridged, ...excluded.slice(0, 3), ...excluded.slice(4)].map(id => ({ id, status: id === excluded[4] ? 'Shutdown' : undefined, task_type: id === 'alias-embedding' ? ['TextEmbedding'] : undefined, output_modalities: id === 'alias-video' ? ['video'] : undefined, supported_endpoint_types: [id === 'responses-fixture' ? 'openai-responses' : ['chat-fixture', 'claude-sonnet-chat-fixture'].includes(id) ? 'chat-completions' : 'anthropic-messages'] })) }));
+    if (req.url === '/v1beta/models') res.end(JSON.stringify({ models: [{ name: 'models/gemini-only-fixture' }] }));
+    else if (req.url === '/anthropic/v1/models') res.end(JSON.stringify({ data: native.map(id => ({ id })) }));
+    else res.end(JSON.stringify({ data: [...native, ...bridged, ...excluded].map(id => ({ id, status: id === 'retired-text-fixture' ? 'Shutdown' : undefined, task_type: id === 'alias-embedding' ? ['TextEmbedding'] : undefined, output_modalities: id === 'alias-video' ? ['video'] : undefined, supported_endpoint_types: [id === 'gemini-only-fixture' ? 'gemini' : id === 'responses-fixture' ? 'openai-responses' : ['chat-fixture', 'claude-sonnet-chat-fixture'].includes(id) ? 'chat-completions' : 'anthropic-messages'] })) }));
     return;
   }
   let source = ''; for await (const bytes of req) source += bytes;
-  const body = JSON.parse(source); requests.push({ path: req.url, body, key: req.headers['x-api-key'], authorization: req.headers.authorization });
+  const body = JSON.parse(source); requests.push({ path: req.url, body, key: req.headers['x-api-key'] ?? req.headers['x-goog-api-key'], authorization: req.headers.authorization });
   if (req.url.endsWith('/messages/count_tokens')) { res.end(JSON.stringify({ input_tokens: 23 })); return; }
   if (failure) { res.writeHead(429); res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Synthetic upstream limit' } })); return; }
+  if (req.url.startsWith('/v1/models/')) {
+    const answer = { candidates: [{ content: { role: 'model', parts: [{ text: '4' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 1, totalTokenCount: 4 } };
+    if (req.url.includes(':streamGenerateContent')) {
+      res.setHeader('content-type', 'text/event-stream');
+      res.end('data: ' + JSON.stringify(answer) + '\n\n');
+    } else res.end(JSON.stringify(answer));
+    return;
+  }
   if (req.url.endsWith('/messages')) {
     const answer = { id: 'msg_fixture', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: '4' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 1 } };
     if (body.stream) {
@@ -49,14 +59,14 @@ const base = `http://127.0.0.1:${upstream.address().port}`;
 let app = startNativeRpc(root), passed = false;
 const profile = async () => JSON.parse(await readFile((await app.rpc('getClaudeDesktopSync')).configPath, 'utf8'));
 async function send(config, model, stream = false) {
-  const response = await fetch(config.inferenceGatewayBaseUrl + '/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': config.inferenceGatewayApiKey }, body: JSON.stringify({ model, max_tokens: 256, stream, messages: [{ role: 'user', content: 'What is 2 + 2?' }] }) });
+  const response = await fetch(config.inferenceGatewayBaseUrl + '/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': config.inferenceGatewayApiKey, 'x-session-id': 'desktop-routing-fixture' }, body: JSON.stringify({ model, max_tokens: 256, stream, messages: [{ role: 'user', content: 'What is 2 + 2?' }] }) });
   const source = await response.text(); assert.equal(response.status, failure ? 429 : 200, source);
   if (!failure) { if (stream) assert.match(source, /"text":"4"/); else assert.equal(JSON.parse(source).content[0].text, '4'); }
   return source;
 }
 try {
   await app.rpc('getState');
-  const registry = await app.rpc('saveProvider', { id: 'Desktop_Routing', displayName: 'Fixture_3d4682b3', adapter: 'auto', baseUrl: base + '/v1', bearerToken: 'SYNTHETIC-DESKTOP-KEY', codexApiFormat: 'chat-completions', codexModel: native[0] });
+  const registry = await app.rpc('saveProvider', { id: 'Desktop_Routing', displayName: 'Desktop routing fixture', adapter: 'auto', baseUrl: base + '/v1', bearerToken: 'SYNTHETIC-DESKTOP-KEY', codexApiFormat: 'chat-completions', codexModel: native[0] });
   const provider = registry.connections.find(p => p.id === 'Desktop_Routing');
   await app.rpc('fetchProviderModels', { providerId: provider.id, refresh: true });
   const cachePath = join(root, 'provider-' + createHash('sha256').update(provider.id).digest('hex').slice(0, 24) + '-models.json');
@@ -78,9 +88,13 @@ try {
     const entry = config.inferenceModels.find(m => m.labelOverride === id);
     for (const stream of [false, true]) {
       await send(config, entry.name, stream);
-      assert.equal(requests.at(-1).body.model, id, 'Desktop selection must reach that exact model');
-      const path = id === 'responses-fixture' ? '/v1/responses' : ['chat-fixture', 'claude-sonnet-chat-fixture'].includes(id) ? '/v1/chat/completions' : '/v1/messages';
-      assert.equal(requests.at(-1).path, path);
+      if (id === 'gemini-only-fixture') {
+        assert.equal(requests.at(-1).path, `/v1/models/${id}:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`);
+      } else {
+        assert.equal(requests.at(-1).body.model, id, 'Desktop selection must reach that exact model');
+        const path = id === 'responses-fixture' ? '/v1/responses' : ['chat-fixture', 'claude-sonnet-chat-fixture'].includes(id) ? '/v1/chat/completions' : '/v1/messages';
+        assert.equal(requests.at(-1).path, path);
+      }
       assert.ok(requests.at(-1).key === 'SYNTHETIC-DESKTOP-KEY' || requests.at(-1).authorization === 'Bearer SYNTHETIC-DESKTOP-KEY');
     }
   }

@@ -1,5 +1,9 @@
 //! Synthetic Windows application for the physical update regression.
-use std::{io::Read, path::PathBuf, time::Duration};
+use std::path::PathBuf;
+#[cfg(not(fixture_new))]
+use std::io::Read;
+#[cfg(fixture_new)]
+use std::time::Duration;
 fn main() {
     let path = PathBuf::from(std::env::var_os("XWX_UPDATE_TEST_RECEIPT").expect("isolated receipt"));
     #[cfg(not(fixture_new))]

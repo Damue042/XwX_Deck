@@ -45,15 +45,26 @@ pub(super) struct Observer {
     gemini_calls: Vec<Value>,
     opaque: bool,
 }
+fn is_call(item: &Value) -> bool {
+    ["function_call", "custom_tool_call", "tool_search_call"].contains(&text(item, "type"))
+}
 fn canonical_call(item: &Value) -> Option<Value> {
     let kind = text(item, "type");
-    if !["function_call", "custom_tool_call"].contains(&kind)
+    if !is_call(item)
         || text(item, "call_id").is_empty()
-        || text(item, "name").is_empty()
+        || kind != "tool_search_call" && text(item, "name").is_empty()
     {
         return None;
     }
-    let args = if kind == "function_call" {
+    let args = if kind == "tool_search_call" {
+        let args = item.get("arguments")?.clone();
+        if !args.is_object() {
+            return None;
+        }
+        return Some(
+            json!({"type":kind,"call_id":item["call_id"],"execution":item["execution"],"arguments":args}),
+        );
+    } else if kind == "function_call" {
         let args = serde_json::from_str::<Value>(text(item, "arguments")).ok()?;
         if !args.is_object() {
             return None;
@@ -129,7 +140,7 @@ fn proof(input: &Value) -> Proof {
         hash.update((source.len() as u64).to_be_bytes());
         hash.update(source.as_bytes());
         prefixes.push(format!("{:x}", hash.clone().finalize()));
-        if ["function_call", "custom_tool_call"].contains(&text(item, "type")) {
+        if is_call(item) {
             calls.push((
                 position,
                 Call {
@@ -137,8 +148,10 @@ fn proof(input: &Value) -> Proof {
                     digest: storage::digest(source.as_bytes()),
                 },
             ));
-        } else if ["function_call_output", "custom_tool_call_output"].contains(&text(item, "type"))
-            && item.get("output").is_some()
+        } else if (["function_call_output", "custom_tool_call_output"]
+            .contains(&text(item, "type"))
+            && item.get("output").is_some())
+            || item["type"] == "tool_search_output" && item["tools"].is_array()
         {
             results.push((position, text(item, "call_id").into()));
         }
@@ -398,7 +411,7 @@ impl Observer {
         let output = normalized["output"].as_array().cloned().unwrap_or_default();
         let mut calls = vec![];
         for item in &output {
-            if ["function_call", "custom_tool_call"].contains(&text(item, "type")) {
+            if is_call(item) {
                 let Some(call) = canonical_call(item) else {
                     self.partial();
                     return;
@@ -467,12 +480,12 @@ impl Observer {
             return;
         }
         if let Ok(value) = serde_json::from_slice::<Value>(raw) {
-            let tools = value["output"].as_array().is_some_and(|a| {
-                a.iter()
-                    .any(|v| ["function_call", "custom_tool_call"].contains(&text(v, "type")))
-            }) || value["content"]
+            let tools = value["output"]
                 .as_array()
-                .is_some_and(|a| a.iter().any(|v| v["type"] == "tool_use"))
+                .is_some_and(|a| a.iter().any(is_call))
+                || value["content"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v["type"] == "tool_use"))
                 || value["choices"][0]["message"]["tool_calls"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty())
@@ -491,7 +504,7 @@ impl Observer {
         }
         let kind = text(value, "type");
         let tool = (["response.output_item.added", "response.output_item.done"].contains(&kind)
-            && ["function_call", "custom_tool_call"].contains(&text(&value["item"], "type")))
+            && is_call(&value["item"]))
             || (kind == "content_block_start" && value["content_block"]["type"] == "tool_use")
             || value["choices"][0]["delta"]["tool_calls"]
                 .as_array()
@@ -503,10 +516,9 @@ impl Observer {
             ]
             .contains(&kind)
             || (kind == "content_block_delta" && value["delta"]["type"] == "input_json_delta")
-            || value["response"]["output"].as_array().is_some_and(|a| {
-                a.iter()
-                    .any(|v| ["function_call", "custom_tool_call"].contains(&text(v, "type")))
-            })
+            || value["response"]["output"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(is_call))
         {
             self.partial();
         }
@@ -554,6 +566,31 @@ impl Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_search_wait_is_released_by_its_result_in_the_same_history() {
+        let input = json!([{"role":"user","content":"search"}]);
+        let search = json!({"type":"tool_search_call","execution":"client","call_id":"search-id","arguments":{"query":"calendar"}});
+        let mut pending = Pending::default();
+        completed(
+            &mut pending,
+            1,
+            &group(&input),
+            &proof(&input),
+            calls(search.clone()),
+            false,
+        );
+        assert_eq!(pending.count(), 1);
+        let continued = json!([input[0],search,{"type":"tool_search_output","execution":"client","call_id":"search-id","tools":[]}]);
+        completed(
+            &mut pending,
+            2,
+            &group(&continued),
+            &proof(&continued),
+            vec![],
+            false,
+        );
+        assert_eq!(pending.count(), 0);
+    }
     fn call(args: &str) -> Value {
         json!({"type":"function_call","call_id":"same-id","name":"lookup","arguments":args})
     }
@@ -660,11 +697,12 @@ mod tests {
         assert_eq!(pending.count(), 1);
     }
     #[test]
-    fn uncertain_tool_wait_requires_explicit_force_and_retains_admission() {
+    fn explicit_stop_cancels_even_uncertain_tool_wait() {
         let activity = Arc::new(request_activity::Activity::default());
         let g = group(&json!([]));
         activity.tools(|p| p.start(1, &g));
-        assert!(activity.begin_stop(false).is_err());
+        activity.begin_stop(false).unwrap();
+        activity.reopen();
         assert!(activity.enter().is_ok());
         activity.tools(|p| p.complete(1, &g, vec![], true));
         assert_eq!(activity.waiting_tools(), 1);
@@ -684,7 +722,7 @@ mod tests {
         );
     }
     #[test]
-    fn returned_result_retires_before_next_reply_and_keeps_active_request_protected() {
+    fn returned_result_retires_before_next_reply_and_stop_cancels_active_request() {
         let activity = Arc::new(request_activity::Activity::default());
         let provider = Provider::default();
         let input = json!([{"role":"user","content":"task"}]);
@@ -716,10 +754,9 @@ mod tests {
             "responses",
         );
         assert_eq!(activity.waiting_tools(), 0);
-        assert!(activity
-            .begin_stop(false)
-            .unwrap_err()
-            .contains("回复正在生成"));
+        activity.begin_stop(false).unwrap();
+        assert!(activity.enter().is_err());
+        activity.reopen();
         next.event(
             &json!({"type":"response.failed","response":{"status":"failed"}}),
             b"",
@@ -786,7 +823,8 @@ mod tests {
             &json!({"model":"model-a","previous_response_id":"native-response","input":result}),
         );
         assert_eq!(activity.waiting_tools(), 0);
-        assert!(activity.begin_stop(false).is_err());
+        activity.begin_stop(false).unwrap();
+        activity.reopen();
         drop(next);
         drop(lease);
         activity.begin_stop(false).unwrap();
@@ -829,7 +867,8 @@ mod tests {
         );
         drop(observer);
         assert_eq!(activity.waiting_tools(), 1);
-        assert!(activity.begin_stop(false).is_err());
+        activity.begin_stop(false).unwrap();
+        activity.reopen();
     }
     #[test]
     fn malformed_gemini_error_frames_do_not_poison_shared_evidence() {
@@ -852,7 +891,8 @@ mod tests {
             observer.event(&frame, b"");
         }
         assert_eq!(activity.waiting_tools(), 1);
-        assert!(activity.begin_stop(false).is_err());
+        activity.begin_stop(false).unwrap();
+        activity.reopen();
         observer.event(&json!({"candidates":[{"finishReason":"STOP"}]}), b"");
         assert_eq!(activity.waiting_tools(), 1);
     }

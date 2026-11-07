@@ -358,5 +358,357 @@
     },
     "lookup": "glm-fixture",
     "provider": null
+  },
+  {
+    "name": "owner variant with its own list price keeps that price",
+    "catalog": {
+      "moonshotai": {
+        "models": {
+          "kimi-fixture": {
+            "canonical_model_id": "moonshotai/kimi-fixture",
+            "cost": {
+              "input": 2,
+              "output": 10
+            }
+          },
+          "kimi-fixture-highspeed": {
+            "canonical_model_id": "moonshotai/kimi-fixture",
+            "cost": {
+              "input": 4,
+              "output": 20
+            }
+          }
+        }
+      }
+    },
+    "lookup": "kimi-fixture-highspeed",
+    "provider": "moonshotai",
+    "input": 4
+  },
+  {
+    "name": "base model is unaffected by a differently priced variant",
+    "catalog": {
+      "moonshotai": {
+        "models": {
+          "kimi-fixture": {
+            "canonical_model_id": "moonshotai/kimi-fixture",
+            "cost": {
+              "input": 2,
+              "output": 10
+            }
+          },
+          "kimi-fixture-highspeed": {
+            "canonical_model_id": "moonshotai/kimi-fixture",
+            "cost": {
+              "input": 4,
+              "output": 20
+            }
+          }
+        }
+      }
+    },
+    "lookup": "kimi-fixture",
+    "provider": "moonshotai",
+    "input": 2
+  },
+  {
+    "name": "hosting lab does not invent a second MiniMax owner",
+    "catalog": {
+      "minimax": {
+        "models": {
+          "MiniMax-M2.7": {
+            "cost": {
+              "input": 0.3,
+              "output": 1.2,
+              "cache_read": 0.06,
+              "cache_write": 0.375
+            }
+          }
+        }
+      },
+      "alibaba-cn": {
+        "models": {
+          "minimax/minimax-m2.7": {
+            "cost": {
+              "input": 9,
+              "output": 90
+            }
+          }
+        }
+      },
+      "relay": {
+        "models": {
+          "MiniMax-M2.7": {
+            "canonical_model_id": "minimax/MiniMax-M2.7",
+            "cost": {
+              "input": 99,
+              "output": 495
+            }
+          }
+        }
+      }
+    },
+    "lookup": "MiniMax-M2.7",
+    "provider": "minimax",
+    "input": 0.3
+  },
+  {
+    "name": "hosting lab qualified ID follows its declared MiniMax owner",
+    "catalog": {
+      "minimax": {
+        "models": {
+          "MiniMax-M2.7": {
+            "cost": {
+              "input": 0.3,
+              "output": 1.2,
+              "cache_read": 0.06,
+              "cache_write": 0.375
+            }
+          }
+        }
+      },
+      "alibaba-cn": {
+        "models": {
+          "minimax/minimax-m2.7": {
+            "cost": {
+              "input": 9,
+              "output": 90
+            }
+          }
+        }
+      },
+      "relay": {
+        "models": {
+          "MiniMax-M2.7": {
+            "canonical_model_id": "minimax/MiniMax-M2.7",
+            "cost": {
+              "input": 99,
+              "output": 495
+            }
+          }
+        }
+      }
+    },
+    "lookup": "minimax/minimax-m2.7",
+    "provider": "minimax",
+    "input": 0.3
+  },
+  {
+    "name": "hosting lab quote cannot shadow Kimi owner",
+    "catalog": {
+      "moonshotai": {
+        "models": {
+          "kimi-k2.6": {
+            "canonical_model_id": "moonshotai/kimi-k2.6",
+            "cost": {
+              "input": 0.95,
+              "output": 4.75
+            }
+          }
+        }
+      },
+      "alibaba-cn": {
+        "models": {
+          "kimi-k2.6": {
+            "cost": {
+              "input": 99,
+              "output": 999
+            }
+          }
+        }
+      }
+    },
+    "lookup": "kimi-k2.6",
+    "provider": "moonshotai",
+    "input": 0.95
+  },
+  {
+    "name": "hosted Kimi fallback still selects Bedrock before Azure",
+    "catalog": {
+      "amazon-bedrock": {
+        "models": {
+          "moonshotai.kimi-k2.5": {
+            "canonical_model_id": "moonshotai/kimi-k2.5",
+            "cost": {
+              "input": 0.6,
+              "output": 3
+            }
+          }
+        }
+      },
+      "azure": {
+        "models": {
+          "kimi-k2.5": {
+            "canonical_model_id": "moonshotai/kimi-k2.5",
+            "cost": {
+              "input": 0.6,
+              "output": 3
+            }
+          }
+        }
+      },
+      "alibaba-cn": {
+        "models": {
+          "kimi-k2.5": {
+            "cost": {
+              "input": 99,
+              "output": 999
+            }
+          }
+        }
+      }
+    },
+    "lookup": "kimi-k2.5",
+    "provider": "amazon-bedrock",
+    "input": 0.6
+  },
+  {
+    "name": "unique primary spelling beats contradictory dated reseller aliases",
+    "catalog": {
+      "anthropic": {
+        "models": {
+          "claude-sonnet-4-5": {
+            "canonical_model_id": "anthropic/claude-sonnet-4-5",
+            "cost": {
+              "input": 3,
+              "output": 15
+            }
+          },
+          "claude-sonnet-4-5-20250929": {
+            "canonical_model_id": "anthropic/claude-sonnet-4-5-20250929",
+            "cost": {
+              "input": 4,
+              "output": 20
+            }
+          }
+        }
+      },
+      "relay": {
+        "models": {
+          "anthropic/claude-sonnet-4.5": {
+            "canonical_model_id": "anthropic/claude-sonnet-4-5",
+            "cost": {
+              "input": 99,
+              "output": 495
+            }
+          }
+        }
+      },
+      "vercel": {
+        "models": {
+          "anthropic/claude-sonnet-4.5": {
+            "canonical_model_id": "anthropic/claude-sonnet-4-5-20250929",
+            "cost": {
+              "input": 99,
+              "output": 495
+            }
+          },
+          "proxy/claude-sonnet-4.5": {
+            "canonical_model_id": "anthropic/claude-sonnet-4-5-20250929",
+            "cost": {
+              "input": 99,
+              "output": 495
+            }
+          }
+        }
+      }
+    },
+    "lookup": "claude-sonnet-4.5",
+    "provider": "anthropic",
+    "input": 3
+  },
+  {
+    "name": "explicit qualified alias still selects the dated release",
+    "catalog": {
+      "anthropic": {
+        "models": {
+          "claude-sonnet-4-5": {
+            "canonical_model_id": "anthropic/claude-sonnet-4-5",
+            "cost": {
+              "input": 3,
+              "output": 15
+            }
+          },
+          "claude-sonnet-4-5-20250929": {
+            "canonical_model_id": "anthropic/claude-sonnet-4-5-20250929",
+            "cost": {
+              "input": 4,
+              "output": 20
+            }
+          }
+        }
+      },
+      "relay": {
+        "models": {
+          "anthropic/claude-sonnet-4.5": {
+            "canonical_model_id": "anthropic/claude-sonnet-4-5",
+            "cost": {
+              "input": 99,
+              "output": 495
+            }
+          }
+        }
+      },
+      "vercel": {
+        "models": {
+          "anthropic/claude-sonnet-4.5": {
+            "canonical_model_id": "anthropic/claude-sonnet-4-5-20250929",
+            "cost": {
+              "input": 99,
+              "output": 495
+            }
+          },
+          "proxy/claude-sonnet-4.5": {
+            "canonical_model_id": "anthropic/claude-sonnet-4-5-20250929",
+            "cost": {
+              "input": 99,
+              "output": 495
+            }
+          }
+        }
+      }
+    },
+    "lookup": "proxy/claude-sonnet-4.5",
+    "provider": "anthropic",
+    "input": 4
+  },
+  {
+    "name": "conflicting declared owners remain unknown",
+    "catalog": {
+      "openai": {
+        "models": {
+          "fixture": {
+            "canonical_model_id": "openai/fixture",
+            "cost": {
+              "input": 2,
+              "output": 10
+            }
+          }
+        }
+      },
+      "anthropic": {
+        "models": {
+          "fixture": {
+            "canonical_model_id": "anthropic/fixture",
+            "cost": {
+              "input": 2,
+              "output": 10
+            }
+          }
+        }
+      },
+      "alibaba": {
+        "models": {
+          "fixture": {
+            "cost": {
+              "input": 9,
+              "output": 90
+            }
+          }
+        }
+      }
+    },
+    "lookup": "fixture",
+    "provider": null
   }
 ]

@@ -6,6 +6,7 @@ import {join,resolve} from 'node:path';
 import {createHash} from 'node:crypto';
 import {startNativeRpc} from './rpc-test-session.mjs';
 import {trackWindowsFolderWindows} from './windows-folder-windows.mjs';
+import {nativeTestBinary} from './test-support.mjs';
 const root=await mkdtemp(join(await realpath(tmpdir()),'deck-dashboard-api-'));
 let app=startNativeRpc(root);await app.rpc('getState');await app.stop();
 const folderWindows=await trackWindowsFolderWindows(root);
@@ -32,6 +33,12 @@ try{
  assert.equal((await fetch(url+'fonts/unknown.woff2')).status,404);
  checks.push('all shared offline fonts are served byte for byte with font MIME and immutable caching; unknown resources return 404');
  const get=async path=>{const r=await fetch(url+path);assert.equal(r.status,200);return r.json()};
+ const fullState=await get('api/state');
+ const compactState=await get('api/state?compact=1');
+ assert.ok(compactState.sessions.every(s=>!Object.hasOwn(s,'nativeUsage')));
+ assert.deepEqual(compactState.sessions,fullState.sessions.map(({nativeUsage,...session})=>session));
+ assert.deepEqual(compactState.usageSummaries,fullState.usageSummaries);
+ checks.push('compact Viewer state preserves summaries and omits per-request rate history; full state remains available');
  const tail=await get('api/session/large?limit=200');assert.equal(tail.offset,3);assert.deepEqual(tail.traces.map(t=>t.turn),[4,5]);
  const previous=await get('api/session/large?limit=200&before='+tail.offset);assert.equal(previous.offset,1);assert.deepEqual(previous.traces.map(t=>t.turn),[2,3]);
  const first=await get('api/session/large?limit=200&before='+previous.offset);assert.deepEqual(first.traces.map(t=>t.turn),[1]);
@@ -51,7 +58,7 @@ try{
  if(process.argv.includes('--reveal')){const r=await fetch(restartedUrl+'api/session/small/reveal',{method:'POST',headers});assert.equal(r.status,200);assert.equal((await r.json()).ok,true);checks.push('OS reveal command accepted the isolated session file; physical Finder selection is a separate check')}
  assert.deepEqual(await Promise.all([file,tiny,join(traceRoot,'index.json')].map(async p=>createHash('sha256').update(await readFile(p)).digest('hex'))),hashes);
  checks.push('paging, language synchronization and revealing leave the raw trace and index bytes unchanged');
- const report={passed:true,checks,syntheticRecords:true,normalDataModified:false,boundary:'Programmatic actual native HTTP/storage/settings; no new real upstream request',binarySha256:createHash('sha256').update(await readFile(process.env.XWX_NATIVE_TEST_BINARY||resolve('test-results/native-target/release/xwx-deck-native'))).digest('hex')};
+ const report={passed:true,checks,syntheticRecords:true,normalDataModified:false,boundary:'Programmatic actual native HTTP/storage/settings; no new real upstream request',binarySha256:createHash('sha256').update(await readFile(nativeTestBinary)).digest('hex')};
  await mkdir(resolve('test-results'),{recursive:true});await writeFile(resolve('test-results/trace-dashboard-api-summary.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify(report));passed=true;
 }finally{
  try{await app.stop();}finally{

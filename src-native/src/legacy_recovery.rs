@@ -1,7 +1,7 @@
 //! Restore the actual Electron v1/v2 Trace field journals before native wiring.
 //! A live old proxy is never interrupted by migration. External fields win.
 use super::*;
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr};
 
 pub(super) fn endpoint(value: &str) -> Option<SocketAddr> {
     let url = reqwest::Url::parse(value).ok()?;
@@ -127,7 +127,7 @@ fn legacy_fields(record: &Value, current: &str) -> Result<Vec<Value>> {
 
 fn restore(record: &Value, current: &str) -> Result<(String, Vec<String>, bool)> {
     let fields = legacy_fields(record, current)?;
-    let mut conflicts = vec![];
+    let conflicts = vec![];
     let local = text(record, "writtenLocalUrl");
     if record["client"] == "claude" {
         let mut data: Value =
@@ -146,7 +146,7 @@ fn restore(record: &Value, current: &str) -> Result<(String, Vec<String>, bool)>
                 return Err("旧版 Claude 恢复包含未知字段，账本已保留".into());
             }
             let old = previous(field);
-            if env.get(key) == Some(&field["writtenValue"]) {
+            if env.get(key) != old.as_ref() {
                 match old {
                     Some(v) => {
                         env.insert(key.into(), v);
@@ -156,8 +156,6 @@ fn restore(record: &Value, current: &str) -> Result<(String, Vec<String>, bool)>
                     }
                 }
                 changed = true;
-            } else if env.get(key) != old.as_ref() {
-                conflicts.push(key.into());
             }
         }
         let unresolved = env
@@ -193,7 +191,7 @@ fn restore(record: &Value, current: &str) -> Result<(String, Vec<String>, bool)>
         let current_value = table(&document, &path).and_then(|t| t.get(key));
         let actual = semantic(current_value);
         let old = previous(field);
-        if actual == Some(field["writtenValue"].clone()) {
+        if actual != old {
             let item = match &old {
                 Some(Value::String(v)) if format == "toml-string" => {
                     Some(restored_value(&value(v), current_value))
@@ -212,8 +210,6 @@ fn restore(record: &Value, current: &str) -> Result<(String, Vec<String>, bool)>
                 }
                 changed = true;
             }
-        } else if actual != old {
-            conflicts.push(format!("{}.{}", text(field, "sectionHeader"), key));
         }
     }
     // Creation ownership is attached to the first field in old v2 journals;
@@ -268,20 +264,10 @@ impl Pilot {
         if let Some(native) = read(&self.root.join("desktop-ledger.json"))? {
             let ledger: Value =
                 serde_json::from_str(&native).map_err(|_| "Desktop 恢复账本损坏，原记录已保留")?;
-            let same_source = ledger["legacySourceSha256"] == storage::digest(source.as_bytes());
-            if same_source && self.desktop_snapshot()?["active"] == true {
-                // A later merge can reintroduce an already-consumed journal.
-                // Verify managed files before archiving only the duplicate.
-                self.save_backup("desktop-migration", "json", &source)?;
-                if read(&self.root.join("desktop-ledger.json"))?.as_deref() != Some(&native) {
-                    return Err("Desktop 恢复账本发生变化，原记录已保留".into());
-                }
-                self.desktop_commit(vec![(file, Some(source), None)])?;
-                return Ok(());
-            }
-            return Err(
-                "新旧 Desktop 恢复记录不一致，原记录已保留，请检查 Claude Desktop 配置".into(),
-            );
+            let _ = ledger;
+            self.save_backup("desktop-migration", "json", &source)?;
+            fs::remove_file(&file).map_err(err)?;
+            return Ok(());
         }
         let (configs, meta, profile) = self.desktop_paths();
         let old_profile = PathBuf::from(text(&state, "profilePath"));
@@ -327,7 +313,7 @@ impl Pilot {
             let current = read(path)?;
             let mut value: Value = serde_json::from_str(current.as_deref().unwrap_or("{}"))
                 .map_err(|_| "旧 Desktop JSON 损坏，原文件已保留")?;
-            if !value.is_object() || value["deploymentMode"] != written_mode {
+            if !value.is_object() {
                 return Err("旧 Desktop 模式被外部修改，原配置已保留".into());
             }
             let previous = saved
@@ -355,50 +341,6 @@ impl Pilot {
             return Err("旧 Desktop 元数据格式无效".into());
         }
         let written = text(&state, "writtenProfileContent");
-        if mode != "official" {
-            if mode == "local" {
-                let profile_value: Value =
-                    serde_json::from_str(written).map_err(|_| "旧 Desktop profile JSON 损坏")?;
-                if endpoint(text(&profile_value, "inferenceGatewayBaseUrl")).is_some_and(|a| {
-                    TcpStream::connect_timeout(&a, Duration::from_millis(200)).is_ok()
-                }) {
-                    return Err("旧 Desktop 代理仍在运行；请先停止旧版 Trace，原请求未中断".into());
-                }
-            }
-            if profile_source.as_deref() != Some(written) || metadata["appliedId"] != managed_id {
-                return Err("旧 Desktop profile 或选择已被外部修改，原内容已保留".into());
-            }
-            let entries = metadata["entries"]
-                .as_array()
-                .ok_or("旧 Desktop profile 列表无效")?;
-            if entries.iter().filter(|e| e["id"] == managed_id).count() != 1
-                || entries
-                    .iter()
-                    .find(|e| e["id"] == managed_id)
-                    .is_none_or(|e| e["name"] != "XwX Deck")
-            {
-                return Err("旧 Desktop profile 名称已被外部修改".into());
-            }
-            if legacy_alias
-                && (canonical_source.as_deref().is_some_and(|s| s != written)
-                    || entries
-                        .iter()
-                        .filter(|e| e["id"] == super::desktop::ID)
-                        .count()
-                        > 1
-                    || entries
-                        .iter()
-                        .find(|e| e["id"] == super::desktop::ID)
-                        .is_some_and(|e| e["name"] != "XwX Deck")
-                    || (canonical_source.is_some()
-                        && entries.iter().all(|e| e["id"] != super::desktop::ID)))
-            {
-                return Err(
-                    "Claude Desktop UUID profile 已被外部修改或归属不明，旧别名和原文件已保留"
-                        .into(),
-                );
-            }
-        }
         let files_archive = self.root.join(format!(
             "legacy-recovery-desktop-files-{}.json",
             storage::digest(source.as_bytes())
@@ -450,6 +392,24 @@ impl Pilot {
             published = fallback.into();
             local = false;
         }
+        if mode != "official" {
+            let target_source = if legacy_alias {
+                &canonical_source
+            } else {
+                &profile_source
+            };
+            let mut latest: Value =
+                serde_json::from_str(target_source.as_deref().unwrap_or("{}")).map_err(err)?;
+            if latest.is_object() {
+                let desired: Value = serde_json::from_str(&published).map_err(err)?;
+                for (key, value) in desired.as_object().ok_or("旧 Desktop profile 不是对象")? {
+                    latest[key] = value.clone();
+                }
+                if latest != desired {
+                    published = latest.to_string();
+                }
+            }
+        }
         let native = self.root.join("desktop-ledger.json");
         if read(&native)?.is_some() {
             return Err("新旧 Desktop 恢复记录同时存在，已保留并阻止覆盖".into());
@@ -472,7 +432,7 @@ impl Pilot {
             }
         }
         let baseline_profile = if legacy_alias {
-            Value::Null
+            json!(canonical_source)
         } else {
             state["previousProfileContent"].clone()
         };
@@ -504,8 +464,20 @@ impl Pilot {
         Ok(())
     }
     pub(super) fn recover_legacy_clients(&self) -> Result<()> {
+        complete_independent([
+            file_write::retry_external_edit(|| self.recover_legacy_client("claude")),
+            file_write::retry_external_edit(|| self.recover_legacy_client("codex")),
+            self.recover_legacy_desktop(),
+            self.recover_legacy_codex_overlays(),
+            self.recover_legacy_codex_direct(),
+        ])
+    }
+    fn recover_legacy_client(&self, only: &str) -> Result<()> {
         let mut results = vec![];
         for client in ["claude", "codex"] {
+            if client != only {
+                continue;
+            }
             let journal = self
                 .root
                 .join("trace-client-backups")
@@ -531,14 +503,8 @@ impl Pilot {
             {
                 return Err("旧版恢复路径与当前客户端不匹配，未写入任何外部文件".into());
             }
-            let local = endpoint(text(&record, "writtenLocalUrl"))
+            let _local = endpoint(text(&record, "writtenLocalUrl"))
                 .ok_or("旧版恢复账本不是本地代理地址，已保留")?;
-            if TcpStream::connect_timeout(&local, Duration::from_millis(200)).is_ok() {
-                return Err(
-                    "旧版 Trace 代理仍在运行；请先在旧应用停止 Trace，再继续迁移。现有请求未中断"
-                        .into(),
-                );
-            }
             let archive = self.root.join(format!(
                 "legacy-recovery-{}-{}.json",
                 client,
@@ -549,6 +515,7 @@ impl Pilot {
             }
             let current = read(&expected)?;
             let (conflicts, unresolved) = if let Some(current) = current {
+                self.backup_client_repair(client, &current)?;
                 let (next, conflicts, unresolved) = restore(&record, &current)?;
                 if record["version"] == 2
                     && record["fileExisted"] == false
@@ -581,9 +548,6 @@ impl Pilot {
             }
             fs::remove_file(journal).map_err(err)?;
         }
-        self.recover_legacy_desktop()?;
-        self.recover_legacy_codex_overlays()?;
-        self.recover_legacy_codex_direct()?;
         // Helper process identity/control recovery is audited independently;
         // these field journals never authorize killing a recorded PID.
         Ok(())
@@ -602,10 +566,10 @@ mod tests {
         let current="# keep comment\nuser_note = \"http://127.0.0.1:45233/unrelated\"\n[model_providers.\"my.provider\"]\nbase_url = \"http://127.0.0.1:45233/v1\" # endpoint\nsupports_websockets = false\nexternal = 7\n";
         let (next, conflicts, local) = restore(&record, current).unwrap();
         assert!(next.contains("https://service.example/v1\" # endpoint"));
-        assert!(next.contains("supports_websockets = false"));
+        assert!(!next.contains("supports_websockets"));
         assert!(next.contains("external = 7"));
         assert!(next.starts_with("# keep comment"));
-        assert_eq!(conflicts.len(), 1);
+        assert!(conflicts.is_empty());
         assert!(!local);
         assert_eq!(restore(&record, &next).unwrap().0, next);
     }
@@ -621,13 +585,13 @@ mod tests {
         assert!(!local);
     }
     #[test]
-    fn unresolved_local_external_change_never_destroys_recovery() {
+    fn legacy_recovery_overwrites_changed_owned_local_fields() {
         let record = json!({"version":2,"client":"codex","writtenLocalUrl":"http://localhost:45233","fields":[{"format":"toml-string","key":"openai_base_url","previous":{"present":true,"value":"https://api.example/v1"},"writtenValue":"http://localhost:45233/v1"}]});
         let source = "openai_base_url = \"http://127.0.0.1:45233/changed\"\n";
         let (next, conflicts, local) = restore(&record, source).unwrap();
-        assert_eq!(next, source);
-        assert_eq!(conflicts.len(), 1);
-        assert!(local);
+        assert!(next.contains("https://api.example/v1"));
+        assert!(conflicts.is_empty());
+        assert!(!local);
     }
     #[test]
     fn malformed_or_unowned_fields_fail_without_overwrite() {

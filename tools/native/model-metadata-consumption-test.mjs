@@ -47,8 +47,8 @@ try{
  await app.stop();app=startNativeRpc(root,['--metadata-test-endpoint',base]);await app.rpc('getState');const offline=await app.rpc('fetchProviderModels',{providerId:'audit',refresh:false});assert.equal(offline.find(m=>m.id==='audit-model').contextWindow,768000);assert.equal(offline.find(m=>m.id==='audit-model').vision,false);assert.equal(offline.find(m=>m.id==='audit-model').capabilitySources.vision,'models.dev');
   await assertUserOverrides('restart and completed offline catalog read');
   const stableConfig=await readFile(config,'utf8');const externalProvider=stableConfig.replace(/^model_provider\s*=.*$/m,'model_provider = "outside"');assert.notEqual(externalProvider,stableConfig);
-  await writeFile(config,externalProvider);await assert.rejects(app.rpc('fetchProviderModels',{providerId:'audit',refresh:false}));assert.equal(await readFile(config,'utf8'),externalProvider,'rejected external provider changes retain exact bytes');await writeFile(config,stableConfig);
-  checks.push('repeated completed refreshes and restart preserve user overrides; external provider conflicts remain rejected without writes');
+  await writeFile(config,externalProvider);await app.rpc('fetchProviderModels',{providerId:'audit',refresh:false});await assertUserOverrides('external provider replacement');assert.match(await readFile(config,'utf8'),/model_provider = "openai"/);await writeFile(config,stableConfig);
+  checks.push('repeated completed refreshes and restart preserve user overrides; external routing changes apply the selected route without another takeover');
  checks.push('failed reference refresh and restart retain the last successful reference instead of falling back to relay capabilities');passed=true;
  console.log(JSON.stringify({passed,checks,directoryCalls,scope:'isolated native RPC and synthetic sources; no real credentials or generation'}));
 }finally{await app.stop();server.closeAllConnections();await new Promise(r=>server.close(r));if(passed)await rm(root,{recursive:true,force:true});else console.error('Retained failed fixture: '+root)}

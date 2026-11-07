@@ -15,7 +15,6 @@ const rpc = <T,>(action: string, enabled?: boolean) => native.core.invoke<T>('pi
 export function TrayMenu(): React.ReactElement {
   useLanguage();
   const [state, setState] = React.useState<TrayState>();
-  const [pending, setPending] = React.useState(false);
   const menu = React.useRef<HTMLDivElement>(null);
   React.useEffect(() => {
     let disposed = false;
@@ -35,11 +34,9 @@ export function TrayMenu(): React.ReactElement {
   React.useEffect(() => { if (state && !state.busy) menu.current?.focus(); }, [state?.busy, !!state]);
   React.useEffect(() => { if (state) void rpc('ready').catch(() => {}); }, [!!state]);
   const choose = async (action: 'trace' | 'exit') => {
-    if (!state || state.busy || pending) return;
-    setPending(true);
-    try { await rpc(action, action === 'trace' ? !state.enabled : undefined); }
+    if (!state && action === 'trace') return;
+    try { await rpc(action, action === 'trace' ? !state?.enabled : undefined); }
     catch { const latest = await rpc<TrayState>('state').catch(() => undefined); if (latest) setState(latest); }
-    finally { setPending(false); }
   };
   const keydown = (event: React.KeyboardEvent) => {
     if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); void rpc('hide'); return; }
@@ -50,13 +47,13 @@ export function TrayMenu(): React.ReactElement {
     const target = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : index < 0 ? (event.key === 'ArrowUp' ? items.length - 1 : 0) : (index + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
     items[target]?.focus();
   };
-  const disabled = !state || state.busy || pending;
+  const disabled = !state;
   return <div className="tray-menu-wrap">
     <div className="xwx-combobox-popup tray-menu" role="menu" aria-label="XwX Deck" ref={menu} tabIndex={-1} onKeyDown={keydown}>
       <button className="tray-menu-item" role="menuitem" disabled={disabled} onClick={() => { void choose('trace'); }}>
         {state?.enabled ? <Square size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}<span>{t(state?.enabled ? '关闭 Trace' : '开启 Trace')}</span>
       </button>
-      <button className="tray-menu-item" role="menuitem" disabled={disabled} onClick={() => { void choose('exit'); }}><LogOut size={14} aria-hidden="true" /><span>{t('退出')}</span></button>
+      <button className="tray-menu-item" role="menuitem" onClick={() => { void choose('exit'); }}><LogOut size={14} aria-hidden="true" /><span>{t('退出')}</span></button>
     </div>
   </div>;
 }

@@ -288,7 +288,8 @@
         "scripts": [
           "tools/native/trace-native-sessions-test.mjs",
           "tools/native/tool-wait-test.mjs",
-          "tools/native/portability-test.mjs"
+          "tools/native/portability-test.mjs",
+          "tools/native/encrypted-include-compatibility-test.mjs"
         ],
         "mappingStatus": "entry-points-only",
         "gap": "工具配对和主辅归组有程序断言。真实侧边聊天、btw 与全部辅助类型仍待验；淡色命名标记未实现。"
@@ -313,7 +314,9 @@
           "tools/native/trace-viewer-renderer-test.mjs",
           "tools/native/portability-test.mjs",
           "tools/native/official-websocket-proxy-test.mjs",
-          "tools/native/routing-consumption-test.mjs"
+          "tools/native/routing-consumption-test.mjs",
+          "tools/native/gateway-cache-timeout-test.mjs",
+          "tools/native/output-budget-test.mjs"
         ],
         "mappingStatus": "entry-points-only",
         "gap": "脚本验证工程合同。真实授权、账单与物理操作分别补验。"
@@ -337,7 +340,8 @@
           "tools/native/dashboard-layout-test.mjs",
           "tools/native/session-reading-renderer-test.mjs",
           "tools/native/trace-session-navigation-test.mjs",
-          "tools/native/trace-dashboard-api-test.mjs"
+          "tools/native/trace-dashboard-api-test.mjs",
+          "tools/native/trace-refresh-performance-test.mjs"
         ],
         "mappingStatus": "entry-points-only",
         "gap": "原生 HTTP 分页与合成 Viewer 交互分别覆盖。真实大量记录、物理滚动、多屏及跨页操作仍需当前包 U。"
@@ -380,7 +384,8 @@
       "moduleId": "CO",
       "automation": {
         "scripts": [
-          "tools/native/trace-cache-usage-test.mjs"
+          "tools/native/trace-cache-usage-test.mjs",
+          "tools/shared-core/trace-usage-test.mjs"
         ],
         "mappingStatus": "entry-points-only",
         "gap": "脚本验证工程合同。真实授权、账单与物理操作分别补验。"
@@ -450,7 +455,8 @@
           "tools/native/trace-cache-usage-test.mjs",
           "tools/native/trace-billing-test.mjs",
           "tools/native/price-catalog-test.mjs",
-          "tools/native/models-dev-unification-test.mjs"
+          "tools/native/models-dev-unification-test.mjs",
+          "tools/shared-core/trace-usage-test.mjs"
         ],
         "mappingStatus": "entry-points-only",
         "gap": "脚本验证工程合同。真实授权、账单与物理操作分别补验。"
@@ -526,7 +532,8 @@
           "tools/native/provider-presets-test.mjs",
           "tools/native/codex-client-compatibility-test.mjs",
           "tools/shared-core/codex-client-contract-test.mjs",
-          "tools/native/model-metadata-consumption-test.mjs"
+          "tools/native/model-metadata-consumption-test.mjs",
+          "tools/native/gateway-client-catalog-renderer-test.mjs"
         ],
         "mappingStatus": "entry-points-only",
         "gap": "脚本验证工程合同。真实授权、账单与物理操作分别补验。"
@@ -678,7 +685,9 @@
           "tools/native/client-trace-defaults-test.mjs",
           "tools/native/vscode-client-switch-live-test.mjs",
           "tools/native/provider-switch-native-ui-test.mjs",
-          "tools/native/claude-oauth-live-test.mjs"
+          "tools/native/claude-oauth-live-test.mjs",
+          "tools/native/desktop-auth-partition-test.mjs",
+          "tools/native/preserve-official-login-test.mjs"
         ],
         "mappingStatus": "entry-points-only",
         "gap": "脚本验证工程合同。真实授权、账单与物理操作分别补验。"
@@ -853,7 +862,8 @@
           "tools/native/client-models-renderer-test.mjs",
           "tools/native/portability-test.mjs",
           "tools/native/desktop-model-routing-test.mjs",
-          "tools/native/installed-clients-test.mjs"
+          "tools/native/installed-clients-test.mjs",
+          "tools/native/update-health-renderer-test.mjs"
         ],
         "mappingStatus": "entry-points-only",
         "gap": "脚本验证工程合同。真实授权、账单与物理操作分别补验。"

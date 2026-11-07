@@ -99,7 +99,8 @@ body{font-family:var(--sans);background:var(--bg);color:var(--text);font-size:13
 button,input{font:inherit} button{cursor:pointer}.tnum{font-variant-numeric:tabular-nums}
 .top{height:48px;display:flex;align-items:center;gap:9px;padding:0 16px;background:var(--panel)}
 .brand{display:flex;align-items:center;gap:6px;white-space:nowrap;cursor:pointer;transition:color .18s ease,background .14s ease;border:0;background:transparent;color:var(--text);font:inherit;font-weight:650;padding:0;border-radius:6px}.brand:hover{color:var(--blue)}.brand:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
-.top[data-view="session"] .brand{color:var(--muted);font-weight:600}.top[data-view="session"] .brand:hover{color:var(--blue)}
+.top[data-view="session"] .brand{height:28px;padding:0 8px 0 4px;color:var(--muted);font-weight:600}.top[data-view="session"] .brand:hover{color:var(--blue);background:var(--hover)}
+.brand svg{display:block;width:16px;height:16px}.brand span{line-height:1}
 .reveal-session{display:inline-flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--muted);font:inherit;font-size:12px;padding:5px 8px;border-radius:6px;cursor:pointer}
 .reveal-session[hidden]{display:none}
 .reveal-session:hover{background:var(--hover);color:var(--text)}
@@ -716,7 +717,18 @@ function applyViewerTheme(preference){
 }
 applyViewerTheme(state.theme);
 if(systemTheme) systemTheme.addEventListener('change', () => applyViewerTheme(state.theme));
-if(${liveMode}) setInterval(async () => { try { const res=await fetch('api/theme',{cache:'no-store'}); if(res.ok) applyViewerPreferences(await res.json()); } catch {} }, 1500);
+let themePollTimer = null;
+let themePollPending = false;
+function startThemePolling(){
+  if(!LIVE_MODE || viewerDisposed || themePollTimer !== null) return;
+  themePollTimer = setInterval(async () => {
+    if(viewerDisposed || liveConnected || themePollPending) return;
+    themePollPending = true;
+    try { const res=await fetch('api/theme',{cache:'no-store'}); if(res.ok && !viewerDisposed && !liveConnected) applyViewerPreferences(await res.json()); } catch {}
+    finally { themePollPending = false; }
+  },1500);
+}
+function stopThemePolling(){ if(themePollTimer !== null){ clearInterval(themePollTimer); themePollTimer = null; } }
 let view = 'dashboard';
 let selectedSessionId = state.currentSessionId || (state.sessions[0] && state.sessions[0].id) || '';
 let logicalOrderCache = { source:null, length:0, locale:'', ordered:[], meta:new Map() };
@@ -881,7 +893,7 @@ function applyViewerPreferences(preferences, redraw){
   render();
   if(scroll) scroll.scrollTop = detailTop;
   el('dashboard').scrollTop = dashTop;
-  if(el('pricingOv').classList.contains('on')) openPricing();
+  if(el('pricingOv').classList.contains('on')) renderPricingTable();
   if(el('searchOv').classList.contains('on')) renderGlobalSearch();
 }
 function renderChromeText(){
@@ -899,7 +911,7 @@ function renderChromeText(){
     brandHome.setAttribute('aria-label', brandHome.title);
     brandHome.setAttribute('data-nav', 'dashboard');
     brandHome.innerHTML = back
-      ? '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"></path></svg><span>'+esc(label)+'</span>'
+      ? '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"></path></svg><span>'+esc(label)+'</span>'
       : '<span>Trace</span>';
   }
   const crumbs = el('crumbs'); if(crumbs) crumbs.setAttribute('aria-label', L('导航', 'Navigation'));
@@ -1130,7 +1142,7 @@ function currentDeferredLogFields(){
   const t = currentTrace();
   const traceId = t && t.id || '';
   if(logFieldCache.traceId !== traceId || logFieldCache.format !== traceFormat) {
-    cacheDeferredLogFields(t, deferredLogProjection(rawTraceValue(t)).entries);
+    cacheDeferredLogFields(t, deferredLogProjection(t).entries);
   }
   return logFieldCache.entries;
 }
@@ -2046,13 +2058,11 @@ function logicalConversationSessions(rawSessions){
     const liveAt = fragments.reduce((v,s) => !v || (s.liveAt || '') > v ? (s.liveAt || '') : v, '');
     const usageByModel = {};
     const cacheHitUsage = {inputTokens:0,cacheReadTokens:0,knownRequests:0,excludedRequests:0};
-    const nativeUsage = [];
     const auxiliaryCounts = {};
     let traceCount=0,totalTokens=0,errorCount=0,internalFragments=0;
     for(const s of fragments){
       traceCount += s.traceCount || 0; totalTokens += s.totalTokens || 0; errorCount += s.errorCount || 0;
       if(isInternalMaintenancePrompt(s.firstPrompt)) internalFragments += 1;
-      nativeUsage.push(...(Array.isArray(s.nativeUsage) ? s.nativeUsage : []));
       mergeModelUsage(usageByModel,s.usageByModel);
       const cacheStats = window.XwXTraceCacheRate.details([s]);
       for(const k of Object.keys(cacheHitUsage)) cacheHitUsage[k] += cacheStats[k];
@@ -2073,7 +2083,7 @@ function logicalConversationSessions(rawSessions){
       firstModel: (visiblePromptOwner && visiblePromptOwner.firstModel) || representative.firstModel,
       firstClient: (visiblePromptOwner && visiblePromptOwner.firstClient) || representative.firstClient,
       lastTurnError: lastMainOwner ? lastMainOwner.lastTurnError : representative.lastTurnError,
-      usageByModel, cacheHitUsage, nativeUsage,
+      usageByModel, cacheHitUsage,
       auxiliaryCounts,
       logicalConversationKey: logicalKey,
       fragmentIds: fragments.map(s => s.id),
@@ -2227,7 +2237,34 @@ function contentToText(c){
   return contentToParts(c).join('\\n');
 }
 /** 价格规则匹配：镜像后端 pricing.findModelPrice（tokens 全子串命中，首条生效）。 */
-function findModelPrice(model){ return window.XwXModelsDev.findModelReference(model, PRICE_RULES); }
+// PRICE_RULES is the build-time snapshot. The backend refreshes models.dev, so
+// read its current rules and keep the snapshot only when that read fails.
+let livePriceRules = null;
+let livePriceRequest = 0;
+function loadLivePriceRules(){
+  if(!LIVE_MODE) return Promise.resolve(false);
+  const request = ++livePriceRequest;
+  return fetch('api/prices', { cache:'no-store' })
+    .then(res => res.ok ? res.json() : null)
+    .then(value => {
+      if(request !== livePriceRequest || viewerDisposed) return false;
+      if(value && Array.isArray(value.rules)){
+        const changed = JSON.stringify(livePriceRules) !== JSON.stringify(value.rules);
+        livePriceRules = value.rules;
+        return changed;
+      }
+      return false;
+    })
+    .catch(() => false);
+}
+function refreshPriceViews(){
+  return loadLivePriceRules().then(changed => {
+    if(!changed) return;
+    render();
+    if(el('pricingOv').classList.contains('on')) renderPricingTable();
+  });
+}
+function findModelPrice(model){ return window.XwXModelsDev.findModelReference(model, livePriceRules || PRICE_RULES); }
 /**
  * 镜像后端 pricing.findModelPriceForUsage：一次请求可能带两个模型名（客户端请求的、
  * 上游回报的）。请求名优先——用量就是按它归集的、公开价目表也收录它——没有价时
@@ -2456,7 +2493,7 @@ function pricingStatus(price){
 }
 function currentPricingModelIds(){
   const ids = new Set(Array.isArray(state.pricingModelIds) ? state.pricingModelIds : []);
-  for(const s of state.sessions || []) for(const id in (s && s.usageByModel || {})) ids.add(id);
+  for(const s of (state.sessions || []).concat(state.usageSummaries || [])) for(const id in (s && s.usageByModel || {})) ids.add(id);
   for(const t of state.traces || []){
     const snap = (t.sse && t.sse.snapshot) || (t.response && t.response.snapshot);
     const id = (snap && snap.model) || (t.request && t.request.model);
@@ -2466,6 +2503,12 @@ function currentPricingModelIds(){
 }
 function openPricing(){
   pricingReturnFocus = document.activeElement;
+  renderPricingTable();
+  el('pricingOv').classList.add('on');
+  el('pricingClose').focus();
+  void refreshPriceViews();
+}
+function renderPricingTable(){
   let rows = '';
   const ids = currentPricingModelIds();
   for(const id of ids){
@@ -2478,8 +2521,6 @@ function openPricing(){
       ? '<table class="pricing-table"><thead><tr><th>'+L('模型 ID','Model ID')+'</th><th>'+L('协议','Protocol')+'</th><th>'+L('来源','Source')+'</th><th>'+L('输入','Input')+'</th><th>'+L('输出','Output')+'</th><th>'+L('缓存读','Cache Read')+'</th><th>'+L('缓存写 5m/默认','Cache Write 5m/default')+'</th><th>'+L('缓存写 1h','Cache Write 1h')+'</th><th>'+L('状态','Status')+'</th></tr></thead><tbody>'+rows+'</tbody></table>'
       : '<div class="dash-matrix-note">'+L('当前没有可见或已使用的模型，价目表不会展示全局兜底规则。','No visible or used models. Global fallback rules are intentionally hidden.')+'</div>')+
     '<div class="pricing-note">'+L('<p>模型信息和参考价格来自 models.dev。价格优先使用模型厂商，其次 AWS Bedrock、Azure；转售平台仅用于关联模型别名。</p><p>日期后缀只在能唯一关联标准模型时匹配；版本不明或有多个候选时保留未知。请求使用的原始模型 ID 不变。</p><p>费用按每条请求的实际 Token 口径计算，保留上下文分档、缓存读写和推理计费差异，不提前四舍五入。新请求保存价格快照；旧记录没有快照时按当前参考价显示。</p><p>仪表盘汇总每条请求保存的参考金额。参考费用不代表订阅扣款或服务实际结算。</p>','<p>Model metadata and reference prices come from models.dev. Rates prefer the model owner, then AWS Bedrock and Azure. Resellers provide alias evidence only.</p><p>Date suffixes resolve only to an unambiguous standard model. Unknown versions remain unpriced. The requested model ID is preserved.</p><p>Cost follows each request’s reported tokens, context tiers, cache writes and reads, and reasoning rates without rounding intermediate amounts. New requests freeze their rates; older records without snapshots use the current reference price.</p><p>The dashboard sums the reference amount saved for each request. Reference cost does not represent a subscription charge or actual service billing.</p>')+'</div>';
-  el('pricingOv').classList.add('on');
-  el('pricingClose').focus();
 }
 function closePricing(){ el('pricingOv').classList.remove('on'); if(pricingReturnFocus && typeof pricingReturnFocus.focus === 'function') pricingReturnFocus.focus(); pricingReturnFocus = null; }
 function renderTokenMatrix(sessions){
@@ -2532,15 +2573,18 @@ function renderTokenMatrix(sessions){
     '</table><div class="dash-matrix-note">'+esc(notes.join(' '))+'<button class="note-link" data-open-pricing>'+L('查看完整价目表','Pricing table')+'</button></div></div>';
 }
 function renderDashboard(){
-  const allLogicalSessions = logicalConversationSessions(state.sessions || []);
+  const rawSessions = state.sessions || [];
+  const allLogicalSessions = logicalConversationSessions(rawSessions);
   const allSessions = allLogicalSessions.filter(s => !s.internalOnly);
-  const sources = [...new Set(allSessions.concat(state.usageSummaries || []).map(s => sourceFamily(sessionSource(s))))];
+  // Account for every physical request once, including helpers without a
+  // visible conversation. Conversation visibility only controls the list.
+  const allAccounting = rawSessions.concat(state.usageSummaries || []);
+  const sources = [...new Set(allAccounting.map(s => sourceFamily(sessionSource(s))))];
   const requestedSource = state.dashSourceFilter || 'all';
   const activeSource = sources.includes(requestedSource) ? requestedSource : 'all';
   state.dashSourceFilter = activeSource;
   const sessions = activeSource === 'all' ? allSessions : allSessions.filter(s => sourceFamily(sessionSource(s)) === activeSource);
-  const retainedUsage = (state.usageSummaries || []).filter(s => activeSource === 'all' || sourceFamily(sessionSource(s)) === activeSource);
-  const accounting = sessions.concat(retainedUsage);
+  const accounting = allAccounting.filter(s => activeSource === 'all' || sourceFamily(sessionSource(s)) === activeSource);
   // 聚合统计：全部来自 session summary 的累加字段，不再扫 sessionTraces，避免随历史增长拖慢。
   let totalTraces = 0, totalTok = 0, totalCost = 0, knownCosts = 0, incompleteTokens = false;
   for(const s of accounting){
@@ -3744,7 +3788,7 @@ function rawTraceValue(t){
   return value;
 }
 function renderRawView(t){
-  const rawTrace = rawTraceValue(t);
+  const rawTrace = t;
   const fmtBar = '<div class="fmt-bar" role="tablist"><span class="seg-thumb"></span>'+
     [['json','JSON'],['pretty','PRETTY'],['curl','cURL']].map(f => '<button class="fmt-btn '+(traceFormat===f[0]?'active':'')+'" data-fmt="'+f[0]+'">'+f[1]+'</button>').join('')+
   '</div>';
@@ -6505,7 +6549,6 @@ function mergeTrace(trace, bucketSessionId){
       source: trace.source,
       firstClient: isAux ? undefined : trace.client,
       clientConversationKey: trace.clientConversationKey,
-      nativeUsage: trace.costSnapshot ? [trace.costSnapshot] : [],
       usageByModel: accumUsageByModel(undefined, trace),
       cacheHitUsage: window.XwXTraceCacheRate.accumulate({excludedRequests:Math.max(0,observedCount-1)}, usageOf(trace)),
       auxiliaryCounts: trace.auxiliary
@@ -6545,7 +6588,6 @@ function mergeTrace(trace, bucketSessionId){
     if(isNew && !summaryIncludesTrace){
       session.totalTokens = (session.totalTokens || 0) + tok;
       if(isErr) session.errorCount = (session.errorCount || 0) + 1;
-      if(trace.costSnapshot) session.nativeUsage = [...(session.nativeUsage || []),trace.costSnapshot];
       session.cacheHitUsage = window.XwXTraceCacheRate.accumulate(session.cacheHitUsage || {excludedRequests:Math.max(0,(session.traceCount || 0)-1)}, usageOf(trace));
       session.usageByModel = accumUsageByModel(session.usageByModel, trace);
       if(trace.auxiliary || trace.subagent){
@@ -6693,20 +6735,52 @@ function generatedTitleOf(trace){
   } catch {}
   return text.slice(0, 120);
 }
-async function refreshState(){
-  try {
-    const res = await fetch('api/state', { cache:'no-store' });
-    if(!res.ok) return false;
-    applyState(await res.json());
-    render();
-    return true;
-  } catch { return false; }
+let stateRefreshPending = null;
+let stateRefreshTimer = null;
+let stateRefreshDirty = false;
+let stateRefreshController = null;
+function scheduleStateRefresh(){
+  if(viewerDisposed) return;
+  stateRefreshDirty = true;
+  if(stateRefreshPending || stateRefreshTimer !== null) return;
+  stateRefreshTimer = setTimeout(() => {
+    stateRefreshTimer = null;
+    void refreshState();
+  },300);
 }
-function setLive(on){ if(liveConnected === on) return; liveConnected = on; renderConnectionStatus(); }
+function refreshState(){
+  if(viewerDisposed) return Promise.resolve(false);
+  if(stateRefreshPending){ stateRefreshDirty = true; return stateRefreshPending; }
+  if(stateRefreshTimer !== null){ clearTimeout(stateRefreshTimer); stateRefreshTimer = null; }
+  stateRefreshDirty = false;
+  const controller = new AbortController();
+  stateRefreshController = controller;
+  stateRefreshPending = (async () => {
+    try {
+      const res = await fetch('api/state?compact=1', { cache:'no-store',signal:controller.signal });
+      if(!res.ok) return false;
+      const next = await res.json();
+      if(viewerDisposed || controller.signal.aborted) return false;
+      applyState(next);
+      render();
+      return true;
+    } catch { return false; }
+  })().finally(() => {
+    stateRefreshPending = null;
+    stateRefreshController = null;
+    if(stateRefreshDirty) scheduleStateRefresh();
+  });
+  return stateRefreshPending;
+}
+function setLive(on){ if(on) stopThemePolling(); else startThemePolling(); if(liveConnected === on) return; liveConnected = on; renderConnectionStatus(); }
 let viewerDisposed = false;
 let disconnectTraceEvents = null;
 window.__xwxTraceDispose = () => {
   viewerDisposed = true;
+  stopThemePolling();
+  if(stateRefreshTimer !== null){ clearTimeout(stateRefreshTimer); stateRefreshTimer = null; }
+  stateRefreshDirty = false;
+  if(stateRefreshController) stateRefreshController.abort();
   stopDetailScrollLoading();
   if(requestDetailController) requestDetailController.abort();
   if(disconnectTraceEvents) disconnectTraceEvents();
@@ -6743,6 +6817,7 @@ function connectEvents(){
       if(activeSrc !== src) return;
       setLive(true);
       backoff = 1000;
+      void refreshPriceViews();
       if(isReconnect){ void refreshState(); isReconnect = false; }
     };
     src.onerror = () => {
@@ -6772,8 +6847,9 @@ function connectEvents(){
       // 用户主动选择历史请求或操作详情后 followLatest=false，不会被这里抢走位置。
       if(keepLatestVisible) revealRailSelection(true);
     });
-    src.addEventListener('theme', ev => { try { applyViewerPreferences(JSON.parse(ev.data)); } catch {} });
-    src.addEventListener('reset', () => { if(activeSrc === src) void refreshState(); });
+    src.addEventListener('theme', ev => { if(activeSrc !== src) return; try { applyViewerPreferences(JSON.parse(ev.data)); } catch {} });
+    src.addEventListener('pricing', () => { if(activeSrc === src) void refreshPriceViews(); });
+    src.addEventListener('reset', () => { if(activeSrc === src){ scheduleStateRefresh(); void refreshPriceViews(); } });
     // touch = tapProxy 在请求开始时预识别到目标 session。只更新瞬时 LIVE 时间，
     // 不能改 updatedAt/lastRequestAt，否则历史 session 的耗时会变成“首条请求到现在”。
     src.addEventListener('touch', ev => {
@@ -6824,6 +6900,8 @@ applyResponsiveRail();
 
 if(LIVE_MODE){
   setLive(false);
+  // Cost estimates without a saved snapshot also use the current backend rules.
+  void refreshPriceViews();
   refreshState().finally(connectEvents);
 } else {
   render();

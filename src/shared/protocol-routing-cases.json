@@ -5,5 +5,9 @@
   { "name": "responses-and-chat", "protocols": ["chat-completions", "openai-responses"], "codex": "responses", "claude": "responses" },
   { "name": "messages-and-chat", "protocols": ["chat-completions", "anthropic-messages"], "codex": "anthropic-messages", "claude": "anthropic-messages" },
   { "name": "responses-and-messages", "protocols": ["openai-responses", "anthropic-messages"], "codex": "responses", "claude": "anthropic-messages" },
-  { "name": "all-protocols", "protocols": ["chat-completions", "anthropic-messages", "openai-responses"], "codex": "responses", "claude": "anthropic-messages" }
+  { "name": "all-protocols", "protocols": ["chat-completions", "anthropic-messages", "openai-responses"], "codex": "responses", "claude": "anthropic-messages" },
+  { "name": "gemini-only", "protocols": ["gemini"], "codex": "gemini", "claude": "gemini" },
+  { "name": "gemini-and-chat", "protocols": ["gemini", "chat-completions"], "codex": "chat-completions", "claude": "chat-completions" },
+  { "name": "gemini-and-responses", "protocols": ["gemini", "openai-responses"], "codex": "responses", "claude": "responses" },
+  { "name": "all-with-gemini", "protocols": ["gemini", "chat-completions", "anthropic-messages", "openai-responses"], "codex": "responses", "claude": "anthropic-messages" }
 ]

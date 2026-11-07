@@ -5,9 +5,9 @@ import assert from 'node:assert/strict';
 import { nativeTestBinary } from './test-support.mjs';
 
 /** Isolated test transport; synthetic credentials never use the user's vault. */
-export function startNativeRpc(root, extraArgs = [], requestTimeoutMs = 15000) {
+export function startNativeRpc(root, extraArgs = [], requestTimeoutMs = 15000, testEnv = {}) {
   const child = spawn(nativeTestBinary, ['--rpc', '--pilot-root', root, ...extraArgs], {
-    env: { ...process.env, XWX_DECK_TEST_SECURE_STORE: '1' }, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, XWX_DECK_TEST_SECURE_STORE: '1', ...testEnv }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const pending = new Map();
   let sequence = 0;

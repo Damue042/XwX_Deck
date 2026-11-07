@@ -44,11 +44,9 @@ export function NativeLifecycleActions(): null {
       if (exitPending.current) return;
       exitPending.current = true;
       try {
-        if (await confirm({ title: t('退出 XwX Deck'), body: t('退出前将停止 Trace 并恢复客户端直连；尚未完成的请求可能中断。'), confirmText: t('恢复直连并退出'), cancelText: t('继续运行'), tone: 'danger' })) {
-          await api.confirmApplicationExit();
-        }
+        await api.confirmApplicationExit();
       } catch (error) {
-        showToast(t('配置恢复未完成，Gateway 继续运行'), 'error', 'application-exit', { description: userErrorMessage(error) });
+        showToast(t('退出请求未完成，请重试'), 'error', 'application-exit', { description: userErrorMessage(error) });
       } finally { exitPending.current = false; }
     };
     window.addEventListener('xwxdeck:request-exit', exit);
@@ -59,7 +57,7 @@ export function NativeLifecycleActions(): null {
       window.removeEventListener('xwxdeck:clipboard-error', clipboardError);
       document.removeEventListener('invalid', validationError, true);
     };
-  }, [api, confirm]);
+  }, [api]);
   React.useEffect(() => {
     if (!booted || resetSeen.current || !api.getApplicationResetResult) return;
     let cancelled = false;

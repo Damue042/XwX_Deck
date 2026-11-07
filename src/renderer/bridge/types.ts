@@ -3,7 +3,7 @@ export * from "../edition/types";
 import type { ProviderPresetId } from "../../shared/providerProfiles";
 import type { SetupWebsite, SetupWebsites } from '../../shared/setupWebsites';
 import type { ProviderValidationResult } from '../../shared/providers';
-import type { ProviderSnapshot, ProviderInput, ProviderClient } from '../../shared/providers';
+import type { ProviderSnapshot, ProviderInput, ProviderClient, TraceRequirementReason } from '../../shared/providers';
 // Shared data shapes for the window.xwxDeck bridge surface.
 // All types are plain serialisable objects; nothing from Electron is imported here.
 
@@ -203,6 +203,12 @@ export type CodexAuthMode = 'chatgpt' | 'api-key' | 'unknown';
 export interface CodexConfigSnapshot {
   readonly warning?: string;
   readonly traceRequired?: boolean;
+  readonly traceRequirementReason?: TraceRequirementReason;
+  readonly tracePrerequisiteWarning?: boolean;
+  readonly directSupported?: boolean;
+  /** Model and wire for which the backend evaluated the route requirement. */
+  readonly model?: string;
+  readonly wire?: string;
   readonly configPath: string;
   readonly authPath: string;
   readonly exists: boolean;
@@ -493,7 +499,7 @@ export interface CompatibleServiceConfigSnapshot {
   readonly providerPreset?: ProviderPresetId;
   readonly baseUrl: string;
   readonly bearerToken: string;
-  readonly codexApiFormat: 'responses' | 'chat-completions' | 'anthropic-messages';
+  readonly codexApiFormat: 'responses' | 'chat-completions' | 'anthropic-messages' | 'gemini';
 }
 
 export interface GatewayClientRoute {

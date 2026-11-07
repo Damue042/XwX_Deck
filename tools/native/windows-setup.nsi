@@ -62,10 +62,14 @@ Var HadApp
 Var HadUninstaller
 Var HadShortcut
 Var WriteShortcut
+Var ShortcutPath
+Var ShortcutCheck
+Var HadAlternateShortcut
+Var HadDesktopShortcut
+Var WriteDesktopShortcut
 Var LogPath
 Var LogHandle
 Var Mutex
-Var LaunchBox
 Var OperationName
 Var PilotRoot
 Var OwnStaging
@@ -85,6 +89,8 @@ Var PreviousDisplayIcon
 Var PreviousUninstallString
 Var PreviousQuietUninstallString
 Var StartupMoved
+Var DesktopCheck
+Var LaunchCheck
 
 !macro Log Message
   FileWrite $LogHandle "${Message}$\r$\n"
@@ -96,7 +102,36 @@ Var StartupMoved
   SetDetailsPrint none
 !macroend
 
+!macro BackupUninstallShortcut CheckFlag LinkPath BackupName Had
+  StrCpy ${Had} 0
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\guard.exe" ${CheckFlag} "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
+  ${IfNot} ${Errors}
+  ${AndIf} $0 == 0
+  ${AndIf} ${FileExists} "${LinkPath}"
+    CopyFiles /SILENT "${LinkPath}" "$PLUGINSDIR\${BackupName}"
+    IfErrors uninstall_failed
+    StrCpy ${Had} 1
+  ${EndIf}
+!macroend
+
+!macro RestoreUninstallShortcut CheckFlag LinkPath BackupName Had
+  ${If} ${Had} == 1
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\guard.exe" ${CheckFlag} "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
+    ${IfNot} ${Errors}
+    ${AndIf} $0 == 0
+      CopyFiles /SILENT "$PLUGINSDIR\${BackupName}" "${LinkPath}"
+      IfErrors 0 +2
+        StrCpy $RollbackFailed 1
+    ${Else}
+      !insertmacro Log "保留卸载期间外部修改的快捷方式：${LinkPath}"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 Function .onInit
+  System::Call 'user32::SetThreadDpiAwarenessContext(p -4) p .r0'
   SetAutoClose true
   SetShellVarContext current
   SetRegView 64
@@ -176,7 +211,13 @@ Function ReadInstallation
       ${VersionCompare} "@@VERSION@@" $PreviousVersion $0
       StrCpy $OperationName "更新"
       ${If} $0 == 0
-        StrCpy $OperationName "修复"
+        ; Compare the actual installed bytes, not stale registration alone.
+        ClearErrors
+        ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-payload "$PreviousPath\XwX Deck.exe"' $1
+        ${IfNot} ${Errors}
+        ${AndIf} $1 == 0
+          StrCpy $OperationName "重新安装"
+        ${EndIf}
       ${EndIf}
     ${EndIf}
   ${EndIf}
@@ -208,6 +249,31 @@ Function ValidateTarget
       FileClose $1
     ${EndIf}
   ${EndIf}
+  ${If} $ErrorMessage == ""
+    Call SelectShortcut
+  ${EndIf}
+FunctionEnd
+
+Function SelectShortcut
+  StrCpy $WriteShortcut 0
+  StrCpy $ShortcutCheck "--check-setup-shortcut"
+  StrCpy $ShortcutPath "$SMPROGRAMS\XwX Deck.lnk"
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\guard.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe"' $0
+  ${If} ${Errors}
+  ${OrIf} $0 != 0
+    StrCpy $ShortcutCheck "--check-setup-alternate-shortcut"
+    StrCpy $ShortcutPath "$SMPROGRAMS\XwX Deck (当前安装).lnk"
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\guard.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe"' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      StrCpy $ErrorMessage "两个开始菜单入口均由其他文件占用。请先在开始菜单中重命名其中一个入口后重试；原安装未变。"
+      Return
+    ${EndIf}
+    !insertmacro Log "保留原开始菜单入口；本次入口：XwX Deck (当前安装)"
+  ${EndIf}
+  StrCpy $WriteShortcut 1
 FunctionEnd
 
 Function InstallPage
@@ -220,7 +286,7 @@ Function InstallPage
   ${NSD_CreateText} 247 108 303 22 "$INSTDIR"
   Pop $LocationField
   System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $LocationField, i 0)'
-  ${NSD_CreateButton} 558 104 36 28 "更改"
+  ${NSD_CreateButton} 558 104 36 28 "浏览…"
   Pop $BrowseButton
   System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $BrowseButton, i 1)'
   ${NSD_OnClick} $BrowseButton Browse
@@ -231,11 +297,7 @@ Function InstallPage
   ${If} $ErrorMessage == ""
     ShowWindow $ErrorLabel ${SW_HIDE}
   ${EndIf}
-  ${If} $LegacyInstall == 1
-    ${NSD_CreateLabel} 225 140 363 34 "已找到旧版程序，将保留配置和数据并完成升级。"
-    Pop $0
-    System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $0, i 7)'
-  ${ElseIf} $ErrorMessage != ""
+  ${If} $ErrorMessage != ""
     ${NSD_CreateLink} 225 158 363 20 "打开系统应用管理"
     Pop $LegacyLink
     System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $LegacyLink, i 8)'
@@ -292,18 +354,26 @@ Function FinishPage
   nsDialogs::Create 1018
   Pop $Dialog
   System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Skin(p $HWNDPARENT, p $Dialog, w "@@VERSION@@", i 1)'
-  ${NSD_CreateLabel} 225 78 363 22 "$OperationName完成"
-  Pop $0
-  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $0, i 4)'
-  ${NSD_CreateCheckbox} 225 111 363 24 "启动 XwX Deck"
-  Pop $LaunchBox
-  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $LaunchBox, i 5)'
-  ${NSD_Check} $LaunchBox
+  ${NSD_CreateCheckbox} 0 0 100% 24 "添加桌面快捷方式"
+  Pop $DesktopCheck
+  ${NSD_Check} $DesktopCheck
+  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $DesktopCheck, i 9)'
+  ${NSD_CreateCheckbox} 0 0 100% 24 "立即打开 XwX Deck"
+  Pop $LaunchCheck
+  ${NSD_Check} $LaunchCheck
+  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $LaunchCheck, i 10)'
+  ${NSD_CreateLabel} 0 0 100% 34 ""
+  Pop $ErrorLabel
+  ShowWindow $ErrorLabel ${SW_HIDE}
+  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $ErrorLabel, i 3)'
+  ${If} $ShortcutCheck == "--check-setup-alternate-shortcut"
+    ${NSD_CreateLabel} 225 145 363 44 "原入口已保留。请从开始菜单的 XwX Deck (当前安装) 启动。"
+    Pop $0
+    System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $0, i 11)'
+  ${EndIf}
   GetDlgItem $0 $HWNDPARENT 1
   SendMessage $0 ${WM_SETTEXT} 0 "STR:完成"
   GetDlgItem $0 $HWNDPARENT 3
-  EnableWindow $0 0
-  GetDlgItem $0 $HWNDPARENT 2
   EnableWindow $0 0
   nsDialogs::Show
 FunctionEnd
@@ -314,13 +384,54 @@ Function InstallProgress
 FunctionEnd
 
 Function FinishLeave
-  ${NSD_GetState} $LaunchBox $0
+  ShowWindow $ErrorLabel ${SW_HIDE}
+  ${NSD_GetState} $DesktopCheck $0
   ${If} $0 == ${BST_CHECKED}
-    ${If} $PilotRoot == ""
-      ExecShell "open" "$INSTDIR\XwX Deck.exe"
-    ${Else}
-      ExecShell "open" "$INSTDIR\XwX Deck.exe" '--pilot-root "$PilotRoot"'
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe"' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      StrCpy $ErrorMessage "无法添加桌面快捷方式。请检查桌面权限或已有同名入口，重试或取消勾选后完成。"
+      Goto finish_failed
     ${EndIf}
+    ClearErrors
+    SetOutPath "$INSTDIR"
+    CreateShortCut "$DESKTOP\XwX Deck.lnk" "$INSTDIR\XwX Deck.exe" "" "$INSTDIR\XwX Deck.exe" 0 SW_SHOWNORMAL "" "XwX Deck"
+    ${If} ${Errors}
+      StrCpy $ErrorMessage "无法写入桌面快捷方式。请检查桌面权限，重试或取消勾选后完成。"
+      Goto finish_failed
+    ${EndIf}
+  ${EndIf}
+  ${NSD_GetState} $LaunchCheck $0
+  ${If} $0 != ${BST_CHECKED}
+    Return
+  ${EndIf}
+  ClearErrors
+  ${If} $PilotRoot == ""
+    ExecShell "open" "$INSTDIR\XwX Deck.exe"
+  ${Else}
+    ExecShell "open" "$INSTDIR\XwX Deck.exe" '--pilot-root "$PilotRoot"'
+  ${EndIf}
+  ${If} ${Errors}
+    StrCpy $ErrorMessage "安装已完成，程序未能打开。请重试或取消勾选后，从开始菜单打开 XwX Deck。"
+    Goto finish_failed
+  ${EndIf}
+  Return
+finish_failed:
+  !insertmacro Log "$ErrorMessage"
+  ${NSD_SetText} $ErrorLabel "$ErrorMessage"
+  ShowWindow $ErrorLabel ${SW_SHOW}
+  Abort
+FunctionEnd
+
+Function ShowInstallFailure
+  ${IfNot} ${Silent}
+    ${If} $RollbackFailed == 1
+      StrCpy $ErrorMessage "安装失败，恢复未完成。请保留安装目录及日志：$LogPath"
+    ${Else}
+      StrCpy $ErrorMessage "安装未完成。请查看日志后重试：$LogPath"
+    ${EndIf}
+    System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Failure(p $HWNDPARENT, w "$ErrorMessage")'
   ${EndIf}
 FunctionEnd
 
@@ -358,10 +469,30 @@ Function Rollback
     ClearErrors
     ${If} $Stage >= 3
     ${AndIf} $WriteShortcut == 1
-      ${If} $HadShortcut == 1
-        CopyFiles /SILENT "$PLUGINSDIR\previous-shortcut.lnk" "$SMPROGRAMS\XwX Deck.lnk"
+      ClearErrors
+      ExecWait '"$PLUGINSDIR\guard.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
+      ${IfNot} ${Errors}
+      ${AndIf} $0 == 0
+        ${If} $HadShortcut == 1
+          CopyFiles /SILENT "$PLUGINSDIR\previous-shortcut.lnk" "$ShortcutPath"
+        ${Else}
+          Delete "$ShortcutPath"
+        ${EndIf}
       ${Else}
-        Delete "$SMPROGRAMS\XwX Deck.lnk"
+        StrCpy $RollbackFailed 1
+        !insertmacro Log "快捷方式在安装期间发生变化，已保留当前入口。"
+      ${EndIf}
+    ${EndIf}
+    ${If} $Stage >= 3
+    ${AndIf} $WriteDesktopShortcut == 1
+      ClearErrors
+      ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
+      ${IfNot} ${Errors}
+      ${AndIf} $0 == 0
+        CopyFiles /SILENT "$PLUGINSDIR\previous-desktop-shortcut.lnk" "$DESKTOP\XwX Deck.lnk"
+      ${Else}
+        StrCpy $RollbackFailed 1
+        !insertmacro Log "桌面快捷方式在安装期间发生变化，已保留当前入口。"
       ${EndIf}
     ${EndIf}
     IfErrors 0 +2
@@ -409,6 +540,33 @@ Section "XwX Deck"
     SetErrorLevel 2
     Abort
   ${EndIf}
+  ; Select and back up links before any program/registration/MSI mutation.
+  StrCpy $HadShortcut 0
+  IfFileExists "$ShortcutPath" 0 shortcut_prepared
+    ClearErrors
+    CopyFiles /SILENT "$ShortcutPath" "$PLUGINSDIR\previous-shortcut.lnk"
+    ${If} ${Errors}
+      SetErrorLevel 2
+      Abort "无法备份已有快捷方式；原安装未变。"
+    ${EndIf}
+    StrCpy $HadShortcut 1
+shortcut_prepared:
+  StrCpy $WriteDesktopShortcut 0
+  IfFileExists "$DESKTOP\XwX Deck.lnk" 0 desktop_shortcut_prepared
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe"' $0
+    ${IfNot} ${Errors}
+    ${AndIf} $0 == 0
+      CopyFiles /SILENT "$DESKTOP\XwX Deck.lnk" "$PLUGINSDIR\previous-desktop-shortcut.lnk"
+      ${If} ${Errors}
+        SetErrorLevel 2
+        Abort "无法备份已有桌面快捷方式；原安装未变。"
+      ${EndIf}
+      StrCpy $WriteDesktopShortcut 1
+    ${Else}
+      !insertmacro Log "保留已有的其他桌面快捷方式。"
+    ${EndIf}
+desktop_shortcut_prepared:
   ${If} $LegacyInstall == 1
     IfFileExists "$INSTDIR\.xwx-deck-new.exe" legacy_prepare_failed
     IfFileExists "$INSTDIR\.xwx-deck-old.exe" legacy_prepare_failed
@@ -463,21 +621,6 @@ legacy_prepared:
     !insertmacro Log "无法写入程序暂存文件（Win32 $1）；现有程序保留。"
     Goto install_failed
   ${EndIf}
-  StrCpy $HadShortcut 0
-  StrCpy $WriteShortcut 0
-  ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-shortcut "$INSTDIR\XwX Deck.exe"' $0
-  ${If} $0 == 0
-    StrCpy $WriteShortcut 1
-    IfFileExists "$SMPROGRAMS\XwX Deck.lnk" 0 shortcut_prepared
-      ClearErrors
-      CopyFiles /SILENT "$SMPROGRAMS\XwX Deck.lnk" "$PLUGINSDIR\previous-shortcut.lnk"
-      ${If} ${Errors}
-        !insertmacro Log "无法备份已有快捷方式；现有程序与快捷方式保留。"
-        Goto install_failed
-      ${EndIf}
-      StrCpy $HadShortcut 1
-  ${EndIf}
-shortcut_prepared:
   StrCpy $HadApp 0
   StrCpy $HadUninstaller 0
   IfFileExists "$INSTDIR\XwX Deck.exe" 0 app_prepared
@@ -518,7 +661,27 @@ uninstaller_prepared:
   WriteUninstaller "$INSTDIR\uninstall.exe"
   IfErrors install_failed
   ${If} $WriteShortcut == 1
-    CreateShortCut "$SMPROGRAMS\XwX Deck.lnk" "$INSTDIR\XwX Deck.exe"
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\guard.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe"' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      !insertmacro Log "开始菜单入口已变化；保留外部文件并恢复安装。"
+      Goto install_failed
+    ${EndIf}
+    SetOutPath "$INSTDIR"
+    CreateShortCut "$ShortcutPath" "$INSTDIR\XwX Deck.exe" "" "$INSTDIR\XwX Deck.exe" 0 SW_SHOWNORMAL "" "XwX Deck"
+    IfErrors install_failed
+  ${EndIf}
+  ${If} $WriteDesktopShortcut == 1
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe"' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      !insertmacro Log "桌面入口已变化；保留外部文件并恢复安装。"
+      Goto install_failed
+    ${EndIf}
+    SetOutPath "$INSTDIR"
+    CreateShortCut "$DESKTOP\XwX Deck.lnk" "$INSTDIR\XwX Deck.exe" "" "$INSTDIR\XwX Deck.exe" 0 SW_SHOWNORMAL "" "XwX Deck"
     IfErrors install_failed
   ${EndIf}
   !insertmacro Log "登记当前用户安装"
@@ -566,6 +729,7 @@ uninstaller_prepared:
 install_failed:
   Call Rollback
   SetErrorLevel 3
+  Call ShowInstallFailure
   ${If} $RollbackFailed == 1
     Abort "安装失败，恢复未完成。请保留安装目录及日志：$LogPath"
   ${Else}
@@ -575,6 +739,7 @@ install_done:
 SectionEnd
 
 Function un.onInit
+  System::Call 'user32::SetThreadDpiAwarenessContext(p -4) p .r0'
   SetAutoClose true
   SetShellVarContext current
   SetRegView 64
@@ -646,24 +811,27 @@ Function un.FinishPage
   nsDialogs::Create 1018
   Pop $Dialog
   System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Skin(p $HWNDPARENT, p $Dialog, w "@@VERSION@@", i 4)'
-  ${NSD_CreateLabel} 225 78 363 22 "卸载完成"
-  Pop $0
-  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $0, i 4)'
-  ${NSD_CreateLabel} 225 106 363 44 "配置、账号、日志和 Trace 数据保留。"
-  Pop $0
-  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $0, i 6)'
   GetDlgItem $0 $HWNDPARENT 1
   SendMessage $0 ${WM_SETTEXT} 0 "STR:完成"
   GetDlgItem $0 $HWNDPARENT 3
-  EnableWindow $0 0
-  GetDlgItem $0 $HWNDPARENT 2
   EnableWindow $0 0
   nsDialogs::Show
 FunctionEnd
 
 Function un.Progress
   StrCpy $Dialog $mui.InstFilesPage
-  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Skin(p $HWNDPARENT, p $Dialog, w "@@VERSION@@", i 2)'
+  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Skin(p $HWNDPARENT, p $Dialog, w "@@VERSION@@", i 5)'
+FunctionEnd
+
+Function un.ShowFailure
+  ${IfNot} ${Silent}
+    ${If} $RollbackFailed == 1
+      StrCpy $ErrorMessage "卸载失败，恢复未完成。请保留安装目录，使用安装包修复。"
+    ${Else}
+      StrCpy $ErrorMessage "卸载未完成。配置和数据保留，可从原卸载入口重试。"
+    ${EndIf}
+    System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Failure(p $HWNDPARENT, w "$ErrorMessage")'
+  ${EndIf}
 FunctionEnd
 
 Function un.RestoreRegistration
@@ -696,14 +864,9 @@ Section "Uninstall"
   ClearErrors
   CopyFiles /SILENT "$INSTDIR\uninstall.exe" "$PLUGINSDIR\recovery-uninstall.exe"
   IfErrors uninstall_failed
-  StrCpy $HadShortcut 0
-  ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-shortcut "$INSTDIR\XwX Deck.exe"' $0
-  ${If} $0 == 0
-    IfFileExists "$SMPROGRAMS\XwX Deck.lnk" 0 +4
-      CopyFiles /SILENT "$SMPROGRAMS\XwX Deck.lnk" "$PLUGINSDIR\recovery-shortcut.lnk"
-      IfErrors uninstall_failed
-      StrCpy $HadShortcut 1
-  ${EndIf}
+  !insertmacro BackupUninstallShortcut "--check-setup-shortcut" "$SMPROGRAMS\XwX Deck.lnk" "recovery-shortcut.lnk" $HadShortcut
+  !insertmacro BackupUninstallShortcut "--check-setup-alternate-shortcut" "$SMPROGRAMS\XwX Deck (当前安装).lnk" "recovery-alternate-shortcut.lnk" $HadAlternateShortcut
+  !insertmacro BackupUninstallShortcut "--check-setup-desktop-shortcut" "$DESKTOP\XwX Deck.lnk" "recovery-desktop-shortcut.lnk" $HadDesktopShortcut
   IfFileExists "$INSTDIR\.xwx-deck-remove.exe" uninstall_failed
   Rename "$INSTDIR\XwX Deck.exe" "$INSTDIR\.xwx-deck-remove.exe"
   IfErrors uninstall_failed
@@ -749,15 +912,9 @@ uninstall_failed:
       Call un.RestoreRegistration
     ${EndIf}
     ; Do not overwrite a shortcut or startup choice changed externally during uninstall.
-    ${If} $HadShortcut == 1
-      ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-shortcut "$INSTDIR\XwX Deck.exe"' $0
-      ${If} $0 == 0
-        ClearErrors
-        CopyFiles /SILENT "$PLUGINSDIR\recovery-shortcut.lnk" "$SMPROGRAMS\XwX Deck.lnk"
-        IfErrors 0 +2
-          StrCpy $RollbackFailed 1
-      ${EndIf}
-    ${EndIf}
+    !insertmacro RestoreUninstallShortcut "--check-setup-shortcut" "$SMPROGRAMS\XwX Deck.lnk" "recovery-shortcut.lnk" $HadShortcut
+    !insertmacro RestoreUninstallShortcut "--check-setup-alternate-shortcut" "$SMPROGRAMS\XwX Deck (当前安装).lnk" "recovery-alternate-shortcut.lnk" $HadAlternateShortcut
+    !insertmacro RestoreUninstallShortcut "--check-setup-desktop-shortcut" "$DESKTOP\XwX Deck.lnk" "recovery-desktop-shortcut.lnk" $HadDesktopShortcut
     StrCpy $0 '$\"$INSTDIR\XwX Deck.exe$\"'
     StrLen $1 $0
     StrCpy $2 $PreviousStartup $1
@@ -772,6 +929,7 @@ uninstall_failed:
     ${EndIf}
   ${EndIf}
   SetErrorLevel 3
+  Call un.ShowFailure
   ${If} $RollbackFailed == 1
     Abort "卸载失败，恢复未完成。请保留安装目录和恢复文件，使用安装包修复。配置和数据保留。"
   ${Else}

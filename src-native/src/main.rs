@@ -17,6 +17,8 @@ mod update_validation;
 #[cfg(target_os = "macos")]
 mod webcrypto_store;
 mod webview_cache;
+#[cfg(windows)]
+mod windows_lifetime;
 #[cfg(target_os = "windows")]
 mod windows_menus;
 #[cfg(target_os = "windows")]
@@ -268,11 +270,11 @@ fn sync_trace_tray(app: &tauri::AppHandle, state: &Value, pending: bool) {
                 } else {
                     "开启 Trace"
                 },
-                !busy,
+                true,
                 None::<&str>,
             )?;
             let licenses = MenuItem::with_id(app, "licenses", "开源许可证", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出 XwX Deck", !busy, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出 XwX Deck", true, None::<&str>)?;
             tray.set_menu(Some(Menu::with_items(
                 app,
                 &[&show, &trace, &licenses, &quit],
@@ -318,6 +320,11 @@ async fn pilot_tray(
                 .map_err(|e| e.to_string())?;
             return Ok(Value::Null);
         }
+        if action == "exit" {
+            windows_tray::hide(&app);
+            app.exit(0);
+            return Ok(Value::Null);
+        }
         let state = pilot.lock().await.state();
         let snapshot = windows_tray::snapshot(&state, false);
         match action.as_str() {
@@ -331,9 +338,6 @@ async fn pilot_tray(
                 Ok(Value::Null)
             }
             "trace" | "exit" => {
-                if snapshot["busy"] == true {
-                    return Ok(snapshot);
-                }
                 let requested = if action == "trace" {
                     Some(enabled.ok_or("缺少 Trace 目标状态")?)
                 } else {
@@ -438,12 +442,6 @@ async fn pilot_rpc_inner(
             let resume = {
                 let mut state = pilot.lock().await;
                 let active = state.active();
-                let snapshot = state.state();
-                if snapshot["activeRequests"].as_u64().unwrap_or(0) > 0
-                    || snapshot["waitingTools"].as_u64().unwrap_or(0) > 0
-                {
-                    return Err("当前对话仍在运行，请等待本轮完成后重试数据迁移".into());
-                }
                 state.stop().await?;
                 active
             };
@@ -1316,7 +1314,6 @@ async fn pilot_rpc_inner(
             Ok(Value::Null)
         }
         "confirmApplicationExit" => {
-            pilot.lock().await.stop().await?;
             app.exit(0);
             Ok(Value::Null)
         }
@@ -1630,6 +1627,12 @@ fn show_startup_recovery(message: &str) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    match windows_lifetime::detach_normal_launch() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => eprintln!("{error}"),
+    }
     #[cfg(feature = "update-validation")]
     if let Err(error) = update_validation::guard_launch() {
         eprintln!("{error}");
@@ -1969,8 +1972,13 @@ fn main() {
             let resetting = request
                 .as_ref()
                 .is_ok_and(|request| request["method"] == "resetApplication");
+            let shared = pilot.clone();
             let result = request.and_then(|request| {
-                tauri::async_runtime::block_on(isolated_rpc(pilot.clone(), &request))
+                tauri::async_runtime::block_on(async move {
+                    tauri::async_runtime::spawn(async move { isolated_rpc(shared, &request).await })
+                        .await
+                        .map_err(|e| e.to_string())?
+                })
             });
             let resetting = resetting && result.is_ok();
             let response = match result {
@@ -2179,7 +2187,7 @@ fn main() {
                         }
                         #[cfg(target_os="windows")]
                         if let Some(installer) = update_schedule.tick(&shared, update_clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64, portable_update::idle_for_nightly()).await {
-                            if let Some(path)=installer["path"].as_str(){if spawn_windows_update(std::path::Path::new(path),&installer).is_ok(){handle.exit(0);}}
+                            if let Some(path)=installer["path"].as_str(){if spawn_windows_update(std::path::Path::new(path),&installer).is_ok(){handle.exit(0);break;}tokio::time::sleep(std::time::Duration::from_secs(60)).await;}
                         }
                     }
                 });
@@ -2288,39 +2296,29 @@ fn main() {
             if std::env::args().any(|a| a == "--smoke") {
                 eprintln!("native-exit-requested");
             }
-            // RPC tasks can hold Pilot while waiting for the main thread. Never
-            // block that thread on the same mutex during an exit request.
-            let active = match pilot.try_lock() {
-                Ok(state) => state.active(),
-                Err(_) => {
-                    api.prevent_exit();
-                    if !exit_retry_pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                        let shared = pilot.clone();
-                        let handle = handle.clone();
-                        let pending = exit_retry_pending.clone();
-                        tauri::async_runtime::spawn(async move {
-                            drop(shared.lock().await);
-                            pending.store(false, std::sync::atomic::Ordering::Release);
-                            handle.exit(0);
-                        });
-                    }
-                    return;
-                }
-            };
-            if std::env::args().any(|a| a == "--smoke") {
-                eprintln!("native-exit-state-read {active}");
-            }
-            if active {
+            // Defer once for cleanup, then exit regardless of configuration errors.
+            if !exit_retry_pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
                 api.prevent_exit();
-                show_main(handle);
-                let _ = handle.emit("pilot-exit-requested", ());
+                let shared = pilot.clone();
+                let handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut cleanup = tauri::async_runtime::spawn(async move { shared.lock().await.stop().await });
+                    match tokio::time::timeout(std::time::Duration::from_secs(2), &mut cleanup).await {
+                        Ok(Ok(Ok(()))) => {},
+                        Ok(Ok(Err(error))) => eprintln!("退出时部分配置恢复未完成，恢复记录已保留：{error}"),
+                        Ok(Err(error)) => eprintln!("退出清理任务未完成，恢复记录已保留：{error}"),
+                        Err(_) => {
+                            cleanup.abort();
+                            eprintln!("退出清理尚未完成，按用户要求退出；恢复记录保留至下次启动处理");
+                        }
+                    }
+                    handle.exit(0);
+                });
             }
         }
         tauri::RunEvent::Exit => {
             if std::env::args().any(|a| a == "--smoke") { eprintln!("native-exit-release-start"); }
-            tauri::async_runtime::block_on(async {
-                pilot.lock().await.release_lock();
-            });
+            if let Ok(mut state) = pilot.try_lock() { state.release_lock(); }
             if std::env::args().any(|a| a == "--smoke") { eprintln!("native-exit-release-complete"); }
         }
         #[cfg(target_os = "macos")]

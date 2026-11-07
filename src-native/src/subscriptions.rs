@@ -289,18 +289,6 @@ impl Accounts {
         self.pool.decorate(&mut snapshot);
         snapshot
     }
-    pub async fn validate_pool(&self, preferred: &str) -> Result<()> {
-        let snapshot = self.snapshot().await;
-        let lease = self.pool.choose(
-            preferred,
-            &snapshot,
-            "",
-            "",
-            &std::collections::HashSet::new(),
-        )?;
-        self.credential(&lease.id).await?;
-        Ok(())
-    }
     pub async fn model_catalog(&self, provider: &Provider) -> Result<Value> {
         let snapshot = self.snapshot().await;
         let lease = self.pool.choose(

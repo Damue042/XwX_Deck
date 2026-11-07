@@ -1,6 +1,27 @@
 //! Codex runtime controls are not generic model capacities.
 use super::*;
 
+pub(super) fn gateway_resolve(
+    entry: &Value,
+    native: Option<&Value>,
+    wire: &str,
+    enabled: bool,
+) -> Value {
+    let mut result = resolve(entry, native, wire);
+    if enabled
+        && entry["toolCalling"] != false
+        && matches!(wire, "gemini" | "anthropic-messages" | "chat-completions")
+    {
+        result["values"]["supports_search_tool"] = json!(true);
+        result["sources"]["supports_search_tool"] = json!("gateway");
+        result["restrictions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("supports_search_tool");
+    }
+    result
+}
+
 pub(super) fn resolve(entry: &Value, native: Option<&Value>, wire: &str) -> Value {
     let provider = &entry["nativeCapabilities"];
     let native = native.unwrap_or(&Value::Null);
@@ -100,6 +121,29 @@ pub(super) fn resolve(entry: &Value, native: Option<&Value>, wire: &str) -> Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_search_is_declared_by_the_active_gateway_only() {
+        let entry = json!({"toolCalling":true});
+        for wire in ["gemini", "anthropic-messages", "chat-completions"] {
+            let result = gateway_resolve(&entry, None, wire, true);
+            assert_eq!(result["values"]["supports_search_tool"], true);
+            assert_eq!(result["sources"]["supports_search_tool"], "gateway");
+            assert_eq!(result["values"]["support_verbosity"], false);
+            assert_eq!(
+                gateway_resolve(&entry, None, wire, false)["values"]["supports_search_tool"],
+                false
+            );
+            assert_eq!(
+                gateway_resolve(&json!({"toolCalling":false}), None, wire, true)["values"]
+                    ["supports_search_tool"],
+                false
+            );
+        }
+        assert_eq!(
+            gateway_resolve(&entry, None, "responses", true)["values"]["supports_search_tool"],
+            false
+        );
+    }
     #[test]
     fn native_thresholds_survive_and_service_limits_bound_them() {
         let native = json!({"context_window":500000,"auto_compact_token_limit":400000,"effective_context_window_percent":92});

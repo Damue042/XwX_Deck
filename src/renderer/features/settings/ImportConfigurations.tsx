@@ -80,7 +80,7 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
     finally { lock.current = false; setBusy(false); onBusyChange(false); }
   };
   const sources = preview?.sources.filter(source => source.found) ?? [];
-  const items = sources.flatMap(source => source.items.filter(item => item.status !== 'duplicate').map(item => ({ ...item, sourceName: source.name, sourcePath: source.path })));
+  const items = sources.flatMap(source => source.items.filter(item => item.status !== 'duplicate' && item.status !== 'unsupported').map(item => ({ ...item, sourceName: source.name, sourcePath: source.path })));
   const problems = preview?.sources.filter(source => source.error) ?? [];
   const installedIds = normalizeModelClients(detection.snapshot?.available ? detection.snapshot.clients.filter(client => client.installed).map(client => client.id) : []);
   const installedClients = MODEL_CLIENT_CATALOG.filter(client => installedIds.includes(client.id));
@@ -115,7 +115,7 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
               <dt>Magpie</dt><dd><code>~/.config/magpie/providers.json</code><code>~/.config/magpie/logins.json</code></dd>
               <dt>CC Switch</dt><dd><code>~/.cc-switch/cc-switch.db</code><span>{t("旧版可选 config.json")}</span></dd>
               <dt>Claude</dt><dd><code>~/.claude/settings.json</code><code>~/.claude/claude.json</code></dd>
-              <dt>ChatGPT / Codex</dt><dd><code>~/.codex/config.toml</code><code>~/.codex/auth.json</code></dd>
+              <dt>ChatGPT</dt><dd><code>~/.codex/config.toml</code><code>~/.codex/auth.json</code></dd>
               <dt>{t("旧版 XwX Deck")}</dt><dd><code>settings.json</code></dd>
             </dl>
             <p>{t('其他受支持客户端沿用模型配置的路径检测，包括自定义目录和 JSONC 文件。仅有环境变量或命令引用的密钥需要手动配置。')}</p>
@@ -145,13 +145,17 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
       </section>
       {busy && !preview && <p className="configuration-import-status" role="status">{t("正在读取本地配置…")}</p>}
       {error && <p className="provider-field-error" role="alert">{error}</p>}
-      {problems.map(source => <p className="provider-field-error" role="alert" key={`${source.source}:${source.path}`}>{t(source.name)}: {source.error}</p>)}
+      {problems.map(source => {
+        const label = t(source.name);
+        const text = source.error.startsWith(source.name) || source.error.startsWith(label) ? source.error : `${label}: ${source.error}`;
+        return <p className="provider-field-error" role="alert" key={`${source.source}:${source.path}`}>{text}</p>;
+      })}
       {!onboarding && preview && !items.length && !problems.length && <p className="configuration-import-status">{t("未检测到可导入配置")}</p>}
       <div className="configuration-import-list" aria-label={t("已有配置")}>{items.map(item => {
         const selectable = ['new', 'paused', 'needs-login'].includes(item.status);
         const status = item.status === 'existing' ? t('已保存') : item.status === 'paused' ? t('已停用') : item.status === 'needs-login' ? t('需登录') : item.status === 'unsupported' ? t(item.reason.includes('登录') ? '需登录' : '无法导入') : '';
         return <label className={`configuration-import-item${selectable ? '' : ' configuration-import-item-disabled'}`} key={`${item.sourcePath}:${item.fingerprint}`}>
-          <span className="configuration-import-identity"><strong>{item.name}</strong><span className="configuration-import-meta">{item.baseUrl && <span className="configuration-import-url">{item.baseUrl}</span>}<span className="configuration-import-source-label">{t(item.sourceName)}</span>{item.accountKind && <span>{t(item.accountKind === 'official' ? '官方账号登录' : 'API 授权')}</span>}</span></span>
+          <span className="configuration-import-identity"><strong>{item.name}</strong><span className="configuration-import-meta">{item.baseUrl && <span className="configuration-import-url">{item.baseUrl}</span>}{t(item.sourceName) !== item.name && <span className="configuration-import-source-label">{t(item.sourceName)}</span>}{item.accountKind && <span>{t(item.accountKind === 'official' ? '官方账号登录' : 'API 授权')}</span>}</span></span>
           <span className="configuration-import-selection">
             {status && <span className="configuration-import-item-status" title={t(item.reason)}>{status}</span>}
             {selectable && <input type="checkbox" aria-label={t("导入 {0} {1}", item.sourceName, item.name)} checked={picked.includes(item.fingerprint)} disabled={busy} onChange={event => { const checked = event.currentTarget.checked; setPicked(current => checked ? [...new Set([...current, item.fingerprint])] : current.filter(id => id !== item.fingerprint)); }} />}

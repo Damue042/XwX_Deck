@@ -30,7 +30,7 @@ import { ModelPicker, type ModelPickerNote } from './ModelPicker';
 import { isClaudeDesktopCompatibleModelId } from '../../../shared/claudeDesktopModelId';
 import { CodexEnhancements } from './CodexEnhancements';
 import { ClaudeEnhancements } from './ClaudeEnhancements';
-import { isKnownNonConversationalModel, isOfficialCodexModelId, providerRequiresTrace, resolveClaudeModelProtocol } from '../../../shared/codex-protocol-policy';
+import { isKnownNonConversationalModel, isOfficialCodexModelId, providerRequiresTrace, resolveClaudeModelProtocol, routeTraceNotice, snapshotRouteRequirement } from '../../../shared/codex-protocol-policy';
 import {
   codexContextVariants,
   formatContextWindow,
@@ -56,7 +56,7 @@ const CLAUDE_ROLES: Array<{ key: ClaudeRole; label: string }> = [
 type ModelReadOutcome = 'ready' | 'superseded' | 'failed';
 type ScopedModelRead = { providerId: string | null; generation: number; promise: Promise<ModelReadOutcome>; reportFailure?: () => void };
 
-const EXTERNAL_CODEX_CATALOG_DESCRIPTION = '检测到其他工具留下的模型配置。请确认原工具已经退出，再重新接管。';
+const EXTERNAL_CODEX_CATALOG_DESCRIPTION = '检测到外部连接配置';
 
 function providerFailureAction(error: unknown, providerId: string | null, retryLabel: string, retry: () => void): React.ComponentPropsWithoutRef<'button'> {
   if (providerId && normalizeErrorMessage(error).includes(t('请先保存服务地址和密钥'))) {
@@ -190,6 +190,24 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     if (outcome === 'failed' && generation === providerSwitchGeneration.current[client]) reads.current[client]?.reportFailure?.();
     return outcome;
   }
+  React.useEffect(() => {
+    const refresh = () => {
+      if (document.documentElement.dataset.nativeWindowActive === 'false') return;
+      const client = visibleClient.current;
+      if (!client) return;
+      const writing = client === 'claude' ? claudeOperationRef.current : codexOperationRef.current;
+      if (!writing) void refreshModelSelection(client, currentProviderIds.current[client]);
+    };
+    const visibilityChanged = () => { if (!document.hidden) refresh(); };
+    window.addEventListener('focus', refresh);
+    window.addEventListener('xwx:native-window-focus', refresh);
+    document.addEventListener('visibilitychange', visibilityChanged);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('xwx:native-window-focus', refresh);
+      document.removeEventListener('visibilitychange', visibilityChanged);
+    };
+  }, [refreshModelSelection]);
   React.useEffect(() => {
     const client = activeTab;
     const providerId = client === 'claude' ? claudeProviderId : codexProviderId;
@@ -457,7 +475,7 @@ export function ModelsPage({ active }: Props): React.ReactElement {
   const claudeProviderAdapter = bridge.providers?.connections.find(provider => provider.id === claudeProviderId)?.adapter;
   const claudeBridgedIds = React.useMemo(() => new Set(claudeProviderCatalog.filter(m => {
     const protocol = resolveClaudeModelProtocol({ adapter: claudeProviderAdapter }, m);
-    return protocol === 'responses' || protocol === 'chat-completions';
+    return protocol === 'responses' || protocol === 'chat-completions' || protocol === 'gemini';
   }).map(m => m.id)), [claudeProviderCatalog, claudeProviderAdapter]);
   const claudeCatalog = React.useMemo(() => {
     const byId = new Map(claudeProviderCatalog.filter(m =>
@@ -596,23 +614,6 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let written = false;
     try {
-      if (client === 'codex' && !takeOverExternalConfig && codexConfig?.configOwnership === 'external') {
-        const accepted = await confirm({
-          title: t('接管 ChatGPT 配置？'),
-          body: t('会备份当前配置，保留无关设置，再写入您选择的服务。官方登录文件保持不变。'),
-          confirmText: t('备份并切换'),
-          cancelText: t('取消')
-        });
-        if (!isCurrent()) return;
-        if (!accepted) {
-          currentProviderIds.current[client] = previousId;
-          setProviderChoice(previous => ({ ...previous, [client]: previousId }));
-          setCodexConfig(codexConfig);
-          void loadCodexCatalog(false, true, previousId);
-          return;
-        }
-        takeOverExternalConfig = true;
-      }
       startedAt = Date.now();
       timer = setTimeout(() => {
         if (!isCurrent()) return;
@@ -642,17 +643,82 @@ export function ModelsPage({ active }: Props): React.ReactElement {
       // read failure suppresses the committed service's success notice.
       // The loader already offered a specific retry/configuration action.
       if (selectionRead === 'failed' || (catalogResult === 'failed' && !providers.warning)) return;
-      const selectedProvider = providers.connections.find(provider => provider.id === providerId);
-      const needsTrace = client === 'codex' && selectedProvider && catalogResult === 'ready'
+      let routeProviders = providers;
+      const retainedCommitWarning = providers.tracePrerequisiteWarning === true
+        || (providers.traceRequired && providers.tracePrerequisiteWarning === undefined) ? undefined : providers.warning;
+      // Catalog loading can replace the capability facts used during the write.
+      // Re-read the native route; never replace it with a UI protocol guess.
+      if (catalogResult === 'ready' && typeof bridge.api.getProviders === 'function') {
+        try {
+          const fresh = await bridge.api.getProviders();
+          if (!isCurrent()) return;
+          if (fresh.selected && fresh.selected[client] !== providerId) return;
+          routeProviders = fresh;
+          bridge.patch({ providers: fresh });
+        } catch (error) {
+          if (!isCurrent()) return;
+          const retryRouteRead = async () => {
+            try {
+              const fresh = await bridge.api.getProviders();
+              if (!isCurrent()) return;
+              if (fresh.selected && fresh.selected[client] !== providerId) return;
+              bridge.patch({ providers: fresh });
+              const selection = await refreshModelSelection(client, providerId);
+              if (isCurrent() && selection === 'ready') showToast(t('连接方式已读取'), 'success', undefined, { description: retainedCommitWarning });
+            } catch (retryError) {
+              if (isCurrent()) reportRouteReadFailure(retryError);
+            }
+          };
+          const reportRouteReadFailure = (failure: unknown) => showErrorToast(t('服务已保存，连接方式暂未读取'),
+            retainedCommitWarning ? new Error(`${retainedCommitWarning}\n${normalizeErrorMessage(failure)}`) : failure, undefined, {
+            actionProps: { type: 'button', children: t('重试读取'), onClick: () => void retryRouteRead() }
+          });
+          reportRouteReadFailure(error);
+          return;
+        }
+      }
+      const selectedProvider = routeProviders.connections.find(provider => provider.id === providerId);
+      const candidateRoute = selectedProvider?.clientRoutes?.[client];
+      const route = candidateRoute && (client !== 'codex' || candidateRoute.model === selectedProvider?.codexModel) ? candidateRoute : undefined;
+      if (candidateRoute && !route) {
+        const reportPendingRoute = () => showToast(t('服务已保存，连接方式仍在更新'), 'info', undefined, {
+          description: [retainedCommitWarning, t('模型与连接方式尚未对应，请刷新后再使用。')].filter(Boolean).join('\n'),
+          actionProps: { type: 'button', children: t('重新读取'), onClick: () => void rereadRoute() }
+        });
+        const rereadRoute = async () => {
+          try {
+            const fresh = await bridge.api.getProviders();
+            if (!isCurrent() || (fresh.selected && fresh.selected[client] !== providerId)) return;
+            bridge.patch({ providers: fresh });
+            const provider = fresh.connections.find(item => item.id === providerId);
+            const currentRoute = provider?.clientRoutes?.[client];
+            if (!currentRoute || (client === 'codex' && currentRoute.model !== provider?.codexModel)) { reportPendingRoute(); return; }
+            const selection = await refreshModelSelection(client, providerId);
+            if (isCurrent() && selection === 'ready') showToast(t('连接方式已读取'), 'success', undefined, { description: retainedCommitWarning });
+          } catch (error) {
+            if (isCurrent()) showErrorToast(t('服务已保存，连接方式暂未读取'),
+              retainedCommitWarning ? new Error(`${retainedCommitWarning}\n${normalizeErrorMessage(error)}`) : error, undefined, {
+                actionProps: { type: 'button', children: t('重新读取'), onClick: () => void rereadRoute() }
+              });
+          }
+        };
+        reportPendingRoute();
+        return;
+      }
+      const needsTrace = route ? route.traceRequired : client === 'codex' && selectedProvider && catalogResult === 'ready'
         ? !!selectedProvider.codexModel && providerRequiresTrace(selectedProvider, selectedProvider.codexModel, codexCatalogRef.current)
         : providers.traceRequired === true;
-      const traceRequired = needsTrace && !traceEnabledRef.current;
-      const warning = traceRequired
-        ? providers.warning ?? t(selectedProvider?.subscriptionAccountId ? '此连接需要 Deck 提供认证，请开启 Trace 后使用。' : '此模型与 ChatGPT 使用的协议不同，需要开启 Trace 在本地转换请求。')
-        : providers.traceRequired ? undefined : providers.warning;
+      const pendingTrace = needsTrace && !traceEnabledRef.current;
+      const notice = routeTraceNotice(route, traceEnabledRef.current);
+      const traceRequired = pendingTrace && (notice?.startTrace ?? true);
+      const routingWarning = notice ? t(notice.description) : pendingTrace
+        ? providers.warning ?? t(selectedProvider?.subscriptionAccountId ? '此连接需要 Deck 提供认证，请开启 Trace 后使用。' : '此模型与 ChatGPT 使用的协议不同，需要开启 Trace 在本地转换请求。') : undefined;
+      const freshWarning = routeProviders.tracePrerequisiteWarning === true
+        || (routeProviders.traceRequired && routeProviders.tracePrerequisiteWarning === undefined) ? undefined : routeProviders.warning;
+      const warning = [...new Set([retainedCommitWarning, freshWarning, routingWarning].filter(Boolean))].join('\n') || undefined;
       const traceToastId = client === 'claude' ? CLAUDE_DESKTOP_TRACE_TOAST_ID : MODEL_TRACE_TOAST_ID;
       if (!traceRequired) closeToast(traceToastId);
-      showToast(providerId === null ? t('已恢复客户端连接') : t('模型服务已切换'), warning || catalogResult !== 'ready' ? 'info' : 'success', traceRequired ? traceToastId : undefined, {
+      showToast(traceRequired ? t('服务已保存，开启 Trace 后可用') : providerId === null ? t('已恢复客户端连接') : t('模型服务已切换'), warning || catalogResult !== 'ready' ? 'info' : 'success', traceRequired ? traceToastId : undefined, {
         description: warning ?? (catalogResult === 'timeout'
           ? t('列表仍在加载，服务配置已保存，可继续操作。')
           : catalogResult === 'failed' ? t('模型列表暂未加载，可稍后重试。')
@@ -729,20 +795,29 @@ export function ModelsPage({ active }: Props): React.ReactElement {
       unsavedCodexChoice.current = null;
       setCodexConfig(saved);
       bridge.patch({ codexConfig: saved });
-      if (!saved.traceRequired || traceEnabledRef.current) closeToast(MODEL_TRACE_TOAST_ID);
+      const route = snapshotRouteRequirement(saved, modelId);
+      const notice = routeTraceNotice(route, traceEnabledRef.current);
+      const prerequisiteWarning = saved.tracePrerequisiteWarning === true
+        || (saved.tracePrerequisiteWarning === undefined && saved.traceRequired === true);
+      const otherWarning = prerequisiteWarning ? undefined : saved.warning;
+      const routeWarning = notice ? t(notice.description)
+        : !route && saved.traceRequired && !traceEnabledRef.current ? saved.warning : undefined;
+      const warning = [...new Set([otherWarning, routeWarning].filter(Boolean))].join('\n') || undefined;
+      const startTrace = !traceEnabledRef.current && (notice?.startTrace ?? (!route && saved.traceRequired === true));
+      if (!startTrace) closeToast(MODEL_TRACE_TOAST_ID);
       // Keep unrelated recovery actions available beside the saved-model notice.
-      if (saved.warning && (!saved.traceRequired || !traceEnabledRef.current)) {
-        showToast(t('模型选择已保存'), 'info', saved.traceRequired ? MODEL_TRACE_TOAST_ID : undefined, { description: saved.warning,
-          actionProps: saved.traceRequired ? { type: 'button', children: t('开启 Trace'), onClick: () => runNoticeAction('start-trace') } : undefined });
+      if (warning) {
+        showToast(t(startTrace ? '模型已保存，开启 Trace 后可用' : '模型选择已保存'), 'info', startTrace ? MODEL_TRACE_TOAST_ID : undefined, { description: warning,
+          actionProps: startTrace ? { type: 'button', children: t('开启 Trace'), onClick: () => runNoticeAction('start-trace') } : undefined });
       } else if (saved.modelCatalogSource === 'external') {
         showToast(t('ChatGPT 模型可能未更新'), 'info', undefined, {
           description: EXTERNAL_CODEX_CATALOG_DESCRIPTION,
           timeout: 12_000
         });
       } else {
-        const nativeOfficial = !codexProviderId || bridge.providers?.connections.some(
+        const nativeOfficial = !codexProviderId || (route ? route.directSupported : bridge.providers?.connections.some(
           provider => provider.id === codexProviderId && !providerRequiresTrace(provider, modelId, activeCodexCatalog)
-        );
+        ));
         if (nativeOfficial) showToast(choice.label, 'success', undefined, { description: t('模型选择已保存') });
         else showToast(t("已选择 {0}；协议由 XwX Deck 自动适配。", choice.label), 'success');
       }
@@ -808,10 +883,19 @@ export function ModelsPage({ active }: Props): React.ReactElement {
         hint: t('这是上次选择的模型，当前服务目录未提供。可继续保留，或改选当前服务的模型。')
       };
     }
+    const savedRoute = (selectedCodexProvider?.clientRoutes?.codex?.model === modelId ? selectedCodexProvider.clientRoutes.codex : undefined)
+      ?? snapshotRouteRequirement(codexConfig ?? {}, modelId);
+    if (savedRoute) {
+      // Sign-in is an application setting, not a model capability badge.
+      if (savedRoute.reason === 'preserve-official-login') return undefined;
+      if (!savedRoute.traceRequired) return undefined;
+      const notice = routeTraceNotice(savedRoute, false);
+      if (notice) return { label: t(notice.label), hint: t(notice.description) };
+    }
     if (!providerRequiresTrace(selectedCodexProvider ?? bridge.compatibleServiceConfig ?? undefined, modelId, activeCodexCatalog)) return undefined;
     if (selectedCodexProvider?.subscriptionAccountId && !selectedCodexProvider.codexNativeAuth) return { label: t('需 Trace'), hint: traceEnabled ? t('此连接由 Deck 提供认证，授权凭证保留在本机。') : t('此连接需要 Deck 提供认证，请开启 Trace 后使用。') };
     return { label: t('需 Trace'), hint: t('此模型与 ChatGPT 使用的协议不同，需要开启 Trace 在本地转换请求。') };
-  }, [codexProviderId, codexChoiceByLabel, selectedCodexProvider, bridge.compatibleServiceConfig, activeCodexCatalog, traceEnabled]);
+  }, [codexProviderId, codexChoiceByLabel, codexConfig, selectedCodexProvider, bridge.compatibleServiceConfig, activeCodexCatalog, traceEnabled]);
   const codexModelValue = React.useMemo(() => {
     if (!codexModelId) return '';
     const variants = codexChoices

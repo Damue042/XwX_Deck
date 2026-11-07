@@ -438,13 +438,6 @@ impl Pilot {
         if self.updates.state()["status"] == "installing" {
             return Err("安装程序正在替换应用文件，完成后可重置；原数据保留".into());
         }
-        if let Some(error) = self
-            .settings_problem
-            .as_ref()
-            .or(self.recovery_problem.as_ref())
-        {
-            return Err(error.clone());
-        }
         if gate(&self.root)?.exists() {
             return Err("已有重置恢复任务，请先完成恢复".into());
         }

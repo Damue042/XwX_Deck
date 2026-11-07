@@ -51,7 +51,7 @@ impl Lease {
             {
                 return Err("Trace 写入租约版本或身份无效，已保留".into());
             }
-            if super::legacy_helper::process_present(pid) {
+            if pid != std::process::id() && super::legacy_helper::process_present(pid) {
                 return Err("Trace 数据目录已有写入进程或身份无法确认，请先停止原写入者；未替换租约或修改历史".into());
             }
             if read(&path)?.as_deref() != Some(&source) {

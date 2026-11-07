@@ -2,14 +2,24 @@ import { automaticAdapters, legacyProviderId, type EditionProviderAdapter, type 
 import { type ProviderPresetId } from './providerProfiles';
 
 /** User-owned connection registry. A fresh installation has no API connections. */
-export type ProviderAdapter = EditionProviderAdapter | 'auto' | 'responses' | 'chat-completions' | 'anthropic-messages';
+export type ProviderAdapter = EditionProviderAdapter | 'auto' | 'responses' | 'chat-completions' | 'anthropic-messages' | 'gemini';
 export type ProviderClient = EditionProviderClient | 'codex' | 'claude';
+export type TraceRequirementReason = 'none' | 'protocol-conversion' | 'subscription-authentication' | 'preserve-official-login';
+export interface ClientRouteRequirement {
+  readonly traceRequired: boolean;
+  readonly reason: TraceRequirementReason;
+  readonly directSupported: boolean;
+  readonly model: string;
+  readonly wire: string;
+}
 export interface ProviderConnection extends EditionProviderFields {
   readonly id: string;
   readonly subscriptionAccountId?: string;
   /** Backend verified that Codex already owns this official login identity. */
   readonly codexNativeOfficial?: boolean;
   readonly codexNativeAuth?: boolean;
+  /** Backend route facts for the saved client model, not a provider-brand guess. */
+  readonly clientRoutes?: Readonly<Partial<Record<'codex' | 'claude', ClientRouteRequirement>>>;
   readonly accountLabel?: string;
   readonly codexProviderId?: string;
   readonly displayName: string;
@@ -17,7 +27,7 @@ export interface ProviderConnection extends EditionProviderFields {
   readonly baseUrl: string;
   readonly bearerToken: string;
   readonly adapter: ProviderAdapter;
-  readonly codexApiFormat: 'responses' | 'chat-completions' | 'anthropic-messages';
+  readonly codexApiFormat: 'responses' | 'chat-completions' | 'anthropic-messages' | 'gemini';
   readonly codexModel: string;
   readonly codexContextWindow: number;
   readonly claudeModels: { readonly fable: string; readonly opus: string; readonly sonnet: string; readonly haiku: string };
@@ -31,6 +41,7 @@ export interface ProviderRegistry {
 export interface ProviderSnapshot extends ProviderRegistry {
   readonly warning?: string;
   readonly traceRequired?: boolean;
+  readonly tracePrerequisiteWarning?: boolean;
   readonly active: Readonly<Record<ProviderClient, string | null>>;
 }
 export type ProviderValidationStatus =
@@ -58,7 +69,7 @@ export type ProviderInput = Pick<ProviderConnection, 'displayName' | 'baseUrl' |
   readonly codexModel?: string;
 };
 export function supportsProviderClient(provider: ProviderConnection, client: ProviderClient): boolean {
-  return client === 'codex' || automaticAdapters.includes(provider.adapter) || ['responses', 'chat-completions', 'anthropic-messages'].includes(provider.adapter);
+  return client === 'codex' || automaticAdapters.includes(provider.adapter) || ['responses', 'chat-completions', 'anthropic-messages', 'gemini'].includes(provider.adapter);
 }
 
 export function providerNameError(name: string, _previousName?: string): string | undefined {

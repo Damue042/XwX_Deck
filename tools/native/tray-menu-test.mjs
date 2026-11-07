@@ -35,6 +35,7 @@ const env={...process.env,XWX_SYSTEM_LANGUAGE_TEST:'zh-CN',XWX_CLIENT_INSTALLATI
 const keepOpen=process.argv.includes('--keep-open');
 try{
  for(const[method,args]of[
+  ['updateCodexEnhancements',[{preserveOfficialLogin:false}]],
   ['saveProvider',[{displayName:'Tray_Fixture',baseUrl:base,bearerToken:'isolated-test-key',adapter:'responses',codexModel:'pilot-model'}]],
   ['switchClientProvider',[{client:'codex',providerId:'Tray_Fixture'}]]
  ]){const result=spawnSync(binary,['--rpc','--pilot-root',root],{input:JSON.stringify({method,args})+'\n',env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);assert.equal(JSON.parse(result.stdout.trim()).ok,true,result.stdout);}
@@ -50,13 +51,13 @@ try{
  const result={...report,...provenance,actualLocalRequests:requests,platform:process.platform};
  const output=reminders?'test-results/native-active-reminders-summary.json':'test-results/native-tray-menu-summary.json';
  await writeFile(output,JSON.stringify(result,null,2)+'\n');
- assert.equal(report.passed,true,JSON.stringify(result));assert.equal(requests,2,'both initial and cancelled-exit requests must reach local upstream');
+ assert.equal(report.passed,true,JSON.stringify(result));assert.equal(requests,2,'both initial and exit-time requests must reach local upstream');
  console.log(JSON.stringify({...result,root,pid:child.pid},null,2));
  if(keepOpen){console.log('Physical tray acceptance ready; the manager has an isolated Open tray button.');await once(child,'exit');}
  else if(child.exitCode===null){const timer=setTimeout(()=>child.kill(),15000);try{assert.equal((await once(child,'exit'))[0],0,'explicit test exit must terminate even after a hidden tray window was created');}finally{clearTimeout(timer);}}
- if(reminders){
-  for(let n=0;n<40&&heldClosed<2;n++)await new Promise(r=>setTimeout(r,50));
-  const config=await readFile(join(root,'codex/config.toml'),'utf8');assert.match(config,/model_provider\s*=\s*"Tray_Fixture"/);assert.equal(heldClosed,2,'both actual unfinished streams must be closed');
+ if(!keepOpen){
+  if(reminders){for(let n=0;n<40&&heldClosed<2;n++)await new Promise(r=>setTimeout(r,50));assert.equal(heldClosed,2,'both actual unfinished streams must be closed');}
+  const config=await readFile(join(root,'codex/config.toml'),'utf8');assert.match(config,/model_provider\s*=\s*"Tray_Fixture"/);assert.ok(config.includes(base),'exit restores the selected direct upstream');
   let refused=false;try{await fetch(report.gatewayBase+'/models',{signal:AbortSignal.timeout(1000)});}catch{refused=true;}assert.equal(refused,true,'exited Gateway listener must close');
   await writeFile(output,JSON.stringify({...result,heldStreamsClosed:heldClosed,directRestored:true,gatewayListenerClosed:true,processExited:true},null,2)+'\n');
  }

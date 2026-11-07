@@ -342,8 +342,8 @@ pub(crate) fn attach(entry: &mut Value, row: &Value) {
             "supportsSearchTool",
             vec![
                 "/supports_search_tool",
-                "/supports_web_search",
-                "/capabilities/web_search",
+                "/supportsSearchTool",
+                "/capabilities/tool_search",
             ],
         ),
         (

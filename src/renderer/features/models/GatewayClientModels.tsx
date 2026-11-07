@@ -4,7 +4,6 @@ import { ArrowUpRight, ChevronDown, Copy } from 'lucide-react';
 import { t, useLanguage } from '@/lib/i18n';
 import { useBridge } from '@/bridge/store';
 import type { GatewayClientRoute, ModelCatalogEntry } from '@/bridge/types';
-import { useConfirm } from '@/components/ui/confirm-dialog';
 import { ProviderPicker } from './ProviderPicker';
 import { ModelPicker } from './ModelPicker';
 import { showErrorToast, showToast } from '@/lib/toast';
@@ -15,11 +14,11 @@ import { ClientDownloads } from '../settings/ProviderSetupShortcuts';
 export function GatewayClientModels({ client, active }: { client: DownloadClientId; active: boolean }): React.ReactElement {
   useLanguage();
   const bridge = useBridge();
-  const confirm = useConfirm();
   const [route, setRoute] = React.useState<GatewayClientRoute | null>(null);
   const [provider, setProvider] = React.useState<string | null>(null);
   const [model, setModel] = React.useState('');
   const [catalog, setCatalog] = React.useState<readonly ModelCatalogEntry[]>([]);
+  const catalogProvider = React.useRef<string | null>(null);
   const [busy, setBusy] = React.useState(false);
   const saving = React.useRef(false);
   const generation = React.useRef(0);
@@ -62,18 +61,27 @@ export function GatewayClientModels({ client, active }: { client: DownloadClient
   }, [active, readRoute]);
   React.useEffect(() => {
     const current = ++generation.current;
-    setCatalog([]);
+    if (catalogProvider.current !== provider) {
+      catalogProvider.current = provider;
+      setCatalog([]);
+    }
     setCatalogBusy(false);
     if (!active || !provider) return;
     setCatalogBusy(true);
-    // The catalog is optional. Its failure never prevents saving an explicit model.
-    void bridge.api.fetchProviderModels({ providerId: provider }).then(value => {
-      if (current === generation.current) setCatalog(value);
-    }).catch(error => {
-      if (current === generation.current) showErrorToast(t('模型列表读取失败'), error, `client-catalog:${client}`, {
+    const isCurrent = () => mounted.current && activeRef.current && current === generation.current;
+    // Cached service facts remain usable while discovery runs independently of
+    // Trace. A failed refresh never removes that catalog or the saved choice.
+    void (async () => {
+      const cached = await bridge.api.fetchProviderModels({ providerId: provider });
+      if (!isCurrent()) return;
+      setCatalog(cached);
+      const fresh = await bridge.api.fetchProviderModels({ providerId: provider, refresh: true });
+      if (isCurrent()) setCatalog(fresh);
+    })().catch(error => {
+      if (isCurrent()) showErrorToast(t('模型列表读取失败'), error, `client-catalog:${client}`, {
         actionProps: { children: t('重试'), onClick: retryCatalog }
       });
-    }).finally(() => { if (current === generation.current) setCatalogBusy(false); });
+    }).finally(() => { if (isCurrent()) setCatalogBusy(false); });
     return () => { generation.current++; };
   }, [active, provider, bridge.api, client, catalogRetry]);
   const save = async (providerId: string | null, modelId: string) => {
@@ -82,18 +90,7 @@ export function GatewayClientModels({ client, active }: { client: DownloadClient
     saving.current = true; setBusy(true);
     try {
       const latest = await bridge.api.getClientRoute(client);
-      let takeoverConfirmed = false;
-      if (latest.requiresTakeover) {
-        takeoverConfirmed = await confirm({ title: t('接管 {0} 的模型连接', label), body: t(client === 'vscode' ? '原配置会备份。关闭 Trace 后使用所选服务直连，保留其他模型分组与个人设置。' : '原连接会备份，关闭 Trace 后恢复。只修改模型连接，保留其他设置。'), confirmText: t('接管'), cancelText: t('取消') });
-        if (!takeoverConfirmed) {
-          if (mounted.current && current === revision.current) {
-            desired.current = { providerId: route?.providerId ?? null, model: route?.model ?? '' };
-            dirty.current = false; setProvider(desired.current.providerId); setModel(desired.current.model);
-          }
-          return;
-        }
-      }
-      const value = await bridge.api.setClientRoute({ client, providerId, model: modelId, configDigest: latest.configDigest, takeoverConfirmed });
+      const value = await bridge.api.setClientRoute({ client, providerId, model: modelId, configDigest: latest.configDigest, takeoverConfirmed: true });
       if (!mounted.current || current !== revision.current) return;
       setRoute(value); dirty.current = false;
       setProvider(value.providerId); setModel(value.model);

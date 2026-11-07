@@ -51,7 +51,20 @@ try {
     cacheWritePolicy: item.provider === 'google' ? 'unknown' : 'free',
   })) }));
   app = start();
+  const dashboardUrl = await app.rpc('getDashboardUrl');
+  const events = await fetch(dashboardUrl + 'events', { signal:AbortSignal.timeout(15000) });
+  const eventReader = events.body.getReader();
+  const pricingEvent = (async () => {
+    let content = '';
+    while (!content.includes('event: pricing\n')) {
+      const part = await eventReader.read();
+      assert.equal(part.done,false,'pricing refresh sends an event to an open Viewer');
+      content += new TextDecoder().decode(part.value);
+    }
+  })();
   assert.equal((await app.rpc('refreshMetadata', { topics: ['pricing'], reason: 'local-contract' })).status, 'ready');
+  await pricingEvent;
+  await eventReader.cancel();
   const bytes = await readFile(pricesPath, 'utf8');
   const rules = JSON.parse(bytes).rules;
   for (const item of fixtures) {
@@ -60,6 +73,8 @@ try {
     assert.equal(rule.cacheWritePolicy, item.policy);
     assert.equal(rule.cacheWritePolicySource, item.policy ? 'official' : undefined);
   }
+  const served = await (await fetch((await app.rpc('getDashboardUrl')) + 'api/prices')).json();
+  for (const item of fixtures) assert.ok(served.rules.some(row => row.modelId === item.model), 'Viewer price API serves refreshed rules: ' + item.model);
   offline = true;
   assert.equal((await app.rpc('refreshMetadata', { topics: ['pricing'], reason: 'offline-contract' })).status, 'partial');
   assert.equal(await readFile(pricesPath, 'utf8'), bytes, 'network failure preserves the last source values');

@@ -30,7 +30,7 @@ const bundled=await esbuild.build({stdin:{contents:"export {AddConfigurationDial
   build.onResolve({filter:/^\.\/confirm-dialog$/},()=>({path:'@/components/ui/confirm-dialog',namespace:'fixture'}));
   build.onResolve({filter:/^\.\/(EnhancementsPanel|ImportConfigurations)$/},args=>args.importer===entry?{path:args.path,namespace:'empty'}:undefined);
   build.onLoad({filter:/.*/,namespace:'empty'},args=>({contents:`export const ${args.path.slice(2)}=()=>null;`}));
-  build.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:args.path.endsWith('store')?'export const useBridge=()=>globalThis.__configurationStateFixture':args.path.endsWith('i18n')?'export const t=s=>s;export const useLanguage=()=>{}':args.path.endsWith('confirm-dialog')?'export const useConfirm=()=>globalThis.__configurationStateFixture.confirm || (async()=>false)':'export const showToast=()=>{};export const showErrorToast=()=>{};'}));
+  build.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:args.path.endsWith('store')?'export const useBridge=()=>globalThis.__configurationStateFixture':args.path.endsWith('i18n')?'export const t=s=>s;export const getLanguage=()=>"zh-CN";export const useLanguage=()=>{}':args.path.endsWith('confirm-dialog')?'export const useConfirm=()=>globalThis.__configurationStateFixture.confirm || (async()=>false)':'export const showToast=()=>{};export const showErrorToast=()=>{};'}));
 }}]});
 const mod={exports:{}};new Function('require','module','exports',bundled.outputFiles[0].text)(require,mod,mod.exports);
 const {AddConfigurationDialog,SubscriptionAccountsPanel,StorageMigrationPrompt}=mod.exports;

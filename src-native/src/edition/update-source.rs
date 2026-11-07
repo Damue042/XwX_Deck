@@ -47,6 +47,19 @@ pub(super) fn client() -> Result<reqwest::ClientBuilder> {
     #[cfg(not(feature = "update-validation"))]
     Ok(builder)
 }
+pub(super) async fn download(url: reqwest::Url, _selected: &Value) -> Result<reqwest::Response> {
+    client()?
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(err)?
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "更新下载失败".to_string())
+}
+
 pub(super) async fn manifest(_root: &Path) -> Result<Value> {
     #[cfg(feature = "update-validation")]
     return crate::update_validation::manifest().await;

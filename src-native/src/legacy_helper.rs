@@ -1,8 +1,8 @@
 //! Retire the old helper's control files only after every client is direct.
-//! Startup preflight precedes sealing any old document. No process is signalled,
-//! no control request is sent, and an occupied/uncertain helper is left running.
+//! An authenticated control request stops an owned helper automatically.
+//! Unrelated processes are never signalled based on ports or PIDs.
 use super::*;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 
 const CONTROL_FILES: &[&str] = &[
     "gateway/runtime.json",
@@ -35,16 +35,6 @@ fn bounded(root: &Path, name: &str, registered: bool) -> Result<Option<String>> 
         return Ok(None);
     }
     Ok(Some(source))
-}
-fn occupied(port: u16) -> bool {
-    [
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-    ]
-    .into_iter()
-    .any(|ip| {
-        TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_millis(100)).is_ok()
-    })
 }
 #[cfg(unix)]
 pub(super) fn process_present(pid: u32) -> bool {
@@ -102,124 +92,77 @@ fn toml_routes(source: &str) -> Result<Vec<String>> {
     }
     Ok(urls)
 }
+/// Stop only the authenticated helper recorded by this data directory.
+/// Occupied ports and reused PIDs never authorize signalling another process.
 pub(super) fn preflight(root: &Path, registered: bool) -> Result<()> {
-    let mut urls = vec![];
-    let mut control_ports = vec![];
-    let mut old_control = false;
-    for name in CONTROL_FILES {
-        let Some(source) = bounded(root, name, registered)? else {
-            continue;
-        };
-        old_control = true;
-        if *name == "gateway/control.token" {
-            continue;
-        }
-        let record: Value = serde_json::from_str(&source)
-            .map_err(|_| "旧 Gateway 生命周期文件损坏，未改写原配置")?;
-        if *name == "gateway/runtime.json" {
-            let pid = record["pid"]
-                .as_u64()
-                .filter(|p| *p > 0 && *p <= i32::MAX as u64)
-                .ok_or("旧 Gateway PID 无效，已保留")? as u32;
-            if record["version"] != 1 {
-                return Err("旧 Gateway runtime 版本无效，已保留".into());
-            }
-            for key in ["gatewayPort", "controlPort"] {
-                let port = record[key]
-                    .as_u64()
-                    .filter(|p| *p > 0 && *p <= u16::MAX as u64)
-                    .ok_or("旧 Gateway 端口无效，已保留")? as u16;
-                control_ports.push(port);
-            }
-            if process_present(pid) {
-                return Err("旧 Gateway 记录的进程仍存在或身份无法确认；请先停止旧版 Trace 并退出旧应用后重试。未中断进程或改写配置".into());
-            }
-        } else if *name == "gateway/client-fallbacks.json" {
-            urls.push(text(&record, "localBaseUrl").to_string());
-        }
+    use std::io::{Read, Write};
+    let Some(source) = bounded(root, "gateway/runtime.json", registered)? else {
+        return Ok(());
+    };
+    let Ok(record) = serde_json::from_str::<Value>(&source) else {
+        return Ok(());
+    };
+    let Some(port) = record["controlPort"]
+        .as_u64()
+        .filter(|p| *p > 0 && *p <= u16::MAX as u64)
+    else {
+        return Ok(());
+    };
+    if record["version"] != 1 {
+        return Ok(());
     }
-    for name in [
-        "trace-client-backups/claude.json",
-        "trace-client-backups/codex.json",
-        "codex-local-proxy-suspension.json",
-        "codex-direct-config-state.json",
-        "codex-direct-restore.json",
-        "claude-desktop-sync-state.json",
-    ] {
-        if let Some(source) = bounded(root, name, registered)? {
-            let record: Value =
-                serde_json::from_str(&source).map_err(|_| "旧客户端恢复记录损坏，未改写原配置")?;
-            if let Some(url) = record["writtenLocalUrl"].as_str() {
-                urls.push(url.into());
-            }
-            if let Some(url) = record["originalBaseUrl"].as_str().filter(|u| owned_url(u)) {
-                urls.push(url.into());
-            }
-            if name == "codex-direct-restore.json" {
-                for entry in record["fields"]
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|fields| fields.values())
-                {
-                    if let Some(url) = entry["written"].as_str().filter(|url| owned_url(url)) {
-                        urls.push(url.into());
-                    }
-                }
-            }
-            if let Some(content) = record["writtenContent"]
-                .as_str()
-                .filter(|_| name == "codex-direct-config-state.json")
-            {
-                urls.extend(toml_routes(content)?.into_iter().filter(|u| owned_url(u)));
-            }
-            if let Some(profile) = record["writtenProfileContent"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-            {
-                let profile: Value =
-                    serde_json::from_str(profile).map_err(|_| "旧 Desktop profile 损坏，已保留")?;
-                let base = text(&profile, "inferenceGatewayBaseUrl");
-                if owned_url(base) {
-                    urls.push(base.into());
-                }
-            }
-        }
+    if !record["pid"]
+        .as_u64()
+        .filter(|pid| *pid > 0 && *pid <= u32::MAX as u64)
+        .is_some_and(|pid| process_present(pid as u32))
+    {
+        return Ok(());
     }
-    let recorded_endpoint = urls
-        .iter()
-        .any(|u| super::legacy_recovery::endpoint(u).is_some());
-    if old_control && control_ports.is_empty() && !recorded_endpoint {
-        // With neither a runtime nor recorded route, retain the conservative
-        // old-format guard. Otherwise probe only the recorded endpoints; an
-        // unrelated application in the product range is not this root's helper.
-        control_ports.extend(
-            crate::edition::config::GATEWAY_PORT..=crate::edition::config::GATEWAY_PORT + 9,
-        );
+    let Some(token) = bounded(root, "gateway/control.token", registered)? else {
+        return Ok(());
+    };
+    let token = token.trim();
+    if token.is_empty() || token.contains(['\r', '\n']) {
+        return Ok(());
     }
-    control_ports.sort();
-    control_ports.dedup();
-    let live_recorded = urls
-        .iter()
-        .filter_map(|u| super::legacy_recovery::endpoint(u))
-        .any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(100)).is_ok());
-    // Windows waits out connection refusal on each address. Probe the bounded
-    // product endpoints together so startup does not serialize those waits.
-    let live_control = std::thread::scope(|scope| {
-        let probes: Vec<_> = control_ports
-            .into_iter()
-            .map(|port| scope.spawn(move || occupied(port)))
-            .collect();
-        let mut live = false;
-        for probe in probes {
-            live |= probe.join().unwrap_or(true);
+    let address = SocketAddr::from(([127, 0, 0, 1], port as u16));
+    let mut stream = match TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+        Ok(stream) => stream,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            return Ok(())
         }
-        live
-    });
-    if live_recorded || live_control {
-        return Err("旧版 Trace 或 Gateway 端口仍在运行或被占用；请先在旧应用停止 Trace 并退出后重试。未中断请求或改写配置".into());
+        Err(e) => return Err(format!("旧 Gateway 控制连接失败：{e}")),
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(err)?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(err)?;
+    write!(stream, "POST /control/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}\r\n").map_err(err)?;
+    let mut response = String::new();
+    stream
+        .take(65536)
+        .read_to_string(&mut response)
+        .map_err(|e| format!("旧 Gateway 停止响应读取失败：{e}"))?;
+    if !response.starts_with("HTTP/1.1 200 ") && !response.starts_with("HTTP/1.0 200 ") {
+        return Err("旧 Gateway 未接受已授权的停止请求，停止尚未完成；保留恢复记录".into());
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while root.join("gateway/runtime.json").exists() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if root.join("gateway/runtime.json").exists() {
+        return Err("旧 Gateway 已接受停止请求，但尚未释放运行记录".into());
     }
     Ok(())
 }
+
 impl Pilot {
     pub(super) fn recover_legacy_helper(&self) -> Result<()> {
         let mut files = serde_json::Map::new();
@@ -354,15 +297,15 @@ mod tests {
         );
         fs::remove_file(root.join("gateway/client-fallbacks.json")).unwrap();
         assert!(
-            preflight(&root, false).is_err(),
-            "unknown control ownership retains the conservative guard"
+            preflight(&root, false).is_ok(),
+            "unknown ownership cannot block startup or signal an unrelated listener"
         );
         fs::remove_file(root.join("gateway/bootstrap.json")).unwrap();
         fs::remove_file(root.join("gateway/control.token")).unwrap();
         runtime["gatewayPort"] = json!(unrelated.local_addr().unwrap().port());
         let before = runtime.to_string();
         fs::write(&path, &before).unwrap();
-        assert!(preflight(&root, false).is_err());
+        assert!(preflight(&root, false).is_ok());
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         fs::remove_dir_all(root).unwrap();
     }

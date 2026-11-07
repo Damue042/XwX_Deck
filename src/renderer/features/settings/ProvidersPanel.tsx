@@ -7,6 +7,7 @@ import { AddConfigurationDialog, type ConfigurationTab } from './AddConfiguratio
 import { isLocalProvider, newProviderDraft, officialProviderForUrl, OFFICIAL_PROVIDERS, type OfficialProviderId } from '../../../shared/officialProviders';
 import { useBridge } from '@/bridge/store';
 import { SecretInput } from '@/components/ui/secret-input';
+import { ChoiceSelect } from '@/components/ui/choice-select';
 import { ConfigurationDeleteAction } from '@/components/ui/configuration-delete-action';
 import { OPEN_CONFIGURATION_EVENT, OPEN_PROVIDER_SETTINGS_EVENT, showErrorToast, showToast, type ConfigurationEntry } from '@/lib/toast';
 import { groupSubscriptionConnections, subscriptionPlatformForAccount, subscriptionServiceIcon, subscriptionServiceNames } from '@/lib/subscriptionServices';
@@ -26,6 +27,7 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
   const bridge = useBridge();
   const [drafts, setDrafts] = React.useState<Record<string, ProviderInput>>({});
   const [draftKey, setDraftKey] = React.useState('new');
+  const explicitProtocols = React.useRef(new Set<string>());
   const [editorOpen, setEditorOpen] = React.useState(false);
   const [setupProvider, setSetupProvider] = React.useState<OfficialProviderId | 'custom' | null>(null);
   const [configurationTab, setConfigurationTab] = React.useState<ConfigurationTab>('services');
@@ -43,7 +45,7 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
   const setDraft = (value: ProviderInput | null) => setDrafts(current => {
     const next = { ...current };
     if (value) next[draftKey] = value;
-    else delete next[draftKey];
+    else { delete next[draftKey]; explicitProtocols.current.delete(draftKey); }
     return next;
   });
   const [operation, setOperation] = React.useState<'save' | 'delete' | null>(null);
@@ -231,7 +233,14 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
           {nameError && draft.displayName.length > 0 && <small id="provider-name-feedback" className="provider-field-error" aria-live="polite">{nameError}</small>}
         </div></div>
       </div>
-      <div className="field-row"><label className="fr-label" htmlFor="provider-url">URL</label><div className="fr-value"><input id="provider-url" className="txt-input" type="url" required value={draft.baseUrl} placeholder="https://api.example.com/v1" disabled={busy} onChange={e => setDraft({ ...draft, baseUrl: e.target.value, ...(!draft.id && setupProvider === 'custom' ? { adapter: officialProviderForUrl(e.target.value)?.adapter ?? 'auto' as const } : {}) })} /></div></div>
+      <div className="field-row"><label className="fr-label" htmlFor="provider-url">URL</label><div className="fr-value"><input id="provider-url" className="txt-input" type="url" required value={draft.baseUrl} placeholder="https://api.example.com/v1" disabled={busy} onChange={e => setDraft({ ...draft, baseUrl: e.target.value, ...(!draft.id && setupProvider === 'custom' && !explicitProtocols.current.has(draftKey) ? { adapter: officialProviderForUrl(e.target.value)?.adapter ?? 'auto' as const } : {}) })} /></div></div>
+      {setupProvider === 'custom' && <div className="field-row"><label className="fr-label" htmlFor="provider-protocol">{t('协议')}</label><div className="fr-value"><ChoiceSelect id="provider-protocol" label={t('协议')} value={draft.adapter} disabled={busy} items={[
+        { id: 'auto', label: t('自动识别') },
+        { id: 'responses', label: 'Responses' },
+        { id: 'chat-completions', label: 'Chat Completions' },
+        { id: 'anthropic-messages', label: 'Messages' },
+        { id: 'gemini', label: t('Gemini 原生') }
+      ]} onChange={adapter => { explicitProtocols.current.add(draftKey); setDraft({ ...draft, adapter: adapter as ProviderInput['adapter'] }); }} /></div></div>}
       <div className="field-row"><div className="provider-key-heading"><label className="fr-label" htmlFor="provider-key">Key</label>{preset && <Button variant="ghost" size="sm" type="button" className="provider-text-action" disabled={busy} onClick={() => void bridge.api.openSetupWebsite(preset.id).catch(error => showErrorToast(t('打开密钥管理页面失败'), error))}>{'local' in preset ? t('打开官网') : t('获取 Key')}<ArrowUpRight size={14} aria-hidden="true" /></Button>}</div><div className="fr-value"><SecretInput key={draftKey} active={dialogOpen && editorOpen && !checksOpen} id="provider-key" autoFocus={!draft.id} autoComplete="off" required={!isLocalProvider(draft)} placeholder={isLocalProvider(draft) ? t("可留空") : undefined} value={draft.bearerToken} disabled={busy} onChange={e => setDraft({ ...draft, bearerToken: e.target.value })} /></div></div>
       </div>
       <div className="prov-save-bar">{savedProvider && <ConfigurationDeleteAction disabled={busy} label={t('移除配置')} busyLabel={t('移除中…')}

@@ -10,11 +10,23 @@ import { existsSync } from 'node:fs';
 // Every suite gets its own process, configuration root and local test service.
 // Keep checking after a failure so a platform run reports all blocking issues.
 const suites = [
+
+  "gateway-cache-timeout-test.mjs",
+  "output-budget-test.mjs",
+  "trace-refresh-performance-test.mjs",
+  "desktop-auth-partition-test.mjs",
+  "encrypted-include-compatibility-test.mjs",
+  "gateway-client-catalog-renderer-test.mjs",
+  "update-health-renderer-test.mjs",
+  "preserve-official-login-test.mjs",
+
   "public-binary-boundary-test.mjs",
   "public-boundary-test.mjs",
   "source-fingerprint-test.mjs",
   "regressions.mjs",
-  "preserve-official-login-test.mjs",
+  "operation-intent-test.mjs",
+  "operation-intent-renderer-test.mjs",
+  "trace-clients-renderer-test.mjs",
   "credential-vault-test.mjs",
   "credential-private-files-test.mjs",
   "official-private-files-test.mjs",
@@ -72,6 +84,8 @@ const suites = [
   "claude-native-sessions-test.mjs",
   "official-catalog-test.mjs",
   "protocol-test.mjs",
+  "gemini-outbound-test.mjs",
+  "reasoning-effort-test.mjs",
   "trace-client-evidence-test.mjs",
   "trace-viewer-renderer-test.mjs",
   "particle-field-renderer-test.mjs",

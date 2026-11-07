@@ -329,5 +329,46 @@
       ]
     },
     "expected": null
+  },
+  {
+    "name": "minimax-m3-writes-use-standard-input-rate",
+    "providerId": "minimax",
+    "modelId": "MiniMax-M3",
+    "cost": {
+      "input": 0.3,
+      "output": 1.2,
+      "cache_read": 0.06
+    },
+    "expected": {
+      "cacheWritePolicy": "input",
+      "cacheWritePolicySource": "official"
+    }
+  },
+  {
+    "name": "minimax-m3-explicit-write-price-is-preserved",
+    "providerId": "minimax",
+    "modelId": "MiniMax-M3",
+    "cost": {
+      "input": 0.3,
+      "output": 1.2,
+      "cache_read": 0.06,
+      "cache_write": 0.375
+    },
+    "expected": {
+      "cacheWrite": 0.375
+    }
+  },
+  {
+    "name": "minimax-m2-has-no-inferred-m3-policy",
+    "providerId": "minimax",
+    "modelId": "MiniMax-M2.7",
+    "cost": {
+      "input": 0.3,
+      "output": 1.2,
+      "cache_read": 0.06
+    },
+    "expected": {
+      "cacheWritePolicy": null
+    }
   }
 ]
