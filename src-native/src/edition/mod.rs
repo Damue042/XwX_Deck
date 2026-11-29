@@ -5,15 +5,19 @@ pub(crate) mod android;
 #[cfg(any(target_os = "macos", windows))]
 #[path = "tools/android_mcp.rs"]
 mod android_mcp;
+#[cfg(any(target_os = "macos", windows))]
 #[path = "tools/client_jsonc.rs"]
 mod client_jsonc;
+#[cfg(any(target_os = "macos", windows))]
 #[path = "tools/device_activity.rs"]
 mod device_activity;
 #[cfg(any(target_os = "macos", windows))]
 #[path = "tools/device_assets.rs"]
 pub(crate) mod device_assets;
+#[cfg(any(target_os = "macos", windows))]
 #[path = "tools/device_clients.rs"]
 mod device_clients;
+#[cfg(any(target_os = "macos", windows))]
 #[path = "tools/device_console.rs"]
 mod device_console;
 
@@ -28,7 +32,14 @@ impl Startup {
         Self
     }
     pub(crate) fn builder(self, builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
-        builder.manage(device_console::Console::default())
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            builder.manage(device_console::Console::default())
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            builder
+        }
     }
 }
 pub(crate) async fn rpc(
@@ -54,6 +65,7 @@ pub(crate) async fn rpc(
     Some(
         async {
             match method {
+                #[cfg(any(target_os = "macos", windows))]
                 "deviceConsole" => {
                     let root = pilot.lock().await.data_root();
                     device_console::call(app, root, args).await
@@ -291,7 +303,10 @@ pub(crate) fn run_command_line() -> bool {
 
 fn run_device_mcp(platform: std::ffi::OsString, device: std::ffi::OsString) -> ! {
     let platform_str = platform.to_string_lossy();
+    #[cfg(any(target_os = "macos", windows))]
     let device_str = device.to_string_lossy();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = device;
     if platform_str == "android" {
         #[cfg(any(target_os = "macos", windows))]
         {
