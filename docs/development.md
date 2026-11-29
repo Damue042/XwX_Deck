@@ -60,6 +60,6 @@ macOS 使用 `npm run build:native:mac:signed` 构建签名候选。
 - Gateway 固定地址：`127.0.0.1:45233`；隔离验收使用临时端口。
 - 更新渠道：独立 GitHub Releases。
 
-本项目不提供客户端配置同步、ChatGPT 对话诊断或 Excel 转换。
+客户端配置同步从用户选择的目录读取指令、技能和代理。工具页提供 Excel 转 Markdown 和 Android、iOS 真机调试。ChatGPT 对话诊断仍未开放。
 应用身份与数据目录保持稳定。
 维护范围见 [仓库边界](repository-boundary.md)。
