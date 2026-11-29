@@ -28,7 +28,8 @@ pub(super) fn authorization(
         && incoming
             .and_then(|value| value.strip_prefix("Bearer "))
             .is_some_and(|token| third_party_tokens.iter().any(|known| known == token));
-    if provider.official && !stale {
+    let configured_client_key = provider.id == "client-codex" && !provider.bearer_token.is_empty();
+    if provider.official && !stale && !configured_client_key {
         if let Some(value) = incoming {
             return Some(value.into());
         }

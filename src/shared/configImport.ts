@@ -13,7 +13,7 @@ export interface ConfigurationImportPreview {
 }
 export interface ConfigurationImportInput { readonly sources?: readonly ConfigurationImportSpec[]; }
 export interface ConfigurationImportSelection extends ConfigurationImportInput {
-  readonly targetDigest: string; readonly fingerprints: readonly string[];
+  readonly targetDigest?: string; readonly fingerprints: readonly string[];
   readonly clients?: readonly DownloadClientId[];
 }
-export interface AppliedConfigurationImport { readonly providers: ProviderSnapshot; readonly added: readonly string[]; readonly addedAccounts?: readonly string[]; readonly modelClients?: readonly DownloadClientId[]; readonly addedClients?: readonly DownloadClientId[]; readonly backupPath?: string | null; }
+export interface AppliedConfigurationImport { readonly providers: ProviderSnapshot; readonly added: readonly string[]; readonly addedAccounts?: readonly string[]; readonly modelClients?: readonly DownloadClientId[]; readonly addedClients?: readonly DownloadClientId[]; readonly backupPath?: string | null; readonly warning?: string; }

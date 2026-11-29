@@ -48,7 +48,7 @@ try{
  assert.equal(CLIENT_DOWNLOADS.find(c=>c.id==='workbuddy').url,'https://www.workbuddy.cn/');pass('independent CLI products retain management, manual setup stays distinct and WorkBuddy uses the desktop website');
  await render(true);await wait(()=>!providerButton()?.disabled&&modelButton()?.textContent.includes('a-old'),'initial route');
  const oldRead=deferred();readQueue.push(oldRead.promise);await render(false);await render(true);
- writeHold=deferred();runtimeHold=deferred();await choose(modelButton(),'a-new');assert.ok(modelButton().textContent.includes('a-new'),JSON.stringify({button:modelButton().outerHTML,writes,notices}));assert.equal(modelButton().disabled,true);
+ writeHold=deferred();runtimeHold=deferred();await choose(modelButton(),'a-new');assert.ok(modelButton().textContent.includes('a-new'),JSON.stringify({button:modelButton().outerHTML,writes,notices}));assert.equal(modelButton().disabled,false,'a pending write keeps the picker open for the latest choice');
  await act(async()=>writeHold.resolve());writeHold=null;await wait(()=>!modelButton().disabled,'write releases selectors');assert.ok(modelButton().textContent.includes('a-new'));
  await act(async()=>oldRead.resolve({client:'pi',providerId:'a',model:'a-old',automatic:true,configDigest:'stale'}));assert.ok(modelButton().textContent.includes('a-new'));
  pass('a stale route read cannot overwrite the visible saved model and a slow runtime refresh does not lock selectors');

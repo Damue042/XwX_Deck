@@ -84,6 +84,7 @@ const suites = [
   "claude-native-sessions-test.mjs",
   "official-catalog-test.mjs",
   "protocol-test.mjs",
+  "claude-safeguards-test.mjs",
   "gemini-outbound-test.mjs",
   "reasoning-effort-test.mjs",
   "trace-client-evidence-test.mjs",

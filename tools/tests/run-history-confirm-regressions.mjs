@@ -15,7 +15,7 @@ const bundle = await build({
 
 // Exercise the real component's handlers without mounting an app or accessing
 // the user's configuration. Only React hooks and the UI boundary are mocked.
-function fixture({ hasHistoryBackup = false, enabled = true, confirmed = true, checked = true, history, fails = false } = {}) {
+function fixture({ hasHistoryBackup = false, enabled = true, confirmed = true, checked = true, history, historyError, fails = false } = {}) {
   const prompts = [], updates = [], toasts = [];
   const snapshot = {
     preserveOfficialLogin: true, authMode: 'chatgpt', unifySessionHistory: enabled,
@@ -35,7 +35,10 @@ function fixture({ hasHistoryBackup = false, enabled = true, confirmed = true, c
         useConfirmChecked: () => async options => { prompts.push(options); return { confirmed, checked }; }
       };
       if (id === '@/features/shell/Toggle') return { Toggle: 'test-toggle' };
-      if (id === '@/lib/toast') return { showToast: (...args) => toasts.push(args), showErrorToast: (message) => toasts.push([message, 'error']) };
+      if (id === '@/lib/toast') return {
+        showToast: (...args) => toasts.push(args),
+        showErrorToast: (message, error, _key, options) => toasts.push([message, 'error', error.message, options?.actionProps])
+      };
       if (id === '@/lib/i18n') return {useLanguage() {},t: (text,...values) => text.replace(/\{(\d+)\}/g,(_,i)=>String(values[Number(i)]))};
       return require(id);
     }
@@ -45,7 +48,7 @@ function fixture({ hasHistoryBackup = false, enabled = true, confirmed = true, c
     async onUpdate(patch) {
       updates.push(JSON.parse(JSON.stringify(patch)));
       if (fails) throw new Error('test: write failed');
-      return { ...snapshot, unifySessionHistory: patch.unifySessionHistory, history };
+      return { ...snapshot, unifySessionHistory: patch.unifySessionHistory, history, historyError };
     }
   });
   function find(node, id) {
@@ -101,11 +104,16 @@ test('missing real backup reports no recovery instead of success', async () => {
   assert.doesNotMatch(f.toasts[0][0], /已恢复/);
 });
 
-test('a running client reports deferred restoration', async () => {
-  const f = fixture({ history: outcome('restore_deferred') });
+test('a partial history restore reports the real error and retries the same operation', async () => {
+  const f = fixture({ historyError: 'fixture: restore write was denied' });
   await f.click();
-  assert.match(f.toasts[0][0], /完全退出后自动恢复/);
-  assert.doesNotMatch(f.toasts[0][0], /已恢复/);
+  assert.deepEqual(f.toasts[0].slice(0, 3), ['无法更新 ChatGPT 会话历史设置', 'error', 'fixture: restore write was denied']);
+  assert.equal(f.toasts[0][3].children, '重试');
+  f.toasts[0][3].onClick();
+  assert.deepEqual(f.updates, [
+    { unifySessionHistory: false, migrateExisting: false, restoreExisting: true },
+    { unifySessionHistory: false, migrateExisting: false, restoreExisting: true }
+  ]);
 });
 
 test('successful restoration reports the actual result', async () => {

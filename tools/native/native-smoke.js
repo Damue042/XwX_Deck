@@ -26,7 +26,8 @@
       const fields = document.querySelector('.provider-editor-fields');
       if(width===1040) {
         fields.scrollTop=0;await delay(100);
-        check(`${label} all three basic fields fit the default window without a clipped Key`,document.querySelector('#provider-key').getBoundingClientRect().bottom<=fields.getBoundingClientRect().bottom);
+        const basicLayout = { key: document.querySelector('#provider-key').getBoundingClientRect().toJSON(), fields: fields.getBoundingClientRect().toJSON(), viewport: { width: innerWidth, height: innerHeight }, rows: fields.querySelectorAll('.field-row').length };
+        check(`${label} all three basic fields fit the default window without a clipped Key: ${JSON.stringify(basicLayout)}`,basicLayout.key.bottom<=basicLayout.fields.bottom);
       }
       fields.scrollTop = fields.scrollHeight; await delay(100);
       const key = document.querySelector('#provider-key').getBoundingClientRect();

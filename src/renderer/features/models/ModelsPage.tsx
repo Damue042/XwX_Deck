@@ -26,7 +26,7 @@ import { CODEX_CATALOG_RESTART_NOTE } from '../../../shared/lifecycleNotice';
 import { modelCatalogFailureMessage } from '../../../shared/modelCatalogError';
 import { waitForModelCatalog } from '../../../shared/modelCatalogWait';
 import { useConfirm } from '@/components/ui/confirm-dialog';
-import { ModelPicker, type ModelPickerNote } from './ModelPicker';
+import { codexModelCatalog, ModelPicker, type ModelPickerNote } from './ModelPicker';
 import { isClaudeDesktopCompatibleModelId } from '../../../shared/claudeDesktopModelId';
 import { CodexEnhancements } from './CodexEnhancements';
 import { ClaudeEnhancements } from './ClaudeEnhancements';
@@ -55,6 +55,11 @@ const CLAUDE_ROLES: Array<{ key: ClaudeRole; label: string }> = [
 
 type ModelReadOutcome = 'ready' | 'superseded' | 'failed';
 type ScopedModelRead = { providerId: string | null; generation: number; promise: Promise<ModelReadOutcome>; reportFailure?: () => void };
+type PendingProviderChoice = { providerId: string | null; previousId: string | null };
+
+function supersededProviderChoice(choice: PendingProviderChoice | undefined, activeId: string | null): boolean {
+  return !!choice && activeId !== choice.previousId && activeId !== choice.providerId;
+}
 
 const EXTERNAL_CODEX_CATALOG_DESCRIPTION = '检测到外部连接配置';
 
@@ -109,9 +114,22 @@ export function ModelsPage({ active }: Props): React.ReactElement {
   const [busyCodex, setBusyCodex] = React.useState(false);
   const codexOperationRef = React.useRef(false);
   const providerSwitchGeneration = React.useRef({ codex: 0, claude: 0 });
-  const [providerChoice, setProviderChoice] = React.useState<Partial<Record<ClientTab, string | null>>>({});
-  const codexProviderId = providerChoice.codex !== undefined ? providerChoice.codex : bridge.providers?.active.codex ?? null;
-  const claudeProviderId = providerChoice.claude !== undefined ? providerChoice.claude : bridge.providers?.active.claude ?? null;
+  const [providerChoice, setProviderChoice] = React.useState<Partial<Record<ClientTab, PendingProviderChoice>>>({});
+  const activeCodexProvider = bridge.providers?.active.codex ?? null;
+  const activeClaudeProvider = bridge.providers?.active.claude ?? null;
+  const codexSuperseded = supersededProviderChoice(providerChoice.codex, activeCodexProvider);
+  const claudeSuperseded = supersededProviderChoice(providerChoice.claude, activeClaudeProvider);
+  const codexProviderId = providerChoice.codex && !codexSuperseded ? providerChoice.codex.providerId : activeCodexProvider;
+  const claudeProviderId = providerChoice.claude && !claudeSuperseded ? providerChoice.claude.providerId : activeClaudeProvider;
+  const providerRegistry = React.useRef(bridge.providers);
+  providerRegistry.current = bridge.providers;
+  React.useEffect(() => {
+    setProviderChoice(previous => {
+      const codex = supersededProviderChoice(previous.codex, activeCodexProvider) ? undefined : previous.codex;
+      const claude = supersededProviderChoice(previous.claude, activeClaudeProvider) ? undefined : previous.claude;
+      return codex === previous.codex && claude === previous.claude ? previous : { codex, claude };
+    });
+  }, [activeCodexProvider, activeClaudeProvider]);
   const claudeCatalogRequest = React.useRef(0);
   const codexCatalogRequest = React.useRef(0);
   const repairingCodexRef = React.useRef(false);
@@ -277,48 +295,6 @@ export function ModelsPage({ active }: Props): React.ReactElement {
       if (isCurrent()) { codexOperationRef.current = false; setBusyCodex(false); }
     }
   }, [bridge.api, bridge.patch, confirm]);
-  const repairProviderSwitch = async (client: ClientTab, providerId: string | null) => {
-    const requestedAt = providerSwitchGeneration.current[client];
-    if (!await confirm({
-      title: t("修复 {0} 服务切换？", client === 'codex' ? 'ChatGPT' : 'Claude'),
-      body: t('会备份当前最新配置，保留无关设置，再写入选择的目标服务。'),
-      confirmText: t('备份并修复')
-    }) || requestedAt !== providerSwitchGeneration.current[client]) return;
-    const generation = ++providerSwitchGeneration.current[client];
-    const isCurrent = () => generation === providerSwitchGeneration.current[client];
-    const startedAt = Date.now();
-    const lock = client === 'codex' ? codexOperationRef : claudeOperationRef;
-    const setBusy = client === 'codex' ? setBusyCodex : setBusyClaude;
-    lock.current = true; setBusy(true);
-    currentProviderIds.current[client] = providerId;
-    setProviderChoice(previous => ({ ...previous, [client]: providerId }));
-    let written = false;
-    const timer = setTimeout(() => {
-      if (!isCurrent()) return;
-      lock.current = false; setBusy(false);
-      if (!written) showToast(t('仍在写入，可继续操作'), 'info');
-    }, 2_000);
-    try {
-      const providers = await bridge.api.repairClientProviderSwitch({ client, providerId });
-      if (!isCurrent()) return;
-      written = true;
-      bridge.patch({ providers });
-      const modelRead = refreshModelSelection(client, providerId);
-      const catalogRead = client === 'codex' ? loadCodexCatalog(false, true, providerId) : loadClaudeCatalog(providerId, true);
-      const result = await waitForModelCatalog(settleModelReadOutcome(latestCatalogRead, client, providerId, generation, catalogRead).then(outcome => outcome === 'ready'), startedAt);
-      const selectionRead = await settleModelReadOutcome(latestSelectionRead, client, providerId, generation, modelRead);
-      if (isCurrent() && result !== 'failed' && selectionRead !== 'failed') showToast(t('模型服务配置已修复'), result === 'ready' ? 'success' : 'info', undefined, {
-        description: result === 'timeout' ? t('列表仍在加载，服务配置已保存，可继续操作。') : undefined
-      });
-    } catch (error) {
-      if (isCurrent()) showErrorToast(t('目标选择保留，配置修复未完成'), error, undefined, {
-        actionProps: providerFailureAction(error, providerId, t('重试'), () => void repairProviderSwitch(client, providerId))
-      });
-    } finally {
-      clearTimeout(timer);
-      if (isCurrent()) { lock.current = false; setBusy(false); }
-    }
-  };
   React.useEffect(() => {
     const handle = () => { void repairCodexConfig(); };
     window.addEventListener(REPAIR_CODEX_CONFIG_EVENT, handle);
@@ -453,22 +429,9 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     providerSwitchGeneration.current.claude += 1;
   }, []);
 
-  const configuredIds = React.useMemo(() => {
-    const ids = new Set<string>();
-    const id = codexProviderId ? codexConfig?.compatible.model : codexConfig?.officialModel;
-    if (id) ids.add(id);
-    return ids;
-  }, [codexConfig, codexProviderId]);
-
-  // Merge configured-but-uncatalogued models so they remain selectable.
-  const mergedCatalog = React.useMemo(() => {
-    const byId = new Map<string, ModelCatalogEntry>();
-    for (const m of catalog) byId.set(m.id, m);
-    for (const id of configuredIds) {
-      if (!byId.has(id)) byId.set(id, { id, vendor: t('已配置'), protocols: [], clients: [] });
-    }
-    return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
-  }, [catalog, configuredIds, getLanguage()]);
+  const configuredCodexModel = codexProviderId ? codexConfig?.compatible.model : codexConfig?.officialModel;
+  const codexCatalog = React.useMemo(() => codexModelCatalog(catalog, configuredCodexModel),
+    [catalog, configuredCodexModel, getLanguage()]);
 
   // Models come from the selected connection's catalog. Its declared protocol
   // and adapter decide whether local Gateway conversion is needed.
@@ -488,9 +451,6 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     }
     return [...byId.values()];
   }, [claudeProviderCatalog, claudeProviderAdapter, claudeModels, getLanguage()]);
-  const codexCatalog = mergedCatalog.filter(m =>
-    !isKnownNonConversationalModel(m.id)
-    && (!Array.isArray(m.clients) || m.clients.includes('codex') || m.vendor === '已配置'));
   const activeCodexCatalog = React.useMemo(() => (
     codexProviderId
       ? codexCatalog
@@ -541,7 +501,7 @@ export function ModelsPage({ active }: Props): React.ReactElement {
   const traceEnabledRef = React.useRef(claudeTraceEnabled);
   traceEnabledRef.current = claudeTraceEnabled;
   const handleClaudeModelChange = React.useCallback(async (role: ClaudeRole, modelId: string) => {
-    if (claudeOperationRef.current) return;
+    // Always accept the latest choice; the backend applies calls in order.
     const generation = ++providerSwitchGeneration.current.claude;
     claudeOperationRef.current = true; setBusyClaude(true);
     unsavedClaudeModels.current = { ...unsavedClaudeModels.current, [role]: modelId };
@@ -570,7 +530,7 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     } catch (error) {
       if (generation === providerSwitchGeneration.current.claude) showErrorToast(t('Claude 模型未完全写入，选择已保留'), error, undefined, {
         actionProps: { type: 'button', children: t('重试'), onClick: () => {
-          if (generation === providerSwitchGeneration.current.claude) void handleClaudeModelChange(role, modelId);
+          if (generation === providerSwitchGeneration.current.claude && currentProviderIds.current.claude === claudeProviderId) void handleClaudeModelChange(role, modelId);
         } }
       });
     } finally {
@@ -585,21 +545,18 @@ export function ModelsPage({ active }: Props): React.ReactElement {
         : undefined
   ), [claudeDesktopSyncEnabled, claudeBridgedIds]);
 
-  const handleProviderChange = async (
-    client: ClientTab,
-    providerId: string | null,
-    takeOverExternalConfig = false
-  ) => {
-    let startedAt = Date.now();
+  const handleProviderChange = async (client: ClientTab, providerId: string | null) => {
+    const startedAt = Date.now();
     const generation = ++providerSwitchGeneration.current[client];
-    const isCurrent = () => generation === providerSwitchGeneration.current[client];
+    const isLatestWrite = () => generation === providerSwitchGeneration.current[client];
+    const isCurrent = () => isLatestWrite() && currentProviderIds.current[client] === providerId;
     const lock = client === 'codex' ? codexOperationRef : claudeOperationRef;
     const setBusy = client === 'codex' ? setBusyCodex : setBusyClaude;
-    const previousId = client === 'codex' ? codexProviderId : claudeProviderId;
     lock.current = true;
     setBusy(true);
     currentProviderIds.current[client] = providerId;
-    setProviderChoice(previous => ({ ...previous, [client]: providerId }));
+    const previousId = providerRegistry.current?.active[client] ?? null;
+    setProviderChoice(previous => ({ ...previous, [client]: { providerId, previousId } }));
     if (client === 'codex') {
       unsavedCodexChoice.current = null;
       codexCatalogRequest.current += 1;
@@ -612,19 +569,19 @@ export function ModelsPage({ active }: Props): React.ReactElement {
       setClaudeModels(bridge.providers?.connections.find(provider => provider.id === providerId)?.claudeModels ?? null);
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let written = false;
     try {
-      startedAt = Date.now();
       timer = setTimeout(() => {
-        if (!isCurrent()) return;
+        if (!isLatestWrite()) return;
         lock.current = false; setBusy(false);
-        if (!written) showToast(t('仍在写入，可继续操作'), 'info');
+        if (isCurrent()) showToast(t('仍在写入，可继续操作'), 'info');
       }, 2_000);
-      const providers = await bridge.api.switchClientProvider({ client, providerId,
-        takeOverExternalConfig: client === 'codex' && takeOverExternalConfig ? true : undefined });
+      const providers = await bridge.api.switchClientProvider({ client, providerId });
       if (!isCurrent()) return;
-      written = true;
+      clearTimeout(timer);
+      lock.current = false;
+      setBusy(false);
       bridge.patch({ providers });
+      setProviderChoice(previous => ({ ...previous, [client]: undefined }));
       // Saving a service does not resolve unrelated Trace or settings failures.
       const modelRead = refreshModelSelection(client, providerId);
       if (client === 'claude') {
@@ -652,9 +609,9 @@ export function ModelsPage({ active }: Props): React.ReactElement {
         try {
           const fresh = await bridge.api.getProviders();
           if (!isCurrent()) return;
-          if (fresh.selected && fresh.selected[client] !== providerId) return;
           routeProviders = fresh;
           bridge.patch({ providers: fresh });
+          if (fresh.selected && fresh.selected[client] !== providerId) return;
         } catch (error) {
           if (!isCurrent()) return;
           const retryRouteRead = async () => {
@@ -731,11 +688,15 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     } catch (error) {
       if (!isCurrent()) return;
       showErrorToast(t('目标服务未完全写入，选择已保留'), error, undefined, {
-        actionProps: providerFailureAction(error, providerId, t('重试并修复'), () => void repairProviderSwitch(client, providerId))
+        actionProps: providerFailureAction(error, providerId, t('重试并修复'), () => {
+          if (!isCurrent()) return;
+          if (providerId !== null && !providerRegistry.current?.connections.some(provider => provider.id === providerId)) return;
+          void handleProviderChange(client, providerId);
+        })
       });
     } finally {
       if (timer) clearTimeout(timer);
-      if (isCurrent()) { lock.current = false; setBusy(false); }
+      if (isLatestWrite()) { lock.current = false; setBusy(false); }
     }
   };
 
@@ -754,7 +715,7 @@ export function ModelsPage({ active }: Props): React.ReactElement {
   }, [handleProviderChange]);
 
   const handleCodexModelChange = React.useCallback(async (selection: string) => {
-    if (codexOperationRef.current || !codexConfig) return;
+    if (!codexConfig) return;
     codexOperationRef.current = true;
     setBusyCodex(true);
     const generation = ++providerSwitchGeneration.current.codex;
@@ -824,7 +785,7 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     } catch (error) {
       if (generation === providerSwitchGeneration.current.codex) showErrorToast(t('ChatGPT 模型未完全写入，选择已保留'), error, undefined, {
         actionProps: { type: 'button', children: t('重试'), onClick: () => {
-          if (generation === providerSwitchGeneration.current.codex) void handleCodexModelChange(selection);
+          if (generation === providerSwitchGeneration.current.codex && currentProviderIds.current.codex === codexProviderId) void handleCodexModelChange(selection);
         } }
       });
     } finally {
@@ -905,6 +866,7 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     return variants.find(variant => variant.contextWindow === (codexConfig?.modelContextWindow ?? null))?.label
       ?? variants[0].label;
   }, [codexChoices, codexConfig?.modelContextWindow, codexModelId]);
+  const canImport = !!bridge.api.previewConfigurationImport && !!bridge.api.importConfigurations;
 
   return (
     <section
@@ -927,7 +889,10 @@ export function ModelsPage({ active }: Props): React.ReactElement {
               <Button variant="ghost" className="models-manage-clients" onClick={event => openConfiguration(event.currentTarget, 'clients')}><LayoutGrid size={14} strokeWidth={1.6} aria-hidden="true" />{t("客户端管理")}</Button>
             </Group>
           </div>
-          {!shownClients.length && <p className="model-client-status">{t("从「{0}」添加已安装的客户端", t("客户端管理"))}</p>}
+          {!shownClients.length && <div className="models-empty">
+            <p>{t('尚未添加客户端')}</p>
+            {canImport && <Button type="button" variant="default" onClick={event => openConfiguration(event.currentTarget, 'import')}>{t('导入配置')}</Button>}
+          </div>}
 
           {/* Claude panel */}
           <TabsPanel value={clientRoute === 'claude' ? selectedClient : 'claude'} keepMounted
@@ -947,7 +912,7 @@ export function ModelsPage({ active }: Props): React.ReactElement {
                 <div className="fr-value">
                   <ModelPicker
                     value={claudeModels?.[key] ?? ''}
-                    disabled={busyClaude || !claudeProviderId}
+                    disabled={!claudeProviderId}
                     catalog={claudeCatalog}
                     onChange={id => handleClaudeModelChange(key, id)}
                     noteFor={claudeModelNote}
@@ -977,17 +942,19 @@ export function ModelsPage({ active }: Props): React.ReactElement {
               <span className="fr-label">{t("模型服务")}</span>
               <div className="fr-value"><ProviderPicker registry={bridge.providers} client="codex" value={codexProviderId} onChange={id => void handleProviderChange('codex', id)} /></div>
             </div>
-            {codexConfig?.configOwnership === 'external' ? <div className="field-row">
-              <span className="fr-label" role="status">{t('检测到外部连接配置')}</span>
+            {codexConfig?.officialCodexPathMissing || codexConfig?.configOwnership === 'external' ? <div className="field-row">
+              <span className="fr-label" role="status">{codexConfig.officialCodexPathMissing
+                ? t('官方订阅地址缺少 /codex，会导致请求返回 404。') : t('检测到外部连接配置')}</span>
               <div className="fr-value"><Button variant="ghost" size="sm" type="button" disabled={busyCodex}
-                onClick={() => void handleProviderChange('codex', codexProviderId)}>{t('接管当前服务')}</Button></div>
+                onClick={() => void handleProviderChange('codex', codexProviderId)}>{codexConfig.officialCodexPathMissing
+                  ? t('重新应用当前服务') : t('接管当前服务')}</Button></div>
             </div> : null}
             <div className="field-row">
               <span className="fr-label">{t("默认模型")}</span>
               <div className="fr-value">
                     <ModelPicker
                       value={codexModelValue}
-                      disabled={busyCodex || !codexConfig}
+                      disabled={!codexConfig}
                       catalog={codexChoiceCatalog}
                       onChange={handleCodexModelChange}
                       noteFor={codexModelNote}

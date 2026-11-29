@@ -21,8 +21,16 @@ const reply = body => ({ id: `compact-fixture-${++serial}`, object: body.input?.
   usage: { input_tokens: 12, output_tokens: 4, total_tokens: 16 } });
 const invalidTrigger = body => body.input?.some((item, index) => item?.type === 'compaction_trigger' && index !== body.input.length - 1);
 const server = createServer(async (req, res) => {
-  let raw = ''; for await (const part of req) raw += part;
-  const body = JSON.parse(raw); requests.push(body);
+  // This fixture is an upstream that explicitly advertises native compaction.
+  if (req.method === 'GET' && req.url.endsWith('/models')) { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ data: [{ id: 'fixture-model', supported_endpoints: ['/responses', '/responses/compact'] }] })); return; }
+  const chunks = [];
+  for await (const part of req) chunks.push(part);
+  const body = JSON.parse(Buffer.concat(chunks).toString('utf8')); requests.push(body);
+  if (body.stream !== true && Object.hasOwn(body, 'stream_options')) {
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: "The 'stream_options' parameter is only allowed when 'stream' is enabled." } }));
+    return;
+  }
   if(body.input?.some(item=>item.internal_chat_message_metadata_passthrough?.content_item_metadata)){res.writeHead(400,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:'Unknown parameter: internal_chat_message_metadata_passthrough.content_item_metadata'}}));return;}
   if (holdSummary && body.instructions?.startsWith('You are performing a CONTEXT CHECKPOINT COMPACTION. Summarize')) { heldSummaries.push(res);res.writeHead(200, {'content-type':'application/json'});res.write(' ');return; }
   if (failSummary && body.instructions?.startsWith('You are performing a CONTEXT CHECKPOINT COMPACTION. Summarize')) { res.writeHead(503, {'content-type':'application/json'});res.end(JSON.stringify({error:{message:'synthetic summary unavailable'}}));return; }
@@ -42,6 +50,7 @@ try {
   app = startNativeRpc(root);
   await app.rpc('saveProvider', { id: 'compact-local', displayName: 'compact-local', adapter: 'responses', codexApiFormat: 'responses',
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, bearerToken: 'SYNTHETIC-COMPACT', codexModel: 'fixture-model' });
+  await app.rpc('fetchProviderModels', { providerId: 'compact-local', refresh: true });
   await app.rpc('switchClientProvider', { client: 'codex', providerId: 'compact-local' });
   const gateway = (await app.rpc('toggleTracing', true)).localBaseUrl;
   const submitted = [];
@@ -76,6 +85,7 @@ try {
   for (const id of ['compact-switch-a','compact-switch-b']) await app.rpc('saveProvider', {
     id,displayName:id,adapter:'responses',baseUrl:`http://127.0.0.1:${server.address().port}/v1`,bearerToken:'SYNTHETIC-SWITCH',codexModel:'fixture-model'
   });
+  for (const id of ['compact-switch-a','compact-switch-b']) await app.rpc('fetchProviderModels', { providerId: id, refresh: true });
   await app.rpc('switchClientProvider',{client:'codex',providerId:'compact-switch-a'});
   const nativePost=async (body,thread='compact-switch-thread')=>{
     const response=await fetch(gateway+'/v1/responses',{method:'POST',headers:{'content-type':'application/json','x-codex-thread-id':thread},body:JSON.stringify({model:'fixture-model',...body})});
@@ -162,6 +172,28 @@ try {
   assert.ok(JSON.parse(await readFile(await cacheFile(failedCompact.id),'utf8')).input.some(item=>item.content?.includes?.(longHistory)));
   failSummary=false;
   pass('summary failure preserves the original checkpoint, exposes the upstream status and never executes the main task');
+  // Same Responses relay, but this model does not advertise /responses/compact.
+  // A relay may answer the trigger as an ordinary turn; the Gateway summarizes.
+  await app.rpc('saveProvider',{id:'compact-undeclared',displayName:'compact-undeclared',adapter:'responses',codexApiFormat:'responses',baseUrl:`http://127.0.0.1:${server.address().port}/v1`,bearerToken:'SYNTHETIC-UNDECLARED',codexModel:'undeclared-model'});
+  await app.rpc('fetchProviderModels',{providerId:'compact-undeclared',refresh:true});
+  await app.rpc('switchClientProvider',{client:'codex',providerId:'compact-undeclared'});
+  const undeclared=await nativePost({model:'undeclared-model',input:[{role:'user',content:'undeclared history'},{type:'compaction_trigger'}]},'compact-undeclared-thread');
+  assert.deepEqual(undeclared.output.map(item=>item.type),['compaction']);
+  assert.match(undeclared.output[0].encrypted_content,/^xwxc1:/);
+  assert.equal(Buffer.from(undeclared.output[0].encrypted_content.slice(6),'base64').toString(),'fixture handoff summary');
+  assert.ok(!requests.at(-1).input.some(item=>item.type==='compaction_trigger'));
+  assert.equal(requests.at(-1).tools.length,0);
+  const streamed=await fetch(gateway+'/v1/responses',{method:'POST',headers:{'content-type':'application/json','x-codex-thread-id':'compact-undeclared-thread'},body:JSON.stringify({model:'undeclared-model',stream:true,stream_options:{reasoning_summary_delivery:'sequential_cutoff'},input:[{role:'user',content:'undeclared stream'},{type:'compaction_trigger'}]})});
+  const streamedRaw=await streamed.text();
+  assert.equal(streamed.status,200,streamedRaw);
+  const completed=streamedRaw.split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6))).find(event=>event.type==='response.completed');
+  assert.deepEqual(completed.response.output.map(item=>item.type),['compaction']);
+  assert.equal(requests.at(-1).stream,false);
+  assert.ok(!Object.hasOwn(requests.at(-1), 'stream_options'));
+  const undeclaredTrace=(await(await fetch(url+'api/state')).json()).sessions.find(s=>s.clientConversationKey==='codex-cli:compact-undeclared-thread');
+  const undeclaredDetail=await(await fetch(url+'api/session/'+undeclaredTrace.id)).json();
+  assert.ok(undeclaredDetail.traces.every(t=>t.compact&&t.contextChanges.compactionMode==='gateway-summary'));
+  pass('an undeclared third-party Responses model returns one synthesized compaction item over JSON and SSE without forwarding streaming options to the non-streaming summary');
   await app.rpc('switchClientProvider',{client:'codex',providerId:'compact-switch-a'});
   const heldCompact=await nativePost({input:[{role:'user',content:longHistory+' held summary'},{type:'compaction_trigger'}]});
   await app.rpc('switchClientProvider',{client:'codex',providerId:'compact-switch-b'});holdSummary=true;

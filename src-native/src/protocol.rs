@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn append_tool_id(current: &str, part: &str) -> String {
     if current == part {
@@ -96,26 +96,45 @@ impl ToolContext {
         self.specs.get(name)
     }
     fn name(&self, name: &str, namespace: &str) -> String {
-        self.specs
-            .iter()
-            .find(|(_, v)| v["name"] == name && v["namespace"].as_str().unwrap_or("") == namespace)
-            .map(|(k, _)| k.clone())
-            .unwrap_or_else(|| Self::wire_name(name, namespace))
-    }
-    fn wire_name(name: &str, namespace: &str) -> String {
         let joined = if namespace.is_empty() {
             name.to_owned()
         } else {
             format!("{namespace}__{name}")
         };
-        if joined.len() <= 64 {
+        let legal = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+        let same_tool = |spec: &Value| spec["name"] == name && spec["namespace"] == namespace;
+        if joined.len() <= 64
+            && joined.bytes().all(legal)
+            && self.specs.get(&joined).is_none_or(same_tool)
+        {
             return joined;
         }
-        let hash = joined.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-        });
-        let prefix: String = joined.chars().take(46).collect();
-        format!("{prefix}_{hash:016x}")
+        let prefix: String = joined
+            .bytes()
+            .take(46)
+            .map(|b| if legal(b) { b as char } else { '_' })
+            .collect();
+        let hash_byte = |hash: u64, byte: u8| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        let original_hash = joined.bytes().fold(0xcbf29ce484222325u64, hash_byte);
+        let alias = format!("{prefix}_{original_hash:016x}");
+        if self.specs.get(&alias).is_none_or(same_tool) {
+            return alias;
+        }
+        // Include the boundary so two namespace/name pairs with the same
+        // flattened spelling still have distinct, reversible aliases.
+        for salt in 0u64.. {
+            let hash = namespace
+                .bytes()
+                .chain([0])
+                .chain(name.bytes())
+                .chain(salt.to_le_bytes())
+                .fold(0xcbf29ce484222325u64, hash_byte);
+            let alias = format!("{prefix}_{hash:016x}");
+            if self.specs.get(&alias).is_none_or(same_tool) {
+                return alias;
+            }
+        }
+        unreachable!()
     }
     fn add(&mut self, tool: &Value, namespace: &str) -> Result<()> {
         let name = text(tool, "name");
@@ -142,14 +161,20 @@ impl ToolContext {
         if original.is_empty() {
             return Err("工具缺少名称".into());
         }
-        let flat = Self::wire_name(original, namespace);
+        let flat = self.name(original, namespace);
         if self.specs.contains_key(&flat) {
             return Ok(());
         }
-        let mut function = json!({"name":flat,"description":text(tool,"description"),"parameters":tool.get("parameters").cloned().unwrap_or_else(||json!({"type":"object","properties":{}}))});
+        let mut parameters = tool["parameters"].clone();
+        if parameters.is_null() {
+            parameters = json!({"type":"object","properties":{}});
+        }
+        normalize_converted_tool_schema(&mut parameters, true);
+        let mut function =
+            json!({"name":flat,"description":text(tool,"description"),"parameters":parameters});
         if tool["type"] == "custom" {
             function["description"] = json!(format!(
-                "{}\nOriginal tool definition: {}",
+                "{}\nPass the original free-form input as the JSON string field named input.\nOriginal tool definition: {}",
                 text(tool, "description"),
                 tool
             ));
@@ -174,10 +199,25 @@ impl ToolContext {
         for tool in items(&body["tools"]) {
             c.add_available(&tool, "")?;
         }
+        let input = items(&body["input"]);
+        for item in input
+            .iter()
+            .filter(|item| item["type"] == "additional_tools")
+        {
+            for tool in items(&item["tools"]) {
+                c.add_available(&tool, "")?;
+            }
+        }
         let search = c.specs.values().any(|spec| spec["type"] == "tool_search");
-        for item in items(&body["input"]) {
-            if item["type"] == "additional_tools" || search && item["type"] == "tool_search_output"
-            {
+        let mut searches = BTreeSet::new();
+        for item in &input {
+            let id = text(item, "call_id");
+            if !search || id.is_empty() || item["execution"] == "server" {
+                continue;
+            }
+            if item["type"] == "tool_search_call" {
+                searches.insert(id);
+            } else if item["type"] == "tool_search_output" && searches.remove(id) {
                 for tool in items(&item["tools"]) {
                     c.add(&tool, "")?;
                 }
@@ -199,6 +239,63 @@ impl ToolContext {
             return Err("当前转换协议只支持由客户端执行的工具搜索".into());
         }
         self.add(tool, namespace)
+    }
+}
+
+// Walk schema positions only. Property names, enum values and examples are
+// data, even when they happen to look like JSON Schema keywords.
+fn normalize_converted_tool_schema(schema: &mut Value, root: bool) {
+    let Some(fields) = schema.as_object_mut() else {
+        return;
+    };
+    // The translated call returns normal JSON arguments. A provider must
+    // not try to seal arguments with Codex's private schema annotation.
+    if fields.get("encrypted").is_some_and(Value::is_boolean) {
+        fields.remove("encrypted");
+    }
+    if (root || fields.contains_key("properties") || fields.contains_key("required"))
+        && fields.get("type").is_none_or(Value::is_null)
+        && !["$ref", "const", "enum", "oneOf", "anyOf", "allOf"]
+            .iter()
+            .any(|key| fields.contains_key(*key))
+    {
+        fields.insert("type".into(), json!("object"));
+    }
+    for key in [
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+    ] {
+        if let Some(children) = fields.get_mut(key).and_then(Value::as_object_mut) {
+            for child in children.values_mut() {
+                normalize_converted_tool_schema(child, false);
+            }
+        }
+    }
+    for key in [
+        "items",
+        "additionalProperties",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "prefixItems",
+    ] {
+        match fields.get_mut(key) {
+            Some(Value::Array(children)) => {
+                for child in children {
+                    normalize_converted_tool_schema(child, false);
+                }
+            }
+            Some(child) => normalize_converted_tool_schema(child, false),
+            None => {}
+        }
     }
 }
 
@@ -290,12 +387,359 @@ pub(super) fn grok_response(value: &mut Value, context: &ToolContext) {
     }
 }
 
+// Codex's client tool search through a third-party Responses service. Many
+// services reject `tool_search`, its history items, or deferred tools. Send
+// the search as an ordinary function, its history as function results, and
+// only the tools already found. Restore the model's call before Codex sees it.
+// Same contract as Magpie's searchAsFunction/searchTidy.
+pub(super) fn search_as_function(body: &mut Value) -> bool {
+    let mut search = false;
+    let mut tools = vec![];
+    let offered = items(&body["tools"]);
+    let count = offered.len();
+    for tool in offered {
+        if tool["type"] == "tool_search" && tool["execution"] != "server" {
+            let parameters = tool.get("parameters").cloned().unwrap_or_else(|| {
+                json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]})
+            });
+            tools.push(json!({"type":"function","name":"tool_search","description":tool["description"],"parameters":parameters}));
+            search = true;
+        } else if let Some(tool) = loaded_tool(tool, false) {
+            tools.push(tool);
+        }
+    }
+    if let Some(input) = body["input"].as_array_mut() {
+        for item in input.iter_mut() {
+            if item["execution"] == "server" {
+                continue;
+            }
+            if item["type"] == "tool_search_call" {
+                *item = json!({"type":"function_call","call_id":item["call_id"],"name":"tool_search","arguments":item["arguments"].to_string()});
+            } else if item["type"] == "tool_search_output" {
+                let mut names = vec![];
+                for tool in items(&item["tools"]) {
+                    let Some(tool) = loaded_tool(tool, true) else {
+                        continue;
+                    };
+                    if tool["type"] == "namespace" {
+                        let children = items(&tool["tools"])
+                            .iter()
+                            .map(|t| text(t, "name").to_owned())
+                            .collect::<Vec<_>>();
+                        names.push(format!("{}: {}", text(&tool, "name"), children.join(", ")));
+                    } else {
+                        names.push(text(&tool, "name").to_owned());
+                    }
+                    if search {
+                        merge_tool(&mut tools, tool);
+                    }
+                }
+                let output = if names.is_empty() {
+                    "No tools matched the search.".to_owned()
+                } else {
+                    format!(
+                        "These tools are now available to call: {}",
+                        names.join("; ")
+                    )
+                };
+                *item = json!({"type":"function_call_output","call_id":item["call_id"],"output":output});
+            }
+        }
+    }
+    if search || count != tools.len() {
+        body["tools"] = json!(tools);
+    }
+    if body["tool_choice"]["type"] == "tool_search" {
+        body["tool_choice"] = json!({"type":"function","name":"tool_search"});
+    }
+    search
+}
+
+// A deferred tool is offered only after a search returned it.
+fn loaded_tool(mut tool: Value, found: bool) -> Option<Value> {
+    if tool["defer_loading"] == true && !found {
+        return None;
+    }
+    if let Some(fields) = tool.as_object_mut() {
+        fields.remove("defer_loading");
+    }
+    if tool["type"] == "namespace" {
+        let children = items(&tool["tools"])
+            .into_iter()
+            .filter_map(|child| loaded_tool(child, found))
+            .collect::<Vec<_>>();
+        if children.is_empty() {
+            return None;
+        }
+        tool["tools"] = json!(children);
+    }
+    Some(tool)
+}
+
+fn merge_tool(tools: &mut Vec<Value>, tool: Value) {
+    let key = |t: &Value| (text(t, "type").to_owned(), text(t, "name").to_owned());
+    let Some(old) = tools.iter_mut().find(|old| key(old) == key(&tool)) else {
+        tools.push(tool);
+        return;
+    };
+    if tool["type"] != "namespace" {
+        return;
+    }
+    let mut children = items(&old["tools"]);
+    for child in items(&tool["tools"]) {
+        if !children.iter().any(|c| c["name"] == child["name"]) {
+            children.push(child);
+        }
+    }
+    old["tools"] = json!(children);
+}
+
+// Restore `tool_search` function calls in one Responses event or response.
+pub(super) fn restore_search_calls(value: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(item) = value.get_mut("item") {
+        changed |= search_call(item);
+    }
+    for path in ["/response/output", "/output"] {
+        for item in value
+            .pointer_mut(path)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            changed |= search_call(item);
+        }
+    }
+    changed
+}
+
+fn search_call(item: &mut Value) -> bool {
+    if item["type"] != "function_call"
+        || item["name"] != "tool_search"
+        || !text(item, "namespace").is_empty()
+    {
+        return false;
+    }
+    let arguments = serde_json::from_str::<Value>(text(item, "arguments"))
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or(json!({}));
+    let fields = item.as_object_mut().unwrap();
+    fields.remove("name");
+    fields.remove("namespace");
+    fields.insert("type".into(), json!("tool_search_call"));
+    fields.insert("execution".into(), json!("client"));
+    fields.insert("arguments".into(), arguments);
+    true
+}
+
+// Rewrites complete SSE lines, or a whole JSON response at the end.
+pub(super) struct SearchTidy {
+    sse: bool,
+    buffer: Vec<u8>,
+}
+impl SearchTidy {
+    pub(super) fn new(sse: bool) -> Self {
+        Self {
+            sse,
+            buffer: vec![],
+        }
+    }
+    pub(super) fn write(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.buffer.extend_from_slice(chunk);
+        // Some relays stream SSE without the event-stream content type.
+        self.sse |= is_sse_body(&self.buffer);
+        if !self.sse {
+            return vec![];
+        }
+        let Some(end) = self.buffer.iter().rposition(|b| *b == b'\n') else {
+            return vec![];
+        };
+        let rest = self.buffer.split_off(end + 1);
+        let lines = std::mem::replace(&mut self.buffer, rest);
+        search_lines(&lines)
+    }
+    pub(super) fn finish(&mut self) -> Vec<u8> {
+        let rest = std::mem::take(&mut self.buffer);
+        if self.sse {
+            return search_lines(&rest);
+        }
+        let Ok(mut value) = serde_json::from_slice::<Value>(&rest) else {
+            return rest;
+        };
+        if restore_search_calls(&mut value) {
+            value.to_string().into_bytes()
+        } else {
+            rest
+        }
+    }
+}
+
+fn search_lines(bytes: &[u8]) -> Vec<u8> {
+    if !bytes.windows(13).any(|w| w == b"\"tool_search\"") {
+        return bytes.to_vec();
+    }
+    let mut out = vec![];
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let body = line.trim_ascii_end();
+        let ending = &line[body.len()..];
+        let restored = body
+            .strip_prefix(b"data:")
+            .and_then(|data| serde_json::from_slice::<Value>(data).ok())
+            .and_then(|mut event| restore_search_calls(&mut event).then_some(event));
+        match restored {
+            Some(event) => {
+                out.extend_from_slice(b"data: ");
+                out.extend_from_slice(event.to_string().as_bytes());
+                out.extend_from_slice(ending);
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    out
+}
+
 pub(super) fn responses_chat(body: &Value) -> Result<(Value, ToolContext)> {
     responses_chat_inner(body, false)
 }
 pub(super) fn responses_chat_history(body: &Value) -> Result<(Value, ToolContext)> {
     responses_chat_inner(body, true)
 }
+
+/// Replay only complete exchanges as protocol tool messages. Keep damaged
+/// calls and stray results as visible history, without making up executions.
+pub(super) fn repair_tool_history(messages: &mut Vec<Value>) {
+    let mut source = std::mem::take(messages);
+    let mut results = BTreeMap::<String, Vec<usize>>::new();
+    for (index, message) in source.iter().enumerate() {
+        if message["role"] == "tool" {
+            results
+                .entry(text(message, "tool_call_id").into())
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for index in 0..source.len() {
+        let mut message = source[index].take();
+        match text(&message, "role") {
+            "tool" => {
+                messages.push(json!({"role":"user","content":format!(
+                    "Historical tool result for {}:\n{}", text(&message,"tool_call_id"), string(&message["content"])
+                )}));
+            }
+            "assistant" => {
+                let mut complete = vec![];
+                let mut follow = vec![];
+                let mut interrupted = vec![];
+                if let Some(calls) = message.as_object_mut().and_then(|m| m.remove("tool_calls")) {
+                    for call in items(&calls) {
+                        let id = text(&call, "id");
+                        let result = results
+                            .get(id)
+                            .and_then(|indices| indices.iter().find(|&&i| i > index));
+                        if let Some(&result) = result.filter(|_| {
+                            !id.is_empty()
+                                && !text(&call["function"], "name").is_empty()
+                                && serde_json::from_str::<Value>(text(
+                                    &call["function"],
+                                    "arguments",
+                                ))
+                                .is_ok_and(|args| args.is_object())
+                                && seen.insert(id.to_owned())
+                        }) {
+                            complete.push(call);
+                            follow.push(result);
+                        } else {
+                            interrupted.push(format!(
+                                "Historical tool call without a complete exchange: {call}"
+                            ));
+                        }
+                    }
+                }
+                let visible = message["content"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || message["content"].as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|p| p["type"] != "text" || !text(p, "text").trim().is_empty())
+                    });
+                if !complete.is_empty() {
+                    message["tool_calls"] = json!(complete);
+                    messages.push(message);
+                    follow.sort_unstable();
+                    messages.extend(follow.into_iter().map(|i| source[i].take()));
+                } else if visible {
+                    messages.push(message);
+                }
+                if !interrupted.is_empty() {
+                    messages.push(json!({"role":"assistant","content":interrupted.join("\n")}));
+                }
+            }
+            "" if message.is_null() => {}
+            _ => messages.push(message),
+        }
+    }
+}
+
+pub(super) fn prepare_chat_request(body: &mut Value) {
+    if let Some(messages) = body["messages"].as_array_mut() {
+        repair_tool_history(messages);
+        for message in messages {
+            for part in message
+                .get_mut("content")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if part["type"] == "image_url" && part["image_url"]["detail"] == "original" {
+                    part["image_url"]["detail"] = json!("auto");
+                }
+            }
+        }
+    }
+    for tool in body
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let parameters = &mut tool["function"]["parameters"];
+        *parameters = plain_tool_schema(parameters.take());
+    }
+}
+
+/// Codex Desktop can inject user context in an output carrier with no call ID.
+/// Standard Responses endpoints require an ID on actual tool results.
+pub(super) fn restore_unpaired_responses_context(body: &mut Value) {
+    for item in body
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if !matches!(
+            text(item, "type"),
+            "function_call_output" | "custom_tool_call_output"
+        ) || !text(item, "call_id").is_empty()
+        {
+            continue;
+        }
+        let mut content = item["output"].take();
+        if let Some(parts) = content.as_array_mut() {
+            for part in parts {
+                if matches!(text(part, "type"), "text" | "output_text") {
+                    part["type"] = json!("input_text");
+                }
+            }
+        } else if !content.is_string() {
+            content = json!(content.to_string());
+        }
+        *item = json!({"type":"message","role":"user","content":content});
+    }
+}
+
 fn responses_chat_inner(body: &Value, history_ids: bool) -> Result<(Value, ToolContext)> {
     let context = ToolContext::from_body(body)?;
     let mut messages = vec![];
@@ -393,6 +837,8 @@ fn responses_chat_inner(body: &Value, history_ids: bool) -> Result<(Value, ToolC
                             "input_image" => images.push(
                                 json!({"type":"image_url","image_url":{"url":part["image_url"],"detail":part.get("detail").cloned().unwrap_or(json!("auto"))}}),
                             ),
+                            // Official encrypted MCP output is unreadable elsewhere.
+                            "encrypted_content" => {}
                             _ => {
                                 return Err(
                                     "工具结果包含当前协议无法转换的内容，原输入已保留".into()
@@ -446,12 +892,18 @@ fn responses_chat_inner(body: &Value, history_ids: bool) -> Result<(Value, ToolC
                         match text(&p,"type") {
                         "input_text"|"output_text"|"text"=>content.push(json!({"type":"text","text":p["text"]})),
                         "input_image"=>content.push(json!({"type":"image_url","image_url":{"url":p["image_url"],"detail":p.get("detail").cloned().unwrap_or(json!("auto"))}})),
+                        // Codex agent messages may carry an official encrypted
+                        // payload. Other providers cannot read it; keep the text.
+                        "encrypted_content"=>{},
                         "input_file"=>return Err("所选 Chat 协议尚未支持文件输入，未删除原输入".into()),
                         _=>return Err(format!("当前转换尚未支持 {} 内容，原输入已保留",text(&p,"type"))),
                     }
                     }
                     json!(content)
                 };
+                if content.as_array().is_some_and(|parts| parts.is_empty()) {
+                    continue;
+                }
                 messages.push(json!({"role":role,"content":content}));
                 if history_ids && role == "assistant" && !text(&item, "id").is_empty() {
                     messages.last_mut().unwrap()["_xwx_item_id"] = item["id"].clone();
@@ -614,6 +1066,107 @@ pub(super) fn messages_responses(body: &Value) -> Result<Value> {
     Ok(out)
 }
 
+// Strict Chat and Messages endpoints reject composed tool schemas at the root. Project the branches to
+// a flat object without changing the tool name or its argument wire format.
+fn plain_tool_schema(mut schema: Value) -> Value {
+    for (key, alternative) in [("allOf", false), ("anyOf", true), ("oneOf", true)] {
+        let Some(branches) = schema.as_object_mut().and_then(|s| s.remove(key)) else {
+            continue;
+        };
+        schema["type"] = json!("object");
+        let branches: Vec<_> = branches
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|branch| {
+                branch.is_object()
+                    && branch["type"].as_str().is_none_or(|kind| kind == "object")
+                    && branch["type"]
+                        .as_array()
+                        .is_none_or(|types| types.contains(&json!("object")))
+            })
+            .map(|branch| plain_tool_schema(branch.clone()))
+            .collect();
+        let mut fields = BTreeMap::<String, Vec<Value>>::new();
+        let mut required = vec![];
+        let mut choices = vec![];
+        for (index, branch) in branches.iter().enumerate() {
+            let mut allowed = vec![];
+            if let Some(properties) = branch["properties"].as_object() {
+                for (name, property) in properties {
+                    allowed.push(name.as_str());
+                    let variants = fields.entry(name.clone()).or_default();
+                    if !variants.contains(property) {
+                        variants.push(property.clone());
+                    }
+                }
+            }
+            let names = branch["required"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if alternative && index > 0 {
+                required.retain(|name| names.contains(name));
+            } else {
+                required.extend(
+                    names
+                        .iter()
+                        .filter(|name| !required.contains(name))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+            }
+            if alternative {
+                choices.push(format!(
+                    "fields [{}], required {}",
+                    allowed.join(", "),
+                    json!(names)
+                ));
+            }
+        }
+        if !fields.is_empty() {
+            if !schema["properties"].is_object() {
+                schema["properties"] = json!({});
+            }
+            for (name, mut variants) in fields {
+                let constraint = if variants.len() == 1 {
+                    variants.pop().unwrap()
+                } else {
+                    json!({ if alternative { "anyOf" } else { "allOf" }: variants })
+                };
+                let existing = &mut schema["properties"][name];
+                if existing.is_null() {
+                    *existing = constraint;
+                } else if *existing != constraint {
+                    *existing = json!({"allOf": [existing, constraint]});
+                }
+            }
+        }
+        if !required.is_empty() {
+            let existing = schema["required"].as_array().cloned().unwrap_or_default();
+            required.retain(|name| !existing.contains(name));
+            schema["required"] = json!([existing, required].concat());
+        }
+        if alternative && choices.len() > 1 {
+            let description = text(&schema, "description");
+            schema["description"] = json!(format!(
+                "{description}\nChoose an argument shape ({key}): {}.",
+                choices.join("; ")
+            ));
+        }
+        if alternative
+            && schema.get("additionalProperties").is_none()
+            && !branches.is_empty()
+            && branches
+                .iter()
+                .all(|branch| branch["additionalProperties"] == false)
+        {
+            schema["additionalProperties"] = json!(false);
+        }
+    }
+    schema
+}
+
 pub(super) fn responses_messages(
     body: &Value,
     model_output_limit: Option<u64>,
@@ -659,7 +1212,10 @@ pub(super) fn responses_messages(
     if search_choice {
         portable.as_object_mut().unwrap().remove("tool_choice");
     }
-    let (chat, context) = responses_chat(&portable)?;
+    let (mut chat, context) = responses_chat(&portable)?;
+    if let Some(messages) = chat["messages"].as_array_mut() {
+        repair_tool_history(messages);
+    }
     let mut messages = vec![];
     let mut system = vec![];
     for message in items(&chat["messages"]) {
@@ -727,7 +1283,18 @@ pub(super) fn responses_messages(
     if !system.is_empty() {
         out["system"] = json!(system.join("\n\n"));
     }
-    let mut tools:Vec<_>=context.tools.iter().map(|t|json!({"name":t["function"]["name"],"description":t["function"]["description"],"input_schema":t["function"]["parameters"]})).collect();
+    let mut tools: Vec<_> = context
+        .tools
+        .iter()
+        .map(|t| {
+            let function = &t["function"];
+            json!({
+                "name": function["name"],
+                "description": function["description"],
+                "input_schema": plain_tool_schema(function["parameters"].clone())
+            })
+        })
+        .collect();
     tools.extend(searches);
     if !tools.is_empty() {
         out["tools"] = json!(tools);
@@ -818,6 +1385,16 @@ pub(super) fn chat_response(value: &Value, context: &ToolContext) -> Value {
     let usage = converted_response_usage(value, "chat-completions");
     let incomplete = value["choices"][0]["finish_reason"] == "length";
     json!({"id":format!("resp_{}",text(value,"id")),"object":"response","created_at":(millis()/1000)as u64,"status":if incomplete{"incomplete"}else{"completed"},"model":value["model"],"output":output,"usage":usage,"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null}})
+}
+
+pub(super) fn finish_converted_item(item: &mut Value, wire: &str) {
+    if matches!(wire, "chat-completions" | "anthropic-messages")
+        && matches!(text(item, "type"), "reasoning" | "message")
+    {
+        if let Some(id) = item["id"].as_str().filter(|id| id.contains('_')) {
+            item["id"] = json!(format!("local-{}", id.replace('_', "-")));
+        }
+    }
 }
 
 fn converted_response_usage(value: &Value, wire: &str) -> Value {
@@ -1075,6 +1652,28 @@ pub(super) fn is_sse_body(raw: &[u8]) -> bool {
         .unwrap_or(raw.len());
     raw[at..].starts_with(b"data:") || raw[at..].starts_with(b"event:")
 }
+fn restore_tool_identity(item: &mut Value, earlier: &Value) -> Result<()> {
+    if !matches!(text(earlier, "type"), "function_call" | "custom_tool_call") {
+        return Ok(());
+    }
+    if item["type"] != earlier["type"] {
+        return Err("Responses 工具块的开始与结束事件类型不一致".into());
+    }
+    for key in ["id", "call_id", "name", "namespace"] {
+        let previous = text(earlier, key);
+        if previous.is_empty() {
+            continue;
+        }
+        let final_value = text(item, key);
+        if final_value.is_empty() {
+            item[key] = earlier[key].clone();
+        } else if final_value != previous {
+            return Err("Responses 工具块的开始与结束事件标识不一致".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> {
     if wire == "gemini" {
         let mut stream = super::gemini_outbound::Stream::default();
@@ -1103,7 +1702,9 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
     let mut parsed = false;
     let mut ended = false;
     let mut response_items: BTreeMap<usize, Value> = BTreeMap::new();
-    let mut pending_items = std::collections::BTreeSet::new();
+    let mut started_tools = BTreeMap::new();
+    let mut pending_items = BTreeSet::new();
+    let mut pending_tool_blocks = BTreeSet::new();
     for block in raw.replace("\r\n", "\n").split("\n\n") {
         let data = block
             .lines()
@@ -1118,7 +1719,16 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
         if wire == "responses" {
             if v["type"] == "response.output_item.added" {
                 if let Some(index) = v["output_index"].as_u64() {
-                    pending_items.insert(index as usize);
+                    let index = index as usize;
+                    pending_items.insert(index);
+                    if matches!(
+                        text(&v["item"], "type"),
+                        "function_call" | "custom_tool_call"
+                    ) {
+                        started_tools
+                            .entry(index)
+                            .or_insert_with(|| v["item"].clone());
+                    }
                 }
             }
             if v["type"] == "response.output_item.done" {
@@ -1128,7 +1738,11 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
                 if index > 4096 || !v["item"].is_object() {
                     return Err("无效 Responses output item".into());
                 }
-                response_items.insert(index, v["item"].clone());
+                let mut item = v["item"].clone();
+                if let Some(start) = started_tools.get(&index) {
+                    restore_tool_identity(&mut item, start)?;
+                }
+                response_items.insert(index, item);
                 pending_items.remove(&index);
             }
             if ["response.completed", "response.incomplete"].contains(&text(&v, "type")) {
@@ -1145,6 +1759,16 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
                         return Err("Responses output item 顺序不完整".into());
                     }
                     response["output"] = json!(response_items.into_values().collect::<Vec<_>>());
+                } else if let Some(items) = response.get_mut("output").and_then(Value::as_array_mut)
+                {
+                    for (index, item) in items.iter_mut().enumerate() {
+                        if let Some(earlier) = response_items
+                            .get(&index)
+                            .or_else(|| started_tools.get(&index))
+                        {
+                            restore_tool_identity(item, earlier)?;
+                        }
+                    }
                 }
                 return Ok(response);
             }
@@ -1190,10 +1814,14 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
                     usage = result["usage"].clone();
                 }
                 "content_block_start" => {
-                    blocks.insert(
-                        v["index"].as_u64().unwrap_or(0) as usize,
-                        v["content_block"].clone(),
-                    );
+                    let index = v["index"].as_u64().unwrap_or(0) as usize;
+                    if v["content_block"]["type"] == "tool_use" {
+                        pending_tool_blocks.insert(index);
+                    }
+                    blocks.insert(index, v["content_block"].clone());
+                }
+                "content_block_stop" => {
+                    pending_tool_blocks.remove(&(v["index"].as_u64().unwrap_or(0) as usize));
                 }
                 "content_block_delta" => {
                     let current = blocks
@@ -1265,6 +1893,9 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
         if !ended || finish.is_null() {
             return Err("上游 Messages 流未完成，未将残缺回复标记为成功".into());
         }
+        if !pending_tool_blocks.is_empty() {
+            return Err("上游 Messages 工具块未结束".into());
+        }
         let mut values = vec![];
         for mut block in blocks.into_values() {
             if let Some(raw) = block.get("partial_json").and_then(Value::as_str) {
@@ -1304,7 +1935,8 @@ pub(super) fn validate_response(value: &Value, wire: &str) -> Result<()> {
             return Err("上游回复未完成".into());
         }
         for call in items(&choice["message"]["tool_calls"]) {
-            if text(&call, "id").is_empty()
+            if choice["finish_reason"] == "length"
+                || text(&call, "id").is_empty()
                 || text(&call["function"], "name").is_empty()
                 || !serde_json::from_str::<Value>(text(&call["function"], "arguments"))
                     .is_ok_and(|v| v.is_object())
@@ -1318,7 +1950,8 @@ pub(super) fn validate_response(value: &Value, wire: &str) -> Result<()> {
         }
         for part in items(&value["content"]) {
             if part["type"] == "tool_use"
-                && (text(&part, "id").is_empty()
+                && (value["stop_reason"] == "max_tokens"
+                    || text(&part, "id").is_empty()
                     || text(&part, "name").is_empty()
                     || !part["input"].is_object())
             {
@@ -1327,11 +1960,25 @@ pub(super) fn validate_response(value: &Value, wire: &str) -> Result<()> {
         }
     } else {
         for item in items(&value["output"]) {
-            if item["type"] == "function_call"
-                && !serde_json::from_str::<Value>(text(&item, "arguments"))
-                    .is_ok_and(|v| v.is_object())
+            let kind = text(&item, "type");
+            if value["status"] == "incomplete"
+                && matches!(
+                    kind,
+                    "function_call" | "custom_tool_call" | "tool_search_call"
+                )
             {
-                return Err("工具参数 JSON 不完整".into());
+                return Err("上游 Responses 工具调用未完整返回".into());
+            }
+            if matches!(kind, "function_call" | "custom_tool_call") {
+                if text(&item, "name").is_empty() || text(&item, "call_id").is_empty() {
+                    return Err("上游 Responses 工具调用缺少名称或调用标识".into());
+                }
+                if kind == "function_call"
+                    && !serde_json::from_str::<Value>(text(&item, "arguments"))
+                        .is_ok_and(|v| v.is_object())
+                {
+                    return Err("工具参数 JSON 不完整".into());
+                }
             }
         }
     }
@@ -1341,6 +1988,98 @@ pub(super) fn validate_response(value: &Value, wire: &str) -> Result<()> {
 #[cfg(test)]
 mod usage_tests {
     use super::*;
+
+    #[test]
+    fn converted_reasoning_retains_summary_without_a_remote_reference() {
+        let upstream = json!({"id":"chat-1","model":"test","choices":[{"message":{"reasoning_content":"visible summary","content":"answer"},"finish_reason":"stop"}]});
+        let mut response = chat_response(&upstream, &ToolContext::default());
+        for item in response["output"].as_array_mut().unwrap() {
+            assert!(item["id"].is_string());
+            finish_converted_item(item, "chat-completions");
+            assert!(!text(item, "id").contains('_'));
+        }
+        let thought = &response["output"][0];
+        assert_eq!(thought["summary"][0]["text"], "visible summary");
+        assert!(text(thought, "id").starts_with("local-"));
+        assert_eq!(response["output"][1]["content"][0]["text"], "answer");
+    }
+    #[test]
+    fn responses_search_goes_as_a_function_and_loads_only_found_tools() {
+        let search = json!({"type":"tool_search","execution":"client","description":"Find tools","parameters":{"type":"object","properties":{"query":{"type":"string"}}}});
+        let mut tools = vec![
+            search,
+            json!({"type":"function","name":"exec_command","parameters":{"type":"object"}}),
+        ];
+        for index in 0..570 {
+            tools.push(json!({"type":"namespace","name":format!("mcp_{index}"),"tools":[{"type":"function","name":"run","defer_loading":true}]}));
+        }
+        let found = |id: &str, name: &str| {
+            [
+                json!({"type":"tool_search_call","call_id":id,"execution":"client","arguments":{"query":"calendar"}}),
+                json!({"type":"tool_search_output","call_id":id,"execution":"client","tools":[{"type":"namespace","name":"calendar","tools":[{"type":"function","name":name,"defer_loading":true}]}]}),
+            ]
+        };
+        let mut input = vec![json!({"role":"user","content":"calendar"})];
+        input.extend(found("s1", "create_event"));
+        input.extend(found("s2", "list_events"));
+        let mut body = json!({"model":"fixture","tools":tools,"input":input});
+        assert!(search_as_function(&mut body));
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["name"], "tool_search");
+        assert_eq!(tools[2]["name"], "calendar");
+        assert_eq!(tools[2]["tools"].as_array().unwrap().len(), 2);
+        assert!(!body.to_string().contains("defer_loading"));
+        assert_eq!(body["input"][1]["type"], "function_call");
+        assert_eq!(body["input"][1]["arguments"], "{\"query\":\"calendar\"}");
+        assert_eq!(body["input"][2]["type"], "function_call_output");
+        assert!(text(&body["input"][2], "output").contains("create_event"));
+
+        // A compaction keeps the search history readable without loading tools.
+        let mut compacted =
+            json!({"model":"fixture","tools":[],"input":found("s1", "create_event")});
+        assert!(!search_as_function(&mut compacted));
+        assert_eq!(compacted["tools"], json!([]));
+        assert_eq!(compacted["input"][0]["type"], "function_call");
+        assert_eq!(compacted["input"][1]["type"], "function_call_output");
+
+        let mut plain =
+            json!({"model":"fixture","tools":[{"type":"function","name":"a"}],"input":"hi"});
+        let before = plain.clone();
+        assert!(!search_as_function(&mut plain));
+        assert_eq!(plain, before);
+    }
+    #[test]
+    fn restored_search_calls_survive_split_sse_and_json() {
+        let call = json!({"type":"function_call","id":"fc_1","call_id":"s1","name":"tool_search","arguments":"{\"query\":\"mail\"}"});
+        let text_delta = json!({"type":"response.output_text.delta","delta":"\"tool_search\" <b>"});
+        let done = json!({"type":"response.output_item.done","output_index":0,"item":call});
+        let completed = json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[call]}});
+        let raw = format!("event: response.output_item.done\ndata: {done}\n\ndata: {text_delta}\n\ndata: {completed}\n\n");
+        for cut in 1..raw.len() {
+            let mut tidy = SearchTidy::new(true);
+            let mut out = tidy.write(&raw.as_bytes()[..cut]);
+            out.extend(tidy.write(&raw.as_bytes()[cut..]));
+            out.extend(tidy.finish());
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("event: response.output_item.done\n"));
+            assert!(!out.contains("\"function_call\""), "{out}");
+            assert_eq!(out.matches("\"tool_search_call\"").count(), 2);
+            assert!(out.contains(&text_delta.to_string()));
+        }
+        let mut tidy = SearchTidy::new(false);
+        let whole = json!({"id":"r","object":"response","status":"completed","output":[call]});
+        assert!(tidy.write(whole.to_string().as_bytes()).is_empty());
+        let restored: Value = serde_json::from_slice(&tidy.finish()).unwrap();
+        let item = &restored["output"][0];
+        assert_eq!(item["type"], "tool_search_call");
+        assert_eq!(item["execution"], "client");
+        assert_eq!(item["arguments"]["query"], "mail");
+        assert!(item.get("name").is_none());
+        let mut namespaced = json!({"item":{"type":"function_call","namespace":"plugin","name":"tool_search","arguments":"{}"}});
+        assert!(!restore_search_calls(&mut namespaced));
+    }
     #[test]
     fn custom_item_ids_match_the_responses_schema() {
         let (_, context) =
@@ -1598,6 +2337,29 @@ mod usage_tests {
         let kinds: Vec<_> = results.iter().map(|p| text(p, "type").to_owned()).collect();
         assert_eq!(&kinds[..3], ["tool_result", "tool_result", "tool_result"]);
         assert_eq!(results.iter().filter(|p| p["type"] == "image").count(), 3);
+    }
+
+    #[test]
+    fn opaque_agent_message_content_is_dropped_for_other_providers() {
+        let body = json!({"model":"claude-opus-5-5","input":[
+            {"role":"user","content":"start"},
+            {"type":"agent_message","author":"/root/gateway","recipient":"/root","content":[
+                {"type":"input_text","text":"Message from gateway"},
+                {"type":"encrypted_content","encrypted_content":"official-only"}
+            ]}
+        ]});
+        let mut body = body;
+        body["input"].as_array_mut().unwrap().extend([
+            json!({"type":"function_call","call_id":"m1","name":"mcp","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"m1","output":[
+                {"type":"input_text","text":"tool text"},
+                {"type":"encrypted_content","encrypted_content":"mcp-secret"}
+            ]}),
+        ]);
+        let (messages, _) = responses_messages(&body, None).unwrap();
+        let raw = messages.to_string();
+        assert!(!raw.contains("official-only") && !raw.contains("mcp-secret"));
+        assert!(raw.contains("Message from gateway") && raw.contains("tool text"));
     }
 
     #[test]

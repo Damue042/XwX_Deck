@@ -66,6 +66,7 @@
 | --- | --- | --- |
 | [catalog-contract-edges-test.mjs](../tools/native/catalog-contract-edges-test.mjs) | 后端默认入口 | CO05、MO01、MO02、MO03、MO05、MO06 |
 | [catalog-contract-test.mjs](../tools/native/catalog-contract-test.mjs) | 后端默认入口 | MO01 |
+| [claude-safeguards-test.mjs](../tools/native/claude-safeguards-test.mjs) | 后端默认入口 | MO03 |
 | [client-models-renderer-test.mjs](../tools/native/client-models-renderer-test.mjs) | 后端默认入口 | MO04、CL01、CL03、CL04、CL05、CL07、CL08 |
 | [codex-client-compatibility-test.mjs](../tools/native/codex-client-compatibility-test.mjs) | 后端默认入口 | TR05、MO01、CL01、CL02 |
 | [codex-models-renderer-test.mjs](../tools/native/codex-models-renderer-test.mjs) | 后端默认入口 | MO04、CL01、CL03、CL04、CL05、CL07、CL08 |

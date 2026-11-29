@@ -1,6 +1,8 @@
 use super::*;
 #[path = "codex_checkpoint.rs"]
 mod codex_checkpoint;
+#[path = "direct_history.rs"]
+mod direct_history;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 static CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn items(v: &Value) -> Vec<Value> {
@@ -337,7 +339,13 @@ fn expand_with_recovery(
         if !seal.is_empty() {
             let hash = storage::digest(seal.as_bytes());
             let entry = &ledger["seals"][&hash];
-            let native_foreign = if entry.is_null() {
+            // A unified thread label or its last successful turn cannot prove
+            // where an older reasoning seal was issued. Keep the visible text.
+            let unverified_reasoning = entry.is_null()
+                && item["type"] == "reasoning"
+                && !provider.official
+                && !provider.oauth;
+            let native_foreign = if entry.is_null() && !unverified_reasoning {
                 if native_provenance.is_none() {
                     native_provenance = Some(codex_checkpoint::read_thread(
                         codex_home, session, seal, false,
@@ -362,7 +370,8 @@ fn expand_with_recovery(
             } else {
                 false
             };
-            let foreign = native_foreign
+            let foreign = unverified_reasoning
+                || native_foreign
                 || entry["owner"].as_str().is_some_and(|o| o != origin)
                 || (entry.is_null() && ledger["owner"].as_str().is_some_and(|o| o != origin));
             if foreign {
@@ -423,12 +432,31 @@ fn expand_with_recovery(
             if let Some(object) = item.as_object_mut() {
                 object.remove("internal_chat_message_metadata_passthrough");
             }
+            public_item(item);
         }
+        input.retain(|item| {
+            item["type"] != "message" || item["content"].as_array().is_none_or(|a| !a.is_empty())
+        });
     }
     if input != before_input {
         body["input"] = json!(input);
     }
     Ok((body, recovered_prefix))
+}
+
+// Codex multi-agent messages and encrypted MCP results carry official-only
+// `encrypted_content` parts. Other providers cannot read them, and strict
+// Responses peers reject the `agent_message` item type. Keep visible text.
+fn public_item(item: &mut Value) {
+    for key in ["content", "output"] {
+        if let Some(parts) = item.get_mut(key).and_then(Value::as_array_mut) {
+            parts.retain(|part| part["type"] != "encrypted_content");
+        }
+    }
+    if item["type"] == "agent_message" {
+        let content = item["content"].take();
+        *item = json!({"type":"message","role":"user","content":content});
+    }
 }
 
 pub(super) async fn prepare(
@@ -483,6 +511,17 @@ pub(super) fn save(
     body: &Value,
     response: &Value,
     client_model: &str,
+) -> Result<()> {
+    save_stream(root, provider, session, body, response, client_model, &[])
+}
+pub(super) fn save_stream(
+    root: &Path,
+    provider: &Provider,
+    session: &str,
+    body: &Value,
+    response: &Value,
+    client_model: &str,
+    raw: &[u8],
 ) -> Result<()> {
     let id = text(response, "id");
     if id.is_empty()
@@ -562,12 +601,51 @@ pub(super) fn save(
         if seal.is_empty() {
             continue;
         }
-        ledger["seals"][storage::digest(seal.as_bytes())] = json!({"owner":origin,"source":name});
+        if matches!(text(&item, "type"), "compaction" | "compaction_summary")
+            && seal.starts_with("xwxc1:")
+        {
+            ledger["directCheckpointsExpanded"] = json!(false);
+        }
+        ledger["seals"][storage::digest(seal.as_bytes())] = json!({"owner":origin,"source":name,"official":provider.official || provider.oauth,"kind":item["type"]});
+    }
+    // Codex persists output_item.done. A native provider may re-encrypt the
+    // same item in response.completed, producing a second valid ciphertext.
+    if let Ok(events) = std::str::from_utf8(raw) {
+        for block in events.replace("\r\n", "\n").split("\n\n") {
+            if !block.contains("response.output_item.done") || !block.contains("encrypted_content")
+            {
+                continue;
+            }
+            let data = block
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let Ok(event) = serde_json::from_str::<Value>(&data) else {
+                continue;
+            };
+            let item = &event["item"];
+            let seal = text(item, "encrypted_content");
+            if event["type"] == "response.output_item.done"
+                && item["type"] == "reasoning"
+                && !seal.is_empty()
+            {
+                ledger["seals"][storage::digest(seal.as_bytes())] = json!({"owner":origin,"source":name,"official":provider.official || provider.oauth,"kind":"reasoning"});
+            }
+        }
     }
     if ledger["seals"].as_object().is_some_and(|s| s.len() > 2048)
         || ledger["items"].as_object().is_some_and(|s| s.len() > 8192)
     {
         return Err("会话不透明状态记录超过上限，已保留历史".into());
+    }
+    if let Some(thread) = direct_history::thread_id(session) {
+        if ledger["seals"]
+            .as_object()
+            .is_some_and(|seals| !seals.is_empty())
+        {
+            ledger["pendingDirectThread"] = json!(thread);
+        }
     }
     write(&dir.join("owners.json"), &ledger.to_string())?;
     let mut entries = vec![];
@@ -620,6 +698,36 @@ pub(super) fn save(
 mod tests {
     use super::*;
     #[test]
+    fn completed_and_streamed_copies_of_reasoning_keep_their_issuer() {
+        let root = tempfile::tempdir().unwrap();
+        let thread = "01234567-1111-2222-3333-123456789abc";
+        let provider = Provider {
+            id: "api".into(),
+            ..Default::default()
+        };
+        let done = json!({"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_a","encrypted_content":"stream"}});
+        let response = json!({"id":"resp_a","status":"completed","output":[{"type":"reasoning","id":"rs_a","encrypted_content":"terminal","summary":[]}]});
+        save_stream(
+            root.path(),
+            &provider,
+            thread,
+            &json!({"input":[]}),
+            &response,
+            "",
+            format!("data: {done}\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        let ledger = load(&directory(root.path(), &provider, thread).join("owners.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ledger["pendingDirectThread"], thread);
+        for bytes in ["stream", "terminal"] {
+            let seal = &ledger["seals"][storage::digest(bytes.as_bytes())];
+            assert_eq!(seal["owner"], owner(&provider));
+            assert_eq!(seal["official"], false);
+        }
+    }
+    #[test]
     fn private_client_metadata_is_not_sent_to_public_api_peers() {
         let original = json!({"input":[{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"keep"}],"internal_chat_message_metadata_passthrough":{"content_item_metadata":{}}}]});
         let root = std::env::temp_dir().join(format!(
@@ -654,6 +762,48 @@ mod tests {
                 .0,
             original
         );
+    }
+    #[test]
+    fn third_party_responses_drop_official_agent_message_payload() {
+        let root = std::env::temp_dir().join(format!("xwx-agent-message-{}", std::process::id()));
+        let original = json!({"input":[
+            {"type":"agent_message","author":"/root/gateway","content":[
+                {"type":"input_text","text":"visible"},
+                {"type":"encrypted_content","encrypted_content":"official-only"}
+            ]},
+            {"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"only"}]},
+            {"type":"function_call_output","call_id":"c1","output":[
+                {"type":"input_text","text":"tool text"},
+                {"type":"encrypted_content","encrypted_content":"mcp-secret"}
+            ]}
+        ]});
+        let (public, _) = expand_with_recovery(
+            &root,
+            &root,
+            &Provider::default(),
+            "fixture",
+            &original,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            public["input"],
+            json!([
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"visible"}]},
+                {"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"tool text"}]}
+            ])
+        );
+        let official = Provider {
+            official: true,
+            ..Provider::default()
+        };
+        assert_eq!(
+            expand_with_recovery(&root, &root, &official, "fixture", &original, false)
+                .unwrap()
+                .0,
+            original
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
     #[test]
     fn request_triggers_are_not_portable_history_but_remain_in_current_requests() {

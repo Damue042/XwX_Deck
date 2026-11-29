@@ -61,6 +61,11 @@ pub(super) const CLAUDE_KEYS: &[&str] = &[
     "ANTHROPIC_DEFAULT_FABLE_MODEL",
     "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
     "ANTHROPIC_SMALL_FAST_MODEL",
+];
+
+// Historical ledgers may contain these user policies. Never restore or clear
+// them: absence can also be a newer deliberate user edit.
+pub(super) const CLAUDE_RETIRED_KEYS: &[&str] = &[
     "CLAUDE_CODE_SUBAGENT_MODEL",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
 ];
@@ -529,9 +534,7 @@ impl Pilot {
             .get("model_provider")
             .and_then(Item::as_str)
             .unwrap_or("openai");
-        if id == "openai"
-            || (id == "xwx_deck" && self.settings.codex_enhancements["unifySessionHistory"] == true)
-        {
+        if uses_official_codex_route(&config, id) {
             return self.official_codex();
         }
         let table = config
@@ -583,7 +586,8 @@ impl Pilot {
                 .and_then(Item::as_str)
                 .unwrap_or("")
                 .into(),
-            // The CLI supplies its existing auth header; never borrow an official account.
+            bearer_token: gateway_forwarding::configured_api_token(table).unwrap_or_default(),
+            // Keep client authentication commands and header-based configurations working.
             official: true,
             ..Provider::default()
         }))
@@ -605,10 +609,7 @@ impl Pilot {
             .get("model_provider")
             .and_then(Item::as_str)
             .unwrap_or("openai");
-        if active != "openai"
-            && !(active == "xwx_deck"
-                && self.settings.codex_enhancements["unifySessionHistory"] == true)
-        {
+        if !uses_official_codex_route(&config, active) {
             return Err("外部 Codex 连接已保留，请在设置中明确选择服务后接管".into());
         }
         let auth = read(&self.codex_home().join("auth.json"))?
@@ -628,8 +629,7 @@ impl Pilot {
                     .and_then(Item::as_str)
                     .is_some_and(|v| !v.is_empty())
             })
-            && !(active == "xwx_deck"
-                && self.settings.codex_enhancements["unifySessionHistory"] == true)
+            && active != "xwx_deck"
         {
             return Ok(None);
         }
@@ -912,6 +912,7 @@ impl Pilot {
             self.backup_client_repair("claude-directory", &current)?;
             write_checked(&path, &current, &restored)
         })?;
+        self.backup_client_repair("claude-direct-released", &source)?;
         fs::remove_file(journal).map_err(err)
     }
     fn write_claude_direct_at(&self, path: &Path, _takeover: bool) -> Result<()> {
@@ -978,6 +979,7 @@ impl Pilot {
                 &expected,
                 &serde_json::to_string_pretty(&current).map_err(err)?,
             )?;
+            self.backup_client_repair("claude-direct-released", &ledger.to_string())?;
             fs::remove_file(journal).map_err(err)?;
         } else {
             if let Some(env) = current.get_mut("env").and_then(Value::as_object_mut) {

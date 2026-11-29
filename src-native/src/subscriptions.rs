@@ -221,6 +221,9 @@ impl Accounts {
             .iter()
             .any(|account| account.id == id)
     }
+    pub(super) async fn has_official_registration(&self, id: &str) -> bool {
+        self.official.has_registration(id).await
+    }
     pub(super) async fn has_api_authorization(&self, id: &str) -> bool {
         if id.starts_with("chatgpt-api-import-") {
             // An unreadable source is unknown, not proof of a missing login.

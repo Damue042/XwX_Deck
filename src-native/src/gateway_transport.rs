@@ -100,7 +100,7 @@ pub(super) async fn forward(route: Route, request: Request, endpoint: String) ->
     let mut cancel = route.cancel.clone();
     tokio::select! {
         biased;
-        _ = cancelled(&mut cancel) => protocol_error(503, "forwarding", "Gateway 已停止，请恢复直连后重试"),
+        _ = cancelled(&mut cancel) => protocol_error(503, "forwarding", &client_messages::trace_stopped(&client_messages::language(&route.store))),
         result = send => match result {
             Ok(upstream) => response(upstream, cancel, route.diagnostics, endpoint, started, request_headers),
             Err(error) => {
@@ -174,7 +174,7 @@ async fn websocket(route: Route, request: Request, endpoint: String) -> Response
         .send();
     let upstream = tokio::select! {
         biased;
-        _ = cancelled(&mut cancel) => return protocol_error(503,"forwarding","Gateway 已停止"),
+        _ = cancelled(&mut cancel) => return protocol_error(503,"forwarding",&client_messages::trace_stopped(&client_messages::language(&route.store))),
         result = send => match result { Ok(r) => r, Err(error) => { route.diagnostics.forwarding_transport(&error, &endpoint, started, "websocket-handshake", handshake.headers()); return protocol_error(502,"forwarding","WebSocket 上游连接失败"); } }
     };
     if upstream.status() != StatusCode::SWITCHING_PROTOCOLS {
@@ -201,7 +201,7 @@ async fn websocket(route: Route, request: Request, endpoint: String) -> Response
         return protocol_error(502, "forwarding", "无效 WebSocket 上游握手");
     }
     let upgraded = tokio::select! {
-        _ = cancelled(&mut cancel) => return protocol_error(503,"forwarding","Gateway 已停止"),
+        _ = cancelled(&mut cancel) => return protocol_error(503,"forwarding",&client_messages::trace_stopped(&client_messages::language(&route.store))),
         result = upstream.upgrade() => match result { Ok(u) => u, Err(_) => return protocol_error(502,"forwarding","WebSocket 升级失败") }
     };
     let mut upstream = tokio_tungstenite::WebSocketStream::from_raw_socket(

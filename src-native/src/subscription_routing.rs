@@ -86,6 +86,11 @@ impl Drop for Lease {
     }
 }
 impl Pool {
+    pub fn fixed(&self, service: &str) -> bool {
+        self.policies
+            .lock()
+            .is_ok_and(|policies| policies.get(service).is_some_and(|p| p.strategy == "fixed"))
+    }
     pub fn open(root: &Path) -> Result<Self> {
         let path = root.join("subscription-routing.json");
         let disk = read(&path)?;

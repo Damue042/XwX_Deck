@@ -217,7 +217,8 @@ try{
  pass('removing the selected client shows the survivor; adding a second restores correctly labelled tabs without changing the survivor');
  bridge.modelClients=[];await render(true);
  assert.equal(document.querySelectorAll('.models-switch [role="tab"],#models-single-client').length,0);
- assert.ok(document.querySelector('.model-client-status'));
+ assert.match(document.querySelector('.models-empty')?.textContent ?? '', /尚未添加客户端/);
+ assert.equal(document.querySelector('.models-manage-clients')?.disabled, false);
  assert.ok(document.querySelector('.models-manage-clients'));
  bridge.modelClients=['codex'];await render(true);await wait(()=>button()&&!button().disabled,'restored model client');
  pass('an empty client list retains the management continuation and recovers when a client is added');
@@ -228,7 +229,7 @@ try{
  await render(false);await render(true);assert.ok(button().textContent.includes('gpt-6.1-sol'));
  pass('subscription selection writes and displays the selected service model while the actual disk route stays official, including page re-entry');
  readHold=deferred();await render(false);await render(true);hold=deferred();await choose('gpt-6-luna');
- assert.ok(button().textContent.includes('gpt-6-luna'));assert.equal(button().disabled,true);
+ assert.ok(button().textContent.includes('gpt-6-luna'));assert.equal(button().disabled,false,'the picker accepts a newer choice while the previous write is pending');
  await act(async()=>readHold.resolve({...saved,compatible:{...saved.compatible,model:'old-read'}}));readHold=null;
  assert.ok(button().textContent.includes('gpt-6-luna'));await act(async()=>hold.resolve());hold=null;await wait(()=>!button().disabled,'write completed');
  pass('pending choice is visible immediately and a stale read cannot overwrite it');
@@ -535,5 +536,19 @@ try{
  await act(async()=>dialogAction('删除并应用').click());await wait(()=>!authDialog(),'explicit cleanup saved');
  assert.deepEqual(authWrites.at(-1),{preserveOfficialLogin:true,traceUsageOnly:true,clearTraceDetails:true});
  pass('detail deletion appears only beneath usage-only, starts unchecked, resets when the parent is unchecked, and requires its warning and explicit delete action');
+ await act(async()=>root.render(null));
+ const historyWrites=[];
+ await act(async()=>root.render(React.createElement(mod.exports.ConfirmDialogProvider,null,
+   React.createElement(mod.exports.OfficialLoginEnhancements,{enhancements:{...authSnapshot,unifySessionHistory:true},
+     onUpdate:async patch=>{historyWrites.push(patch);return {...authSnapshot,...patch,
+       ...(historyWrites.length===1?{historyError:'fixture file access denied'}:{})};}}))));
+ await act(async()=>document.getElementById('codexHistoryToggle').click());await wait(authDialog,'history restoration confirmation');
+ await act(async()=>dialogAction('关闭').click());await wait(()=>!authDialog(),'history confirmation closes');
+ const retryHistory=notices.findLast(notice=>notice[0]==='error'&&notice[3]==='codex-history');
+ assert.match(retryHistory[2].message,/fixture file access denied/);
+ await act(async()=>retryHistory[4].actionProps.onClick());
+ assert.deepEqual(historyWrites,Array(2).fill({unifySessionHistory:false,migrateExisting:false,restoreExisting:true}));
+ assert.equal(authDialog(),null);
+ pass('history restore shows the actual failure and retries the confirmed choice without reopening confirmation');
  console.log(JSON.stringify({passed:true,checks,scope:'Actual React ModelsPage, confirmation dialog and Base UI ModelPicker with native-shaped synthetic bridge snapshots; backend and live account checks separate'}));
 }finally{await act(async()=>root.unmount());dom.window.close();delete globalThis.__codexModelFixture;}

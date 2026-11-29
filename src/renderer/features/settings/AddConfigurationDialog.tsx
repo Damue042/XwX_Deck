@@ -1,6 +1,7 @@
 import { Button } from '@/components/ui/button';
 import { RefreshButton } from '@/components/ui/refresh-button';
 import { DialogCloseButton } from '@/components/ui/dialog-close-button';
+import { SearchInput } from '@/components/ui/search-input';
 import { t, useLanguage } from '@/lib/i18n';
 import * as React from 'react';
 import { Dialog } from '@base-ui/react/dialog';
@@ -25,12 +26,13 @@ type Service = OfficialProviderId | 'custom';
 const TABS = ['services', 'accounts', 'saved', 'clients'] as const;
 export type ConfigurationTab = typeof TABS[number];
 
-export function AddConfigurationDialog({ open, busy: providerBusy, selected, onOpenChange, onSelect, onBack, editor, finalFocus, initialTab = 'services', initialSubscriptionPlatform = null, clientsOnly = false, manageClients = false, onOpenClient, savedConnections: knownConnections, selectedConnectionId, onEditConnection, managementOpen = false, onStartAdding, activeTab, onTabChange, onImported, editorNavigation, draftName, connectionNames = {}, subscriptionEditor }: {
+export function AddConfigurationDialog({ open, busy: providerBusy, selected, onOpenChange, onSelect, onBack, editor, finalFocus, initialTab = 'services', initialSubscriptionPlatform = null, clientsOnly = false, manageClients = false, onOpenClient, savedConnections: knownConnections, selectedConnectionId, onEditConnection, managementOpen = false, onStartAdding, activeTab, onTabChange, directImport = false, onImported, editorNavigation, draftName, connectionNames = {}, subscriptionEditor }: {
   subscriptionEditor?: React.ReactNode;
   managementOpen?: boolean;
   onStartAdding?: () => void;
   activeTab?: ConfigurationTab;
   onTabChange?: (tab: ConfigurationTab) => void;
+  directImport?: boolean;
   onImported?: (providers: import('../../../shared/providers').ProviderSnapshot, added: readonly string[]) => void;
   draftName?: string;
   connectionNames?: Readonly<Record<string, string>>;
@@ -75,10 +77,12 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
   React.useLayoutEffect(() => { if (!open) clientDialogGeneration.current += 1; }, [open]);
   const [catalogTab, setCatalogTab] = React.useState<ConfigurationTab>('services');
   const tab = activeTab ?? catalogTab;
+  const importing = (importOpen || directImport) && (tab === 'services' || tab === 'saved') && !clientsOnly;
   const setTab = (next: ConfigurationTab) => { if (onTabChange) onTabChange(next); else setCatalogTab(next); };
   const [client, setClient] = React.useState<DownloadClientId | null>(null);
+  const [clientQuery, setClientQuery] = React.useState('');
   const [manualLocations, setManualLocations] = React.useState<Partial<Record<DownloadClientId, string | null>>>({});
-  const installation = useClientInstallations(open && (clientsOnly || tab === 'clients' || importOpen));
+  const installation = useClientInstallations(open && (clientsOnly || tab === 'clients' || importing));
   const managedClients = normalizeModelClients(modelClients);
   const clientAdded = client !== null && managedClients.includes(canonicalModelClient(client));
   const manualLocation = client ? manualLocations[client] : undefined;
@@ -106,6 +110,7 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
   }, [managementOpen]);
   const importEntry = React.useRef<HTMLButtonElement | null>(null);
   const closeImport = () => {
+    if (directImport) { onOpenChange(false); return; }
     setImportOpen(false);
     // The dialog restores focus on the first frame after removing the task.
     requestAnimationFrame(() => requestAnimationFrame(() => importEntry.current?.focus()));
@@ -118,7 +123,7 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
     if (open && client !== null) clientList.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: 'nearest' });
   }, [open, client]);
   React.useEffect(() => {
-    if (open && !wasOpen.current) { setCatalogTab(initialTab); setClient(null); setManualLocations({}); setImportOpen(false); setEnhancementsOpen(initialTab === 'saved' && !selectedConnectionId && selected === null); }
+    if (open && !wasOpen.current) { setCatalogTab(initialTab); setClient(null); setClientQuery(''); setManualLocations({}); setImportOpen(false); setEnhancementsOpen(initialTab === 'saved' && !selectedConnectionId && selected === null); }
     wasOpen.current = open;
   }, [open, initialTab, selectedConnectionId, selected]);
   const preset = OFFICIAL_PROVIDERS.find(item => item.id === selected);
@@ -136,12 +141,21 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
   const clientInfo = CLIENT_DOWNLOADS.find(item => item.id === client);
   const canManage = (id: DownloadClientId) => supportsModelManagement(id) && (!!manualLocations[id] || installation.snapshot?.clients.find(row => row.id === id)?.modelManagement !== false);
   const manageable = (id: DownloadClientId) => canManage(id) || managedClients.includes(canonicalModelClient(id));
-  const catalogClients = CLIENT_DOWNLOADS.filter(item => !['codex-cli', 'claude-code', 'cursor-cli'].includes(item.id));
+  const normalizedClientQuery = clientQuery.trim().toLowerCase();
+  const catalogClients = CLIENT_DOWNLOADS
+    .filter(item => !['codex-cli', 'claude-code', 'cursor-cli'].includes(item.id))
+    .filter(item => {
+      if (!normalizedClientQuery) return true;
+      const downloadName = 'downloadLabel' in item ? item.downloadLabel : '';
+      return clientCatalogLabel(item).toLowerCase().includes(normalizedClientQuery)
+        || downloadName.toLowerCase().includes(normalizedClientQuery)
+        || item.id.toLowerCase().includes(normalizedClientQuery);
+    })
+    .sort((a, b) => Number(!managedClients.includes(canonicalModelClient(a.id))) - Number(!managedClients.includes(canonicalModelClient(b.id))));
   const clients = catalogClients.map(item => {
     const managed = managedClients.includes(canonicalModelClient(item.id));
     return <ClientChoice key={item.id} client={item} configured={managed} selected={client === item.id} data-client-download={item.id} disabled={addingClient} onClick={() => setClient(item.id)} />;
   });
-  const importing = importOpen && (tab === 'services' || tab === 'saved') && !clientsOnly;
   const detail = tab === 'services' || tab === 'saved' ? selected !== null || maintenance : client !== null;
   async function changeClient(remove: boolean) {
     if (client === null || clientOperation.current) return;
@@ -205,7 +219,7 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
         </header>
 
         <div id={tab === 'saved' ? 'configuration-saved' : 'configuration-services'} role={importing ? undefined : "tabpanel"} aria-labelledby={importing ? undefined : tab === 'saved' ? "configuration-saved-tab" : "configuration-services-tab"} hidden={clientsOnly || (tab !== 'services' && tab !== 'saved')} >
-          {importOpen ? <ImportConfigurations visible={open && (tab === 'services' || tab === 'saved')} clientDetection={installation} onBack={closeImport} onBusyChange={setImportBusy} onImported={result => { closeImport(); onImported?.(result.providers, result.added); }} /> : <div className={`configuration-content${detail && (tab === 'services' || tab === 'saved') ? ' has-detail' : ''}${maintenance ? ' configuration-maintenance' : ''}`}>
+          {importing ? <ImportConfigurations visible={open} clientDetection={installation} onBack={closeImport} onBusyChange={setImportBusy} onImported={result => { closeImport(); onImported?.(result.providers, result.added); }} /> : <div className={`configuration-content${detail && (tab === 'services' || tab === 'saved') ? ' has-detail' : ''}${maintenance ? ' configuration-maintenance' : ''}`}>
             <div className="configuration-directory">
               {selected !== null && !maintenance && <Button variant="ghost" size="sm" type="button" className="provider-text-action configuration-back" onClick={onBack} disabled={busy}><ArrowLeft size={15} aria-hidden="true" />{t("全部服务商")}</Button>}
               <div ref={serviceList} className={selected === null && !maintenance ? 'configuration-grid' : 'configuration-list'} aria-label={t(maintenance ? '已保存的配置' : '服务商')}>
@@ -230,9 +244,14 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
         <div id="configuration-clients" role={clientsOnly ? undefined : 'tabpanel'} aria-label={clientsOnly ? t('客户端') : undefined} aria-labelledby={clientsOnly ? undefined : 'configuration-clients-tab'} hidden={!clientsOnly && tab !== 'clients'}>
           <div className={`configuration-content${client !== null ? ' has-detail' : ''}`}>
             <div className="configuration-directory">
-              {client !== null && <Button variant="ghost" size="sm" type="button" className="provider-text-action configuration-back" disabled={addingClient} onClick={() => setClient(null)}><ArrowLeft size={15} aria-hidden="true" />{t("全部客户端")}</Button>}
+              {client !== null && <Button variant="ghost" size="sm" type="button" className="provider-text-action configuration-back" disabled={addingClient} onClick={() => { setClient(null); setClientQuery(''); }}><ArrowLeft size={15} aria-hidden="true" />{t("全部客户端")}</Button>}
+              {client !== null && <SearchInput className="configuration-client-search" label={t('搜索客户端')} placeholder={t('搜索客户端')} value={clientQuery} onChange={event => setClientQuery(event.target.value)} />}
               {client === null && installation.error && <p className="configuration-client-error" role="status">{installation.error}</p>}
-              <div ref={clientList} className={client === null ? 'configuration-grid' : 'configuration-list'} aria-label={t("客户端")}>{clients}</div>
+              {clients.length > 0 ? (
+                <div ref={clientList} className={client === null ? 'configuration-grid' : 'configuration-list'} aria-label={t("客户端")}>{clients}</div>
+              ) : (
+                <p className="configuration-client-empty" role="status">{t('没有匹配的客户端')}</p>
+              )}
             </div>
             {client !== null && <div className="configuration-detail">
               <div className="configuration-detail-heading"><h3><ProviderIcon kind={clientInfo?.icon} />{clientInfo && clientCatalogLabel(clientInfo)}</h3>

@@ -13,7 +13,7 @@ fn origin(endpoint: &str) -> String {
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_else(|_| "[invalid-url]".into())
 }
-fn redact(message: &str, secrets: &[&str]) -> String {
+pub(super) fn redact(message: &str, secrets: &[&str]) -> String {
     let mut safe = message.to_owned();
     for secret in secrets.iter().filter(|s| !s.is_empty()) {
         safe = safe.replace(secret, "[redacted]");
@@ -47,13 +47,19 @@ pub(super) fn gemini_rejection(
         .unwrap_or_else(|| "上游未提供可读取的错误原因".into());
     format!("Gemini 上游返回 HTTP {status}：{detail}；未自动重发")
 }
-pub(super) fn user_message(error: &reqwest::Error) -> &'static str {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Failure {
+    Connect,
+    Timeout,
+    Build,
+}
+pub(super) fn failure(error: &reqwest::Error) -> Failure {
     if error.is_timeout() {
-        "Timed out waiting for the upstream service. Please try again."
+        Failure::Timeout
     } else if error.is_builder() {
-        "Could not prepare the upstream request. Please check the service configuration."
+        Failure::Build
     } else {
-        "Could not connect to the upstream service. Please try again."
+        Failure::Connect
     }
 }
 pub(super) fn response(incoming: &str, message: &str) -> Response {
@@ -292,7 +298,7 @@ mod tests {
             .unwrap();
         let timeout = client.get(&endpoint).send().await.unwrap_err();
         assert!(timeout.is_timeout());
-        assert!(user_message(&timeout).starts_with("Timed out"));
+        assert_eq!(failure(&timeout), Failure::Timeout);
         held.abort();
         let _ = held.await;
         drop(tokio::net::TcpListener::bind(address).await.unwrap());
@@ -308,13 +314,21 @@ mod tests {
             "expected connection refusal: {refused:?}"
         );
         assert!(!refused.is_timeout());
-        assert!(user_message(&refused).contains("Could not connect"));
+        assert_eq!(failure(&refused), Failure::Connect);
+        let message = client_messages::connection(
+            "en",
+            failure(&refused),
+            &Provider::default(),
+            &format!("{endpoint}/private-path?key=secret"),
+        );
+        assert!(message.starts_with(&format!("Could not connect to {address}")));
+        assert!(!message.contains("private-path") && !message.contains("secret"));
         for api in ["responses", "anthropic-messages"] {
-            let response = response(api, user_message(&refused));
+            let response = response(api, &message);
             assert_eq!(response.status(), 502);
             let body = to_bytes(response.into_body(), 4096).await.unwrap();
             let value: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(value["error"]["message"], user_message(&refused));
+            assert_eq!(value["error"]["message"], message);
             assert!(!String::from_utf8(body.to_vec()).unwrap().contains("Rust"));
         }
     }

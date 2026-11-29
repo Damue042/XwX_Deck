@@ -304,6 +304,22 @@ impl OfficialAccounts {
         }
         json!({"accounts":accounts,"flow":state.flow,"installed":self.executable().is_some()})
     }
+    pub(super) async fn has_registration(&self, id: &str) -> bool {
+        if id == "official-chatgpt" {
+            // Read errors leave the source unknown. A missing login can be
+            // distinguished from an unreadable login file.
+            return self
+                .local()
+                .map(|auth| !text(&auth["tokens"], "access_token").is_empty())
+                .unwrap_or(true);
+        }
+        if imported_subscriptions::is_imported(id) {
+            return imported_subscriptions::registrations(&self.root)
+                .map(|rows| rows.iter().any(|row| row.id == id))
+                .unwrap_or(true);
+        }
+        self.state.lock().await.entries.iter().any(|a| a.id == id)
+    }
     async fn auth_for(&self, id: &str) -> Result<Value> {
         if imported_subscriptions::is_imported(id) {
             return imported_subscriptions::find(&self.root, id)?.auth(&self.root, self.isolated);

@@ -85,7 +85,7 @@ export function GatewayClientModels({ client, active }: { client: DownloadClient
     return () => { generation.current++; };
   }, [active, provider, bridge.api, client, catalogRetry]);
   const save = async (providerId: string | null, modelId: string) => {
-    if (saving.current || !providerId || !modelId || !bridge.api.getClientRoute || !bridge.api.setClientRoute) return;
+    if (!providerId || !modelId || !bridge.api.getClientRoute || !bridge.api.setClientRoute) return;
     const current = revision.current;
     saving.current = true; setBusy(true);
     try {
@@ -105,7 +105,7 @@ export function GatewayClientModels({ client, active }: { client: DownloadClient
       if (mounted.current && activeRef.current) showErrorToast(t('模型配置保存失败'), error, `client-save:${client}`, {
         actionProps: { children: t('重试'), onClick: () => void save(desired.current.providerId, desired.current.model) }
       });
-    } finally { saving.current = false; if (mounted.current) setBusy(false); }
+    } finally { if (current === revision.current) { saving.current = false; if (mounted.current) setBusy(false); } }
   };
   const choose = (providerId: string | null, modelId: string) => {
     revision.current++; dirty.current = true;
@@ -132,11 +132,11 @@ export function GatewayClientModels({ client, active }: { client: DownloadClient
   return <>
     <div className="field-row">
       <label className="fr-label" title={client === 'vscode' ? t('接入 VS Code 的 Copilot Chat。同步此服务的可用对话模型，在 Copilot 中选择。关闭 Trace 时直连，开启后记录请求。代码补全不在接管范围内。') : undefined}>{t('模型服务')}</label>
-      <div className="fr-value" aria-busy={busy}><ProviderPicker registry={bridge.providers} client="codex" clientLabel={label} value={provider} disabled={busy || !route} onChange={id => choose(id, model)} /></div>
+      <div className="fr-value" aria-busy={busy}><ProviderPicker registry={bridge.providers} client="codex" clientLabel={label} value={provider} disabled={!route} onChange={id => choose(id, model)} /></div>
     </div>
     <div className="field-row">
       <span className="fr-label">{t('默认模型')}</span>
-      <div className="fr-value" aria-busy={busy || catalogBusy}><ModelPicker value={model} catalog={catalog} disabled={busy || !provider} onChange={id => choose(provider, id)} noteFor={id => catalog.length && !catalog.some(item => item.id === id) ? { label: t('不在目录'), hint: t('保留已选择的模型') } : undefined} /></div>
+      <div className="fr-value" aria-busy={busy || catalogBusy}><ModelPicker value={model} catalog={catalog} disabled={!provider} onChange={id => choose(provider, id)} noteFor={id => catalog.length && !catalog.some(item => item.id === id) ? { label: t('不在目录'), hint: t('保留已选择的模型') } : undefined} /></div>
     </div>
     {route && !route.automatic && <>
       {client === 'qoder' && <p className="strategy-order-help">{t('这里只保存 XwX Deck 的模型选择，不修改 Qoder 配置。请在 Qoder 中使用 /model → Custom 向导；可用服务、模型和凭据字段以当前账号的向导为准。')}{' '}{t('仅在向导允许时填写下面的 Gateway 信息，不要手动修改 settings.json。')}</p>}

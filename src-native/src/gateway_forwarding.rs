@@ -166,6 +166,21 @@ fn auth_token(auth: &Value) -> String {
         .unwrap_or("")
         .into()
 }
+pub(super) fn configured_api_token(table: &Item) -> Option<String> {
+    table
+        .get("experimental_bearer_token")
+        .and_then(Item::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            table
+                .get("env_key")
+                .and_then(Item::as_str)
+                .and_then(|key| std::env::var(key).ok())
+                .filter(|s| !s.is_empty())
+        })
+}
+
 fn official_binding(config: &DocumentMut, auth: &Value, active: &str) -> Result<Binding> {
     let oauth = auth["tokens"]["access_token"]
         .as_str()
@@ -208,10 +223,7 @@ impl Bindings {
                 .get("model_provider")
                 .and_then(Item::as_str)
                 .unwrap_or("openai");
-            if active == "openai"
-                || (active == "xwx_deck"
-                    && pilot.settings.codex_enhancements["unifySessionHistory"] == true)
-            {
+            if uses_official_codex_route(&config, active) {
                 official_binding(&config, &codex_auth(pilot)?, active)
             } else {
                 let table = config
@@ -223,16 +235,9 @@ impl Bindings {
                     .and_then(Item::as_str)
                     .ok_or_else(unavailable)?
                     .into();
-                let token = table
-                    .get("experimental_bearer_token")
-                    .and_then(Item::as_str)
-                    .map(str::to_string)
-                    .or_else(|| {
-                        table
-                            .get("env_key")
-                            .and_then(Item::as_str)
-                            .and_then(|key| std::env::var(key).ok())
-                    })
+                let configured_token = configured_api_token(table);
+                let use_client_auth = configured_token.is_none();
+                let token = configured_token
                     .or_else(|| {
                         (table.get("requires_openai_auth").and_then(Item::as_bool) == Some(true))
                             .then(|| read(&pilot.codex_home().join("auth.json")).ok().flatten())
@@ -246,7 +251,7 @@ impl Bindings {
                             })
                     })
                     .unwrap_or_default();
-                let mut binding = Binding::new(base, token, false, true)?;
+                let mut binding = Binding::new(base, token, false, use_client_auth)?;
                 binding.mount_v1 = true;
                 Ok(binding)
             }
@@ -257,10 +262,7 @@ impl Bindings {
                 .get("model_provider")
                 .and_then(Item::as_str)
                 .unwrap_or("openai");
-            if active != "openai"
-                && !(active == "xwx_deck"
-                    && pilot.settings.codex_enhancements["unifySessionHistory"] == true)
-            {
+            if !uses_official_codex_route(&config, active) {
                 return Err(unavailable());
             }
             let auth = codex_auth(pilot)?;
@@ -454,11 +456,7 @@ pub(super) async fn forward(route: Route, request: Request) -> Response {
         _ => route.clients.contains_key(id),
     };
     if !enabled {
-        return protocol_error(
-            404,
-            "forwarding",
-            "此客户端未开启 Trace，请在客户端列表中开启后重试",
-        );
+        return client_access::reject(&route, client_id, "forwarding");
     }
     let binding = match route.forwarding.0.get(id) {
         Some(Ok(b)) => b.clone(),

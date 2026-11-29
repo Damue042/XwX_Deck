@@ -8,10 +8,10 @@ pub(super) fn gateway_resolve(
     enabled: bool,
 ) -> Value {
     let mut result = resolve(entry, native, wire);
-    if enabled
-        && entry["toolCalling"] != false
-        && matches!(wire, "gemini" | "anthropic-messages" | "chat-completions")
-    {
+    // The Gateway runs Codex's client tool search on every protocol: native
+    // Responses services get it as an ordinary function. Without it Codex
+    // sends every MCP and app tool on every request (Magpie #258).
+    if enabled && entry["toolCalling"] != false {
         result["values"]["supports_search_tool"] = json!(true);
         result["sources"]["supports_search_tool"] = json!("gateway");
         result["restrictions"]
@@ -124,11 +124,15 @@ mod tests {
     #[test]
     fn client_search_is_declared_by_the_active_gateway_only() {
         let entry = json!({"toolCalling":true});
-        for wire in ["gemini", "anthropic-messages", "chat-completions"] {
+        for wire in [
+            "gemini",
+            "anthropic-messages",
+            "chat-completions",
+            "responses",
+        ] {
             let result = gateway_resolve(&entry, None, wire, true);
             assert_eq!(result["values"]["supports_search_tool"], true);
             assert_eq!(result["sources"]["supports_search_tool"], "gateway");
-            assert_eq!(result["values"]["support_verbosity"], false);
             assert_eq!(
                 gateway_resolve(&entry, None, wire, false)["values"]["supports_search_tool"],
                 false
@@ -140,7 +144,7 @@ mod tests {
             );
         }
         assert_eq!(
-            gateway_resolve(&entry, None, "responses", true)["values"]["supports_search_tool"],
+            gateway_resolve(&entry, None, "chat-completions", true)["values"]["support_verbosity"],
             false
         );
     }

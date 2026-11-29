@@ -93,6 +93,7 @@ export interface TraceRuntimeReadiness {
 
 export interface XwXDeckRuntimeState {
   readonly traceHistoryRevision?: number;
+  readonly warning?: string;
   readonly waitingTools?: number;
   readonly applicationResetArchives?: boolean;
   readonly revision?: number;
@@ -201,6 +202,7 @@ export type CodexConfigMode = 'official' | 'compatible';
 export type CodexAuthMode = 'chatgpt' | 'api-key' | 'unknown';
 
 export interface CodexConfigSnapshot {
+  readonly officialCodexPathMissing?: boolean;
   readonly warning?: string;
   readonly traceRequired?: boolean;
   readonly traceRequirementReason?: TraceRequirementReason;
@@ -237,14 +239,15 @@ export interface CodexEnhancementsSnapshot {
   readonly unifySessionHistory: boolean;
   readonly historyRestorePending: boolean;
   readonly hasHistoryBackup: boolean;
+  readonly historyError?: string;
   readonly history?: {
+    readonly error?: string;
     readonly migratedJsonlFiles: number;
     readonly migratedStateRows: number;
     readonly restoredJsonlFiles: number;
     readonly restoredStateRows: number;
     readonly skippedLockedJsonlFiles: number;
     readonly skippedLockedStateDbs: number;
-    readonly skippedReason?: 'no_matching_history' | 'no_backup_ledger' | 'nothing_to_restore' | 'locked_history' | 'live_not_target' | 'restore_deferred';
   };
 }
 
@@ -398,7 +401,7 @@ export interface XwXDeckApi extends EditionApi {
   chooseDirectory(payload?: { kind?: import('../../shared/edition').EditionDirectoryKind | 'trace' | 'logs' | 'claude' | 'client' }): Promise<string | undefined>;
   updateTraceDirectories(payload: Record<string, unknown>): Promise<XwXDeckRuntimeState>;
   inspectStorageMigration?(): Promise<{ destination: string; deferred?: boolean } | null>;
-  migrateStorage?(): Promise<XwXDeckRuntimeState>;
+  migrateStorage?(repair?: boolean): Promise<XwXDeckRuntimeState>;
   onStorageMigrationProgress?(listener: (value: import('../../shared/storageMigration').StorageMigrationProgress) => void): () => void;
 
   // Shell
@@ -432,6 +435,7 @@ export interface XwXDeckApi extends EditionApi {
   onUpdateState(listener: (state: XwXDeckUpdateState) => void): () => void;
   onShowUpdateDetails(listener: () => void): () => void;
   onNotice(listener: (notice: AppNotice) => void): () => void;
+  onClientRouteDisabled?(listener: (event: { client: string; label: string; atMs: number }) => void): () => void;
 
 getClientRoute?(client: string): Promise<GatewayClientRoute>;
 setClientRoute?(input: { client: string; providerId: string; model: string; configDigest: string; takeoverConfirmed?: boolean }): Promise<GatewayClientRoute>;

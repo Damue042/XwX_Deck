@@ -47,7 +47,8 @@ const CLI_DOWNLOADS: Partial<Record<DownloadClientId, { name: string; site: Setu
   codex: { name: 'Codex CLI', site: 'download-codex-cli' },
   claude: { name: 'Claude Code CLI', site: 'download-claude-code' },
   opencode: { name: 'OpenCode CLI', site: 'opencode-cli-official' },
-  cursor: { name: 'Cursor CLI', site: 'download-cursor-cli' }
+  cursor: { name: 'Cursor CLI', site: 'download-cursor-cli' },
+  'antigravity-cli': { name: 'Antigravity CLI', site: 'antigravity-cli-official' }
 };
 
 export function ClientDownloads({ client, officialOnly = false, acquisitionAction }: { client: DownloadClientId; officialOnly?: boolean; acquisitionAction?: React.ReactNode }): React.ReactElement {

@@ -1,5 +1,5 @@
 //! Read-only local configuration discovery. Preview contains metadata only;
-//! import rereads and verifies each selected fingerprint before one local write.
+//! Confirmation imports the selected values already read by discovery.
 use super::*;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
@@ -41,10 +41,11 @@ struct ImportSource {
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Preview {
+pub(super) struct Preview {
     target_digest: String,
     sources: Vec<ImportSource>,
 }
+pub(super) type PreviewCache = Arc<std::sync::Mutex<std::collections::VecDeque<Arc<Preview>>>>;
 fn fingerprint(v: &impl Serialize) -> String {
     storage::digest(&serde_json::to_vec(v).unwrap_or_default())
 }
@@ -1402,168 +1403,183 @@ impl Pilot {
         }
         Ok(specs)
     }
-    async fn import_scan(&self, input: &Value) -> Result<Preview> {
-        let disk = self.import_target()?;
-        let known = self.subscriptions.snapshot().await;
-        let mut sources = vec![];
-        for mut spec in self.import_specs(input)? {
-            let path = Path::new(&spec.path);
-            if self.isolated && !within_isolated_root(path, &self.root) {
-                return Err("隔离验收只能读取隔离目录中的来源文件".into());
-            }
-            if spec.source == "auto" {
-                spec.source = detect_source(path)?.into();
-            }
-            let found = path.exists();
-            let mut source = ImportSource {
-                source: spec.source.clone(),
-                name: match spec.source.as_str() {
-                    "magpie" | "magpie-accounts" => "Magpie",
-                    "cc-switch" => "CC Switch",
-                    "claude" => "Claude",
-                    "xwx-deck" => "旧版 XwX Deck",
-                    "codex" | "codex-auth" => "ChatGPT",
-                    "opencode" => "OpenCode",
-                    "mimo-code" => "MiMo Code",
-                    "pi" => "Pi",
-                    "crush" => "Crush",
-                    "droid" => "Droid",
-                    "codebuddy-code" => "CodeBuddy Code",
-                    "workbuddy" => "WorkBuddy",
-                    "qwen-code" => "Qwen Code",
-                    "gemini-cli" => "Gemini CLI",
-                    _ => "客户端配置",
-                }
-                .into(),
-                path: spec.path.clone(),
-                found,
-                error: String::new(),
-                items: vec![],
-            };
-            if found {
-                if self.isolated && !within_isolated_root(path, &self.root) {
+    fn import_scan(
+        &self,
+        input: &Value,
+    ) -> impl std::future::Future<Output = Result<Preview>> + Send + 'static {
+        let root = self.root.clone();
+        let isolated = self.isolated;
+        let subscriptions = self.subscriptions.clone();
+        let connections = self.settings.connections.clone();
+        let specs = self.import_specs(input);
+        async move {
+            let known = subscriptions.snapshot().await;
+            let mut sources = vec![];
+            for mut spec in specs? {
+                let path = Path::new(&spec.path);
+                if isolated && !within_isolated_root(path, &root) {
                     return Err("隔离验收只能读取隔离目录中的来源文件".into());
                 }
-                if self.isolated && spec.source == "magpie" {
-                    let settings = path.with_file_name("settings.json");
-                    if settings.exists() && !within_isolated_root(&settings, &self.root) {
+                let mut error = String::new();
+                if spec.source == "auto" {
+                    match detect_source(path) {
+                        Ok(source) => spec.source = source.into(),
+                        Err(reason) => error = reason,
+                    }
+                }
+                let found = path.exists();
+                let mut source = ImportSource {
+                    source: spec.source.clone(),
+                    name: match spec.source.as_str() {
+                        "magpie" | "magpie-accounts" => "Magpie",
+                        "cc-switch" => "CC Switch",
+                        "claude" => "Claude",
+                        "xwx-deck" => "旧版 XwX Deck",
+                        "codex" | "codex-auth" => "ChatGPT",
+                        "opencode" => "OpenCode",
+                        "mimo-code" => "MiMo Code",
+                        "pi" => "Pi",
+                        "crush" => "Crush",
+                        "droid" => "Droid",
+                        "codebuddy-code" => "CodeBuddy Code",
+                        "workbuddy" => "WorkBuddy",
+                        "qwen-code" => "Qwen Code",
+                        "gemini-cli" => "Gemini CLI",
+                        _ => "客户端配置",
+                    }
+                    .into(),
+                    path: spec.path.clone(),
+                    found,
+                    error,
+                    items: vec![],
+                };
+                if found && source.error.is_empty() {
+                    if isolated && !within_isolated_root(path, &root) {
                         return Err("隔离验收只能读取隔离目录中的来源文件".into());
                     }
-                }
-                match match spec.source.as_str() {
-                    "magpie" => read_magpie(path),
-                    "magpie-accounts" => read_accounts(path),
-                    "codex-auth" => read_official_auth(path),
-                    "cc-switch" => read_cc(path),
-                    "xwx-deck" => read_deck(path),
-                    _ => read_client(
-                        path,
-                        &spec.source,
-                        if self.isolated {
-                            Some(&self.root)
-                        } else {
-                            None
-                        },
-                    ),
-                } {
-                    Ok(mut items) => {
-                        for item in &mut items {
-                            if let Some(p) = &item.provider {
-                                if self.settings.connections.iter().any(|old| same(old, p)) {
-                                    item.status = "existing".into();
-                                    item.reason = "已在 XwX Deck 中".into();
-                                }
-                            }
-                            if let Some(account) = &item.account {
-                                if known["accounts"].as_array().is_some_and(|rows| {
-                                    rows.iter().any(|old| {
-                                        old["accountKey"] == account.identity
-                                            && old["authKind"] == account.kind
-                                    })
-                                }) {
-                                    item.status = "existing".into();
-                                    item.reason = "已在 XwX Deck 中复用此登录".into();
-                                }
-                            }
+                    if isolated && spec.source == "magpie" {
+                        let settings = path.with_file_name("settings.json");
+                        if settings.exists() && !within_isolated_root(&settings, &root) {
+                            return Err("隔离验收只能读取隔离目录中的来源文件".into());
                         }
-                        source.items = items;
                     }
-                    Err(error) => source.error = error,
+                    match match spec.source.as_str() {
+                        "magpie" => read_magpie(path),
+                        "magpie-accounts" => read_accounts(path),
+                        "codex-auth" => read_official_auth(path),
+                        "cc-switch" => read_cc(path),
+                        "xwx-deck" => read_deck(path),
+                        _ => read_client(
+                            path,
+                            &spec.source,
+                            if isolated { Some(&root) } else { None },
+                        ),
+                    } {
+                        Ok(mut items) => {
+                            for item in &mut items {
+                                if let Some(p) = &item.provider {
+                                    if connections.iter().any(|old| same(old, p)) {
+                                        item.status = "existing".into();
+                                        item.reason = "已在 XwX Deck 中".into();
+                                    }
+                                }
+                                if let Some(account) = &item.account {
+                                    if known["accounts"].as_array().is_some_and(|rows| {
+                                        rows.iter().any(|old| {
+                                            old["accountKey"] == account.identity
+                                                && old["authKind"] == account.kind
+                                        })
+                                    }) {
+                                        item.status = "existing".into();
+                                        item.reason = "已在 XwX Deck 中复用此登录".into();
+                                    }
+                                }
+                            }
+                            source.items = items;
+                        }
+                        Err(error) => source.error = error,
+                    }
+                }
+                sources.push(source);
+            }
+            // One connection may be listed once per model (Droid), or in several
+            // clients. Deduplication must retain the full imported model catalog.
+            let identity = |p: &Provider| {
+                fingerprint(&json!([
+                    p.base_url.trim_end_matches('/'),
+                    p.bearer_token,
+                    p.adapter
+                ]))
+            };
+            let mut merged: std::collections::HashMap<String, (Provider, Vec<String>)> =
+                Default::default();
+            for item in sources.iter().flat_map(|source| &source.items) {
+                if let Some(provider) = &item.provider {
+                    let (saved, models) = merged
+                        .entry(identity(provider))
+                        .or_insert_with(|| (provider.clone(), vec![]));
+                    models.extend(item.models.clone());
+                    if saved.codex_model.is_empty() {
+                        saved.codex_model = provider.codex_model.clone();
+                        saved.codex_context_window = provider.codex_context_window;
+                    }
+                    for role in ["fable", "opus", "sonnet", "haiku"] {
+                        if text(&saved.claude_models, role).is_empty()
+                            && !text(&provider.claude_models, role).is_empty()
+                        {
+                            saved.claude_models[role] = provider.claude_models[role].clone();
+                        }
+                    }
                 }
             }
-            sources.push(source);
-        }
-        // One connection may be listed once per model (Droid), or in several
-        // clients. Deduplication must retain the full imported model catalog.
-        let identity = |p: &Provider| {
-            fingerprint(&json!([
-                p.base_url.trim_end_matches('/'),
-                p.bearer_token,
-                p.adapter
-            ]))
-        };
-        let mut merged: std::collections::HashMap<String, (Provider, Vec<String>)> =
-            Default::default();
-        for item in sources.iter().flat_map(|source| &source.items) {
-            if let Some(provider) = &item.provider {
-                let (saved, models) = merged
-                    .entry(identity(provider))
-                    .or_insert_with(|| (provider.clone(), vec![]));
-                models.extend(item.models.clone());
-                if saved.codex_model.is_empty() {
-                    saved.codex_model = provider.codex_model.clone();
-                    saved.codex_context_window = provider.codex_context_window;
-                }
-                for role in ["fable", "opus", "sonnet", "haiku"] {
-                    if text(&saved.claude_models, role).is_empty()
-                        && !text(&provider.claude_models, role).is_empty()
-                    {
-                        saved.claude_models[role] = provider.claude_models[role].clone();
+            let mut seen: HashSet<String> = HashSet::new();
+            for source in &mut sources {
+                for item in &mut source.items {
+                    if let Some(account) = &item.account {
+                        if !seen.insert(format!("account:{}:{}", account.kind, account.identity)) {
+                            item.status = "duplicate".into();
+                        }
+                    }
+                    if let Some(p) = &item.provider {
+                        let key = identity(p);
+                        if !seen.insert(key.clone()) {
+                            item.status = "duplicate".into();
+                            item.reason = String::new();
+                        } else if let Some((provider, mut models)) = merged.remove(&key) {
+                            models.sort();
+                            models.dedup();
+                            item.fingerprint =
+                                fingerprint(&json!([item.fingerprint, provider, models]));
+                            item.provider = Some(provider);
+                            item.models = models;
+                        }
                     }
                 }
             }
+            Ok(Preview {
+                target_digest: fingerprint(&sources),
+                sources,
+            })
         }
-        let mut seen: HashSet<String> = HashSet::new();
-        for source in &mut sources {
-            for item in &mut source.items {
-                if let Some(account) = &item.account {
-                    if !seen.insert(format!("account:{}:{}", account.kind, account.identity)) {
-                        item.status = "duplicate".into();
-                    }
-                }
-                if let Some(p) = &item.provider {
-                    let key = identity(p);
-                    if !seen.insert(key.clone()) {
-                        item.status = "duplicate".into();
-                        item.reason = String::new();
-                    } else if let Some((provider, mut models)) = merged.remove(&key) {
-                        models.sort();
-                        models.dedup();
-                        item.fingerprint =
-                            fingerprint(&json!([item.fingerprint, provider, models]));
-                        item.provider = Some(provider);
-                        item.models = models;
-                    }
-                }
-            }
-        }
-        Ok(Preview {
-            target_digest: storage::digest(disk.as_bytes()),
-            sources,
-        })
     }
-    pub(super) async fn preview_import(&self, input: &Value) -> Result<Value> {
-        serde_json::to_value(self.import_scan(input).await?).map_err(err)
+    pub fn preview_import(
+        &self,
+        input: &Value,
+    ) -> impl std::future::Future<Output = Result<Value>> + Send + 'static {
+        let scan = self.import_scan(input);
+        let cache = self.import_previews.clone();
+        async move {
+            let preview = Arc::new(scan.await?);
+            let metadata = serde_json::to_value(preview.as_ref()).map_err(err)?;
+            // Keep overlapping dialog and onboarding scans private to this process.
+            let mut recent = cache.lock().map_err(err)?;
+            recent.retain(|old| old.target_digest != preview.target_digest);
+            recent.push_front(preview);
+            recent.truncate(8);
+            Ok(metadata)
+        }
     }
     pub(super) async fn apply_import(&mut self, input: &Value) -> Result<Value> {
-        if let Some(problem) = &self.settings_problem {
-            return Err(problem.clone());
-        }
-        let expected = text(input, "targetDigest");
-        let scan = self.import_scan(input).await?;
-        if expected != scan.target_digest {
-            return Err("XwX Deck 配置已变化，请刷新导入列表；原配置已保留".into());
-        }
         let selected: Vec<String> =
             serde_json::from_value(input["fingerprints"].clone()).map_err(|_| "无效导入选择")?;
         let clients: Vec<String> = match input.get("clients") {
@@ -1576,72 +1592,156 @@ impl Pilot {
         {
             return Err("请选择要导入的配置或纳入管理的客户端".into());
         }
-        // Validate enrollment before mutating either registry. Import and client
-        // selection share one local settings transaction and never activate routes.
+        let mut warnings = Vec::new();
+        let mut requested_clients = Vec::new();
         let catalog: Value = serde_json::from_str(include_str!(
             "../../test-results/native-assets/clients.json"
         ))
         .map_err(err)?;
-        let discovery = self.client_discovery();
-        let mut model_clients = self.model_clients();
-        let mut added_clients = vec![];
         for client in clients {
-            if !catalog
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|row| row["id"] == client))
-            {
-                return Err("未知客户端，未写入任何配置".into());
-            }
             let id = client_installations::canonical_id(&client);
-            if model_clients.iter().any(|old| old == id) {
-                continue;
-            }
             if !catalog.as_array().is_some_and(|rows| {
                 rows.iter()
                     .any(|row| row["id"] == id && row["modelManagement"] == true)
             }) {
-                return Err("暂不支持此客户端的模型配置，未写入任何配置".into());
+                warnings.push(format!("{client} 暂不支持模型管理"));
+            } else if !requested_clients.iter().any(|old| old == id) {
+                requested_clients.push(id.to_owned());
             }
-            if !discovery.installed(id) {
-                return Err("客户端安装状态已变化，请重新检测；未写入任何配置".into());
-            }
-            if !discovery.management_supported(id) {
-                return Err("当前客户端版本不支持模型配置，未写入任何配置".into());
-            }
-            model_clients.push(id.to_owned());
-            added_clients.push(id.to_owned());
         }
-        let mut candidates = vec![];
-        let mut accounts = vec![];
-        let mut seen = HashSet::new();
-        for selected in selected {
-            if !seen.insert(selected.clone()) {
-                continue;
-            }
-            let item = scan
-                .sources
+
+        let mut candidates = Vec::new();
+        let mut accounts = Vec::new();
+        if !selected.is_empty() {
+            let cached = self
+                .import_previews
+                .lock()
+                .map_err(err)?
                 .iter()
-                .flat_map(|s| &s.items)
-                .find(|i| i.fingerprint == selected)
-                .ok_or("来源配置已变化，请刷新后重新选择；未写入任何配置")?;
-            if item.status == "existing" || item.status == "duplicate" {
-                continue;
+                .find(|preview| {
+                    Some(preview.target_digest.as_str()) == input["targetDigest"].as_str()
+                })
+                .cloned();
+            let preview = match cached {
+                Some(preview) => Ok(preview),
+                None => self.import_scan(input).await.map(Arc::new),
+            };
+            match preview {
+                Ok(scan) => {
+                    let mut seen = HashSet::new();
+                    for fingerprint in selected.into_iter().filter(|id| seen.insert(id.clone())) {
+                        let item = scan
+                            .sources
+                            .iter()
+                            .flat_map(|source| &source.items)
+                            .find(|item| item.fingerprint == fingerprint);
+                        if let Some(item) = item {
+                            if item.status == "existing" || item.status == "duplicate" {
+                                continue;
+                            }
+                            if let Some(account) = &item.account {
+                                accounts.push(account.clone());
+                                continue;
+                            }
+                            if let Some(provider) = &item.provider {
+                                candidates.push((provider.clone(), item.models.clone()));
+                                continue;
+                            }
+                        }
+                        warnings.push("未找到部分选中的配置，可重新检测".into());
+                    }
+                }
+                Err(error) if requested_clients.is_empty() => return Err(error),
+                Err(error) => warnings.push(error),
             }
-            if let Some(account) = &item.account {
-                accounts.push(account.clone());
-                continue;
-            }
-            let p = item
-                .provider
-                .as_ref()
-                .ok_or("此条目无法完整导入，请调整选择")?;
-            candidates.push((p.clone(), item.models.clone()));
         }
-        let old_connections = self.settings.connections.clone();
-        let old_other = self.settings.other.clone();
+        if !warnings.is_empty()
+            && requested_clients.is_empty()
+            && candidates.is_empty()
+            && accounts.is_empty()
+        {
+            return Err(warnings.join("；"));
+        }
+
+        let saved = file_write::retry_external_edit(|| {
+            self.save_import(&requested_clients, &accounts, &candidates)
+        });
+        let mut result = match saved {
+            Err(error)
+                if !requested_clients.is_empty()
+                    && (!accounts.is_empty() || !candidates.is_empty()) =>
+            {
+                let clients_only = file_write::retry_external_edit(|| {
+                    self.save_import(&requested_clients, &[], &[])
+                })?;
+                warnings.push(format!("配置导入失败。{error}"));
+                clients_only
+            }
+            result => result?,
+        };
+        warnings.dedup();
+        if !warnings.is_empty() {
+            result["warning"] = json!(warnings.join("；"));
+        }
+        result["providers"] = self.providers().await;
+        Ok(result)
+    }
+
+    fn save_import(
+        &mut self,
+        clients: &[String],
+        accounts: &[imported_subscriptions::Registration],
+        candidates: &[(Provider, Vec<String>)],
+    ) -> Result<Value> {
+        let path = self.root.join("settings.json");
+        let current = read(&path)?.unwrap_or_default();
+        let mut settings = self.settings.clone();
+        let parsed = serde_json::from_str::<Value>(&current)
+            .ok()
+            .filter(Value::is_object);
+        let rebuild = parsed.is_none();
+        let mut disk = match parsed {
+            Some(value) => value,
+            None => serde_json::from_str(&Self::settings_document(&settings)?).map_err(err)?,
+        };
+        // Rebase only the registries this import can change. Other settings
+        // stay on disk exactly as the external editor left them.
+        let mut fields = vec![];
+        if !clients.is_empty() {
+            fields.extend(["modelClients", "modelClientsVersion"]);
+        }
+        if !accounts.is_empty() || !candidates.is_empty() {
+            if let Some(connections) = disk
+                .get("connections")
+                .or_else(|| disk["providers"].get("connections"))
+            {
+                settings.connections = serde_json::from_value(connections.clone()).map_err(err)?;
+            }
+            fields.extend([
+                imported_subscriptions::KEY,
+                "removedSubscriptionAccounts",
+                "importedProviderModels",
+            ]);
+        }
+        for field in fields {
+            if let Some(value) = disk.get(field) {
+                settings.other.insert(field.into(), value.clone());
+            } else {
+                settings.other.remove(field);
+            }
+        }
+        let before: Value =
+            serde_json::from_str(&Self::settings_document(&settings)?).map_err(err)?;
+        let mut model_clients = Self::model_clients_from(&settings);
+        let mut added_clients = Vec::new();
+        for id in clients {
+            if !model_clients.contains(id) {
+                model_clients.push(id.clone());
+                added_clients.push(id.clone());
+            }
+        }
         if !accounts.is_empty()
-            && self
-                .settings
+            && settings
                 .other
                 .get(imported_subscriptions::KEY)
                 .is_some_and(|value| !value.is_array())
@@ -1649,18 +1749,17 @@ impl Pilot {
             return Err("导入账号记录无法读取，原设置已保留".into());
         }
         if !added_clients.is_empty() {
-            self.settings
+            settings
                 .other
                 .insert("modelClients".into(), json!(model_clients));
-            self.settings
+            settings
                 .other
                 .insert("modelClientsVersion".into(), json!(2));
         }
         let mut added = vec![];
         let mut added_accounts = vec![];
         for account in accounts {
-            let value = self
-                .settings
+            let value = settings
                 .other
                 .entry(imported_subscriptions::KEY)
                 .or_insert(json!([]));
@@ -1670,9 +1769,8 @@ impl Pilot {
             if rows.iter().any(|old| old["id"] == account.id) {
                 continue;
             }
-            rows.push(serde_json::to_value(&account).map_err(err)?);
-            if let Some(removed) = self
-                .settings
+            rows.push(serde_json::to_value(account).map_err(err)?);
+            if let Some(removed) = settings
                 .other
                 .get_mut("removedSubscriptionAccounts")
                 .and_then(Value::as_array_mut)
@@ -1688,31 +1786,26 @@ impl Pilot {
                 }
                 .into(),
             );
-            if !self
-                .settings
-                .connections
-                .iter()
-                .any(|old| old.id == provider.id)
-            {
-                self.settings.connections.push(provider);
+            if !settings.connections.iter().any(|old| old.id == provider.id) {
+                settings.connections.push(provider);
             }
         }
-        for (mut p, models) in candidates {
-            if self.settings.connections.iter().any(|old| same(old, &p)) {
+        for (provider, models) in candidates {
+            let mut p = provider.clone();
+            if settings.connections.iter().any(|old| same(old, &p)) {
                 continue;
             }
             let base = format!("import-{}", &fingerprint(&p)[..16]);
             let mut id = base.clone();
             let mut suffix = 2;
-            while self.settings.connections.iter().any(|old| old.id == id) {
+            while settings.connections.iter().any(|old| old.id == id) {
                 id = format!("{base}-{suffix}");
                 suffix += 1;
             }
             p.id = id.clone();
             let name = p.display_name.clone();
             let mut suffix = 2;
-            while self
-                .settings
+            while settings
                 .connections
                 .iter()
                 .any(|old| old.display_name == p.display_name)
@@ -1721,8 +1814,7 @@ impl Pilot {
                 suffix += 1;
             }
             if !models.is_empty() {
-                let map = self
-                    .settings
+                let map = settings
                     .other
                     .entry("importedProviderModels")
                     .or_insert(json!({}));
@@ -1732,27 +1824,24 @@ impl Pilot {
                 map[&id] = json!(models);
             }
             added.push(p.display_name.clone());
-            self.settings.connections.push(p);
+            settings.connections.push(p);
         }
-        let result = (|| -> Result<Option<PathBuf>> {
-            let current = read(&self.root.join("settings.json"))?.unwrap_or_default();
-            if storage::digest(current.as_bytes()) != expected {
-                return Err("XwX Deck 配置已在外部修改，未覆盖原文件".into());
-            }
-            if !added.is_empty() || !added_accounts.is_empty() || !added_clients.is_empty() {
-                let backup = self.save_backup("settings-import", "json", &current)?;
-                self.persist()?;
-                return Ok(Some(backup));
-            }
-            Ok(None)
-        })();
-        if let Err(error) = result {
-            self.settings.connections = old_connections;
-            self.settings.other = old_other;
-            return Err(error);
-        }
+        let desired: Value =
+            serde_json::from_str(&Self::settings_document(&settings)?).map_err(err)?;
+        let backup = if rebuild || before != desired {
+            settings::merge_intent(&before, &desired, &mut disk);
+            let next = serde_json::to_string_pretty(&disk).map_err(err)?;
+            let backup = self.save_backup("settings-import", "json", &current)?;
+            write_checked(&path, &current, &next)?;
+            *self.settings_source.lock().map_err(err)? = Some(next);
+            Some(backup)
+        } else {
+            None
+        };
+        self.settings = settings;
+        *self.settings_intent_snapshot.lock().map_err(err)? = desired;
         Ok(
-            json!({"providers":self.providers().await,"added":added,"addedAccounts":added_accounts,"modelClients":self.model_clients(),"addedClients":added_clients,"backupPath":result.unwrap()}),
+            json!({"added":added,"addedAccounts":added_accounts,"modelClients":model_clients,"addedClients":added_clients,"backupPath":backup}),
         )
     }
     pub(super) fn remove_imported_account(&mut self, id: &str) -> Result<Value> {

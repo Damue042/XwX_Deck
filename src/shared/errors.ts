@@ -30,6 +30,9 @@ export function userErrorMessage(error: unknown, fallback = '操作失败。请�
   if (/\b403\b|forbidden|permission denied|权限不足/i.test(message)) {
     return '服务拒绝了当前权限。请检查访问密钥、账号权限和服务地址后重试。';
   }
+  if (/\b404\b/.test(message) && /(?:^|[\s[(])https:\/\/chatgpt\.com\/backend-api\/responses\/?(?=$|[\s?#,)\]])/i.test(message)) {
+    return '官方订阅地址缺少 /codex（HTTP 404）。请在模型页重新应用官方订阅，然后重启 Codex。';
+  }
   if (/\b404\b|\b405\b|not found|method not allowed/i.test(message)) {
     return '服务没有提供这个接口。请检查 API 地址；如果只是模型目录检查失败，可以直接使用已知模型名。';
   }

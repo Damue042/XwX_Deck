@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, realpath, mkdir, readFile, writeFile, rm, access } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
-import { parse } from 'smol-toml';
+import { parse, stringify } from 'smol-toml';
 import { WebSocketServer } from 'ws';
 import { startNativeRpc } from './rpc-test-session.mjs';
 
@@ -36,9 +36,9 @@ const hasCli = cli && await access(cli).then(() => true, () => false);
 if (realRead && !hasCli) throw Error('An installed Codex CLI is required for real account inspection');
 const command = hasCli && cli.endsWith('.js') ? process.execPath : cli;
 const cliPrefix = hasCli && cli.endsWith('.js') ? [cli] : [];
-let app, passed = false, count = 0;
+let app, passed = false, count = 0, discoveryRequests = 0;
 const handleRequest = async (req, res) => {
-  if(req.url === '/official/api/codex/accounts/check'){res.setHeader('content-type','application/json');res.end(JSON.stringify({accounts:[{id:auth.tokens?.account_id??'fixture-account',workspace_backend_origin:'NO_CONSTRAINT',account_routing_override:'NO_CONSTRAINT',plan_type:'plus',name:'Synthetic workspace'}]}));return;}
+  if(req.url === '/official/api/codex/accounts/check'){discoveryRequests++;res.setHeader('content-type','application/json');res.end(JSON.stringify({accounts:[{id:auth.tokens?.account_id??'fixture-account',workspace_backend_origin:'NO_CONSTRAINT',account_routing_override:'NO_CONSTRAINT',plan_type:'plus',name:'Synthetic workspace'}]}));return;}
   let raw = ''; for await (const chunk of req) raw += chunk;
   if (req.url.endsWith('/models')) {
     res.setHeader('content-type', 'application/json');
@@ -126,7 +126,17 @@ const config = async () => parse(await readFile(join(home, 'config.toml'), 'utf8
 const pass = message => { checks.push(message); console.log('PASS ' + message); };
 async function account() {
   if (!hasCli) return;
-  const child = spawn(command, [...cliPrefix, 'app-server', '-c', 'cli_auth_credentials_store="file"'], { cwd: workspace, env: cliEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  // Workspace discovery reloads file-backed configuration. Keep its synthetic
+  // control endpoint in a disposable CLI copy, not in Deck's generated routing.
+  const accountHome = realRead ? home : await mkdtemp(join(root, 'account-read-'));
+  const originalConfig = await readFile(join(home, 'config.toml'), 'utf8');
+  if (!realRead) {
+    const copied = parse(originalConfig);
+    copied.chatgpt_base_url = controlBase + '/official';
+    await writeFile(join(accountHome, 'config.toml'), stringify(copied));
+    await writeFile(join(accountHome, 'auth.json'), await readFile(join(home, 'auth.json')));
+  }
+  const child = spawn(command, [...cliPrefix, 'app-server', '-c', 'cli_auth_credentials_store="file"'], { cwd: workspace, env: { ...cliEnv, CODEX_HOME: accountHome }, stdio: ['pipe', 'pipe', 'pipe'] });
   let stderr = ''; child.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-4000); });
   let sequence = 0; const pending = new Map();
   createInterface({ input: child.stdout }).on('line', line => {
@@ -146,7 +156,11 @@ async function account() {
     const result = await call('account/read', { refreshToken: false });
     assert.equal(result.error, undefined);
     return result.result;
-  } finally { child.kill(); await once(child, 'exit'); }
+  } finally {
+    child.kill(); await once(child, 'exit');
+    assert.equal(await readFile(join(home, 'config.toml'), 'utf8'), originalConfig);
+    if (!realRead) await rm(accountHome, { recursive: true, force: true });
+  }
 }
 async function cliReply(args) {
   const child = spawn(command, [...cliPrefix, ...args], { cwd: workspace, env: cliEnv, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -254,8 +268,12 @@ try {
   assert.equal((await config()).openai_base_url, undefined);
   if (sourceAuth) assert.deepEqual(await readFile(sourceAuth), originalAuth);
   pass('restart and explicit return to official clear stale URL overrides and preserve the account and exact source credentials');
+  if (hasCli && !realRead) {
+    assert.ok(discoveryRequests > 0, 'installed CLI must perform actual local workspace discovery');
+    pass('workspace discovery uses a disposable control-plane copy without changing generated model routing');
+  }
   passed = true;
-  console.log(JSON.stringify({ passed, checks, installedCodex: !!hasCli, accountReadStatus: hasCli ? 'passed' : 'not-run', realAccountReadOnly: realRead, scope: 'isolated native backend; local upstream only; account/read never refreshes credentials' }));
+  console.log(JSON.stringify({ passed, checks, discoveryRequests, installedCodex: !!hasCli, accountReadStatus: hasCli ? 'passed' : 'not-run', realAccountReadOnly: realRead, scope: 'isolated native backend; local upstream only; account/read uses a disposable control-plane copy and never refreshes credentials' }));
 } finally {
   await app?.stop();
   controlServer.closeAllConnections();await new Promise(resolve=>controlServer.close(resolve));cleanTLS();await rm(tls,{recursive:true,force:true});

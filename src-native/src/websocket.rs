@@ -75,7 +75,7 @@ pub(super) async fn upgrade(
     parts: &mut axum::http::request::Parts,
 ) -> Response {
     let Some(provider) = route.provider.as_ref() else {
-        return protocol_error(404, "responses", "Codex route is disabled");
+        return client_access::reject(&route, "codex", "responses");
     };
     if !parts.uri.path().ends_with("/responses") {
         return protocol_error(404, "responses", "Unknown WebSocket route");
@@ -186,6 +186,7 @@ pub(super) async fn upgrade(
         let mut continuation_body:Option<Value>=None;
         let mut session:Option<String>=None;
         let mut tool_observer:Option<tool_wait::Observer>=None;
+        let mut search_tidy=false;
         let mut route_check=tokio::time::interval(Duration::from_millis(100));
         let changed=|| routes.read().map(|current|scoped_client.as_ref().map_or(current.provider.as_ref(),|id|current.clients.get(id)).is_none_or(|next|
             next.id!=provider.id || next.base_url!=provider.base_url || next.adapter!=provider.adapter
@@ -216,8 +217,10 @@ pub(super) async fn upgrade(
                                     let (expanded,recovered)=match continuation::prepare(&route.root,&route.codex_home,&provider,session.as_deref().unwrap_or(""),&selected,false).await{Ok(value)=>value,Err(error)=>{let _=downstream.send(Down::Text(json!({"type":"error","error":{"type":"context_unavailable","message":error}}).to_string().into())).await;continue;}};
                                     let mut expanded=match portable_summary::prepare(&route,&headers,session.as_deref().unwrap_or(""),&provider,expanded,recovered).await{Ok(body)=>body,Err(error)=>{let _=downstream.send(Down::Text(json!({"type":"error","error":{"type":"context_unavailable","message":error}}).to_string().into())).await;continue;}};
                                     expanded=match continuation::strict_responses(&expanded){Ok(value)=>value,Err(error)=>{let _=downstream.send(Down::Text(json!({"type":"error","error":{"type":"context_unavailable","message":error}}).to_string().into())).await;continue;}};
-                                    let admitted=match route.activity.enter(){Ok(lease)=>lease,Err(error)=>{let _=downstream.send(Down::Text(json!({"type":"error","error":{"type":"gateway_stopping","message":error}}).to_string().into())).await;continue;}};
+                                    let admitted=match route.activity.enter(){Ok(lease)=>lease,Err(_)=>{let _=downstream.send(Down::Text(json!({"type":"error","error":{"type":"gateway_stopping","message":client_messages::trace_stopped(&client_messages::language(&route.store))}}).to_string().into())).await;continue;}};
                                     active_lease=Some(admitted);
+                                    // Third-party Responses services get Codex's tool search as a function.
+                                    search_tidy=!provider.official&&!provider.oauth&&protocol::search_as_function(&mut expanded);
                                     forwarded=expanded.to_string();continuation_body=Some(expanded);
                                     if let Some(old)=capture.take(){old.finish(None);}
                                     let index=route.count.fetch_add(1,Ordering::Relaxed)+1;let started=millis();
@@ -249,20 +252,27 @@ pub(super) async fn upgrade(
                     let translated=match message {
                         Up::Text(text)=>{
                             if let Some(ref mut guard)=capture { guard.chunk(format!("data: {text}\n\n").as_bytes()); }
-                            if let (Some(observer),Some(guard),Ok(value))=(tool_observer.as_mut(),capture.as_ref(),serde_json::from_str::<Value>(text.as_str())) { observer.event(&value,&guard.raw); }
+                            // Codex runs the restored tool_search_call, so track that form.
+                            let mut client_text=text.to_string();
+                            if search_tidy {
+                                if let Ok(mut value)=serde_json::from_str::<Value>(text.as_str()) {
+                                    if protocol::restore_search_calls(&mut value) { client_text=value.to_string(); }
+                                }
+                            }
+                            if let (Some(observer),Some(guard),Ok(value))=(tool_observer.as_mut(),capture.as_ref(),serde_json::from_str::<Value>(&client_text)) { observer.event(&value,&guard.raw); }
                             if let Ok(value)=serde_json::from_str::<Value>(text.as_str()) {
                                 if ["response.completed","response.incomplete","response.failed"].contains(&super::text(&value,"type")) {
                                     if let Some(mut guard)=capture.take() {
-                                        let assembled=if !guard.overflow {protocol::collapse_sse(&String::from_utf8_lossy(&guard.raw),"responses",super::text(&guard.record["request"],"model")).ok()} else {None};
+                                        let assembled=if !guard.overflow {protocol::collapse_sse(&String::from_utf8_lossy(&guard.raw),"responses",super::text(&guard.record["request"],"model")).ok().map(|mut value|{if search_tidy{protocol::restore_search_calls(&mut value);}value})} else {None};
                                         if assembled.is_none() && value["type"] != "response.failed" {guard.record["error"]=json!("上游 Responses 输出项未完整结束，未发布续接缓存");}
                                         if let (Some(body),Some(response))=(continuation_body.take(),assembled.as_ref()) {
-                                            if let Err(error)=continuation::save(&route.root,&provider,session.as_deref().unwrap_or(""),&body,response,super::text(&guard.record["request"],"clientModel")){guard.record["contextChanges"]["cacheWarning"]=json!(error);}
+                                            if let Err(error)=continuation::save_stream(&route.root,&provider,session.as_deref().unwrap_or(""),&body,response,super::text(&guard.record["request"],"clientModel"),&guard.raw){guard.record["contextChanges"]["cacheWarning"]=json!(error);}
                                         }
                                         guard.finish(assembled.or_else(||value.get("response").cloned()));
                                     }
                                 }
                             }
-                            Down::Text(text.to_string().into())
+                            Down::Text(client_text.into())
                         },Up::Binary(data)=>Down::Binary(data),Up::Ping(data)=>Down::Ping(data),Up::Pong(data)=>Down::Pong(data),Up::Close(_)=>Down::Close(None),Up::Frame(_)=>continue
                     };
                     if downstream.send(translated).await.is_err(){break;}

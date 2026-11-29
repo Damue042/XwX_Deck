@@ -121,18 +121,6 @@ impl Pilot {
         }
         serde_json::to_string_pretty(&value).map_err(err)
     }
-    pub(super) fn check_settings_source(&self) -> Result<()> {
-        if let Some(ref error) = self.settings_problem {
-            return Err(error.clone());
-        }
-        if let Some(source) = read(&self.root.join("settings.json"))? {
-            let value: Value = serde_json::from_str(&source).map_err(err)?;
-            if !value.is_object() {
-                return Err("设置不是对象，原文件已保留".into());
-            }
-        }
-        Ok(())
-    }
     pub(super) fn persist(&self) -> Result<()> {
         let desired: Value =
             serde_json::from_str(&Self::settings_document(&self.settings)?).map_err(err)?;

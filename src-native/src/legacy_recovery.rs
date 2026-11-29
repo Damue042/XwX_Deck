@@ -142,6 +142,9 @@ fn restore(record: &Value, current: &str) -> Result<(String, Vec<String>, bool)>
         let mut changed = false;
         for field in &fields {
             let key = text(field, "key");
+            if field["format"] == "json-env" && super::clients::CLAUDE_RETIRED_KEYS.contains(&key) {
+                continue; // Archived ledger retains the old value; current user policy wins.
+            }
             if field["format"] != "json-env" || !super::clients::CLAUDE_KEYS.contains(&key) {
                 return Err("旧版 Claude 恢复包含未知字段，账本已保留".into());
             }
@@ -592,6 +595,23 @@ mod tests {
         assert!(next.contains("https://api.example/v1"));
         assert!(conflicts.is_empty());
         assert!(!local);
+    }
+    #[test]
+    fn retired_claude_policies_are_not_reapplied_from_legacy_records() {
+        let record = json!({"client":"claude","version":2,"writtenLocalUrl":"http://127.0.0.1:44233","fields":[
+            {"format":"json-env","key":"CLAUDE_CODE_SUBAGENT_MODEL","previous":{"present":true,"value":"old"}},
+            {"format":"json-env","key":"CLAUDE_CODE_AUTO_COMPACT_WINDOW","previous":{"present":true,"value":"64000"}}
+        ]});
+        for current in [
+            r#"{"env":{"CLAUDE_CODE_SUBAGENT_MODEL":"new","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"32000"}}"#,
+            "{}",
+        ] {
+            let (next, _, _) = restore(&record, current).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&next).unwrap(),
+                serde_json::from_str::<Value>(current).unwrap()
+            );
+        }
     }
     #[test]
     fn malformed_or_unowned_fields_fail_without_overwrite() {

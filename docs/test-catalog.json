@@ -582,7 +582,8 @@
           "tools/native/provider-validation-test.mjs",
           "tools/native/protocol-test.mjs",
           "tools/native/model-metadata-consumption-test.mjs",
-          "tools/native/routing-consumption-test.mjs"
+          "tools/native/routing-consumption-test.mjs",
+          "tools/native/claude-safeguards-test.mjs"
         ],
         "mappingStatus": "entry-points-only",
         "gap": "脚本验证工程合同。真实授权、账单与物理操作分别补验。"

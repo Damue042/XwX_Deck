@@ -27,7 +27,7 @@ function tourSteps(): readonly TourStep[] { return [
     page: 'models',
     selector: '#page-models .models-switch',
     title: '给客户端选模型',
-    lead: '为不同客户端选择服务和模型，Deck 会写好对应配置'
+    lead: '添加客户端后，在对应标签中选择模型服务和模型'
   },
   {
     page: 'signal',

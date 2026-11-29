@@ -17,39 +17,22 @@ function historyResultText(
   enabled: boolean
 ): string {
   if (!history) return enabled ? t('已开启会话历史管理') : t('已关闭会话历史管理');
-  const locked = history.skippedLockedJsonlFiles + history.skippedLockedStateDbs;
-  if (history.skippedReason === 'live_not_target') {
-    return t('当前 ChatGPT 配置未使用 xwx_deck，未迁移会话');
-  }
-  if (history.skippedReason === 'locked_history') {
-    return t("{0} 项历史正在被 ChatGPT 使用，XwX Deck 稍后会自动重试", locked);
-  }
-  if (history.skippedReason === 'restore_deferred') {
-    return enabled
-      ? t('ChatGPT 正在运行；已开启管理，完全退出 ChatGPT 后自动迁移')
-      : t('ChatGPT 正在运行；完全退出后自动恢复迁移前分类');
-  }
-  if (history.skippedReason === 'no_matching_history') {
-    return t('没有需要迁移的现有会话');
-  }
-  if (history.skippedReason === 'no_backup_ledger') {
-    return t('没有可恢复的迁移前分类记录');
-  }
-  if (history.skippedReason === 'nothing_to_restore') {
-    return t('会话已经恢复为迁移前的分类');
-  }
   const files = enabled ? history.migratedJsonlFiles : history.restoredJsonlFiles;
   const rows = enabled ? history.migratedStateRows : history.restoredStateRows;
-  const skipped = locked ? t("；另有 {0} 项正在使用，稍后自动重试", locked) : '';
+  if (!files && !rows) {
+    return enabled ? t('没有需要迁移的现有会话') : t('没有可恢复的迁移前分类记录');
+  }
   return enabled
-    ? t("已迁移 {0} 个会话文件、{1} 条侧边栏索引到 xwx_deck{2}", files, rows, skipped)
-    : t("已恢复 {0} 个会话文件、{1} 条侧边栏索引{2}", files, rows, skipped);
+    ? t('已迁移 {0} 个会话文件、{1} 条侧边栏索引', files, rows)
+    : t('已恢复 {0} 个会话文件、{1} 条侧边栏索引{2}', files, rows, '');
 }
 
 export function CodexEnhancements({ enhancements, usageOnly = false, onUpdate, onAfterUpdate }: Props): React.ReactElement {
   useLanguage();
   const [busyAuth, setBusyAuth] = React.useState(false);
   const [busyHistory, setBusyHistory] = React.useState(false);
+  const historyRevision = React.useRef(0);
+  const historyBusyRef = React.useRef(false);
   const authBusyRef = React.useRef(false);
   const authRevisionRef = React.useRef(0);
   const confirm = useConfirm();
@@ -110,7 +93,33 @@ export function CodexEnhancements({ enhancements, usageOnly = false, onUpdate, o
       clearTraceDetails: result.secondaryChecked === true });
   }, [confirmChecked, enhancements.preserveOfficialLogin, saveAuth, usageOnly]);
 
-  const handleHistory = React.useCallback(async () => {
+  const saveHistory = async (enabled: boolean, restoreExisting: boolean, revision: number) => {
+    if (historyBusyRef.current) return;
+    historyBusyRef.current = true;
+    setBusyHistory(true);
+    try {
+      const next = await onUpdate({
+        unifySessionHistory: enabled,
+        migrateExisting: enabled,
+        restoreExisting,
+      });
+      const failure = next.historyError ?? next.history?.error;
+      if (failure) throw new Error(failure);
+      showToast(historyResultText(next.history, enabled), 'success', 'codex-history');
+    } catch (error) {
+      showErrorToast(t('无法更新 ChatGPT 会话历史设置'), error, 'codex-history', {
+        actionProps: { type: 'button', children: t('重试'), onClick: () => {
+          if (revision === historyRevision.current) void saveHistory(enabled, restoreExisting, revision);
+        } },
+      });
+    } finally {
+      historyBusyRef.current = false;
+      setBusyHistory(false);
+    }
+    onAfterUpdate?.();
+  };
+
+  const handleHistory = async () => {
     if (busyHistory) return;
     const enabled = !enhancements.unifySessionHistory;
     let restoreExisting = false;
@@ -118,16 +127,14 @@ export function CodexEnhancements({ enhancements, usageOnly = false, onUpdate, o
     if (enabled) {
       const accepted = await confirm({
         title: t('管理已有会话？'),
-        body: t('已有会话将归入 xwx_deck，切换服务后仍可见。操作前会备份。'),
+        body: t('已有会话将归入 Codex 当前使用的提供商。操作前会备份。'),
         confirmText: t('开启')
       });
       if (!accepted) return;
     } else {
-      // The cached backup flag may predate a background migration. Let the
-      // restore operation check the current ledger instead of hiding the choice.
       const result = await confirmChecked({
         title: t('停止管理会话？'),
-        body: t('停止后不再自动迁移。可同时恢复迁移前分类。'),
+        body: t('可同时恢复迁移前分类。'),
         checkboxLabel: t('恢复迁移前分类'),
         checkboxDefaultChecked: true,
         confirmText: t('关闭')
@@ -136,28 +143,8 @@ export function CodexEnhancements({ enhancements, usageOnly = false, onUpdate, o
       restoreExisting = result.checked;
     }
 
-    setBusyHistory(true);
-    try {
-      const next = await onUpdate({
-        unifySessionHistory: enabled,
-        migrateExisting: enabled,
-        restoreExisting
-      });
-      showToast(historyResultText(next.history, enabled));
-      onAfterUpdate?.();
-    } catch (error) {
-      showErrorToast(t('无法更新 ChatGPT 会话历史设置'), error);
-    } finally {
-      setBusyHistory(false);
-    }
-  }, [
-    busyHistory,
-    confirm,
-    confirmChecked,
-    enhancements.unifySessionHistory,
-    onAfterUpdate,
-    onUpdate
-  ]);
+    await saveHistory(enabled, restoreExisting, ++historyRevision.current);
+  };
 
   return (
     <div className="group">

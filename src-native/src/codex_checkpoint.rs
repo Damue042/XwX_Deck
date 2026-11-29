@@ -199,6 +199,48 @@ pub(super) fn read_hash(
     if thread.is_empty() || thread.len() > 128 || seal.is_empty() {
         return Ok(None);
     }
+    let Some(canonical) = indexed_path(home, thread)? else {
+        return Ok(None);
+    };
+    let file = fs::File::open(&canonical).map_err(err)?;
+    let before = file.metadata().map_err(err)?;
+    let mut reader = BufReader::new(file);
+    let mut line = vec![];
+    if !record(&mut reader, &mut line)? {
+        return Ok(None);
+    }
+    let metadata: Value =
+        serde_json::from_slice(&line).map_err(|_| "原对话元信息损坏，未自动恢复")?;
+    if metadata["type"] != "session_meta" || metadata["payload"]["id"] != thread {
+        return Ok(None);
+    }
+    let provider = text(&metadata["payload"], "model_provider").to_string();
+    if provider.is_empty() {
+        return Ok(None);
+    }
+    if !recover {
+        return Ok(Some(Checkpoint {
+            provider,
+            input: None,
+        }));
+    }
+    let restored = match boundary(&mut reader, &canonical, &before, seal)? {
+        Some((start, end)) => recover_window(&mut reader, start, end)?,
+        None => None,
+    };
+    let after = fs::metadata(&canonical).map_err(err)?;
+    if before.len() != after.len()
+        || before.modified().map_err(err)? != after.modified().map_err(err)?
+    {
+        return Err("原对话历史正在变化，请重试续接；原文件未修改".into());
+    }
+    Ok(Some(Checkpoint {
+        provider,
+        input: restored,
+    }))
+}
+
+pub(super) fn indexed_path(home: &Path, thread: &str) -> Result<Option<PathBuf>> {
     let mut indexed = None;
     for entry in fs::read_dir(home).map_err(err)? {
         let entry = entry.map_err(err)?;
@@ -239,42 +281,7 @@ pub(super) fn read_hash(
     {
         return Err("原对话历史路径不在客户端受管目录，未读取正文".into());
     }
-    let file = fs::File::open(&canonical).map_err(err)?;
-    let before = file.metadata().map_err(err)?;
-    let mut reader = BufReader::new(file);
-    let mut line = vec![];
-    if !record(&mut reader, &mut line)? {
-        return Ok(None);
-    }
-    let metadata: Value =
-        serde_json::from_slice(&line).map_err(|_| "原对话元信息损坏，未自动恢复")?;
-    if metadata["type"] != "session_meta" || metadata["payload"]["id"] != thread {
-        return Ok(None);
-    }
-    let provider = text(&metadata["payload"], "model_provider").to_string();
-    if provider.is_empty() {
-        return Ok(None);
-    }
-    if !recover {
-        return Ok(Some(Checkpoint {
-            provider,
-            input: None,
-        }));
-    }
-    let restored = match boundary(&mut reader, &canonical, &before, seal)? {
-        Some((start, end)) => recover_window(&mut reader, start, end)?,
-        None => None,
-    };
-    let after = fs::metadata(&canonical).map_err(err)?;
-    if before.len() != after.len()
-        || before.modified().map_err(err)? != after.modified().map_err(err)?
-    {
-        return Err("原对话历史正在变化，请重试续接；原文件未修改".into());
-    }
-    Ok(Some(Checkpoint {
-        provider,
-        input: restored,
-    }))
+    Ok(Some(canonical))
 }
 
 #[cfg(test)]

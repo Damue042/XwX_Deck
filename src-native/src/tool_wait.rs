@@ -42,6 +42,8 @@ pub(super) struct Observer {
     scan: usize,
     partial: bool,
     finished: bool,
+    converted_responses: bool,
+    delivered_call: bool,
     gemini_calls: Vec<Value>,
     opaque: bool,
 }
@@ -347,12 +349,17 @@ impl Observer {
             scan: 0,
             partial: false,
             finished: false,
+            converted_responses: false,
+            delivered_call: false,
             gemini_calls: vec![],
             opaque,
         }
     }
     pub fn transport(&mut self, sse: bool) {
         self.sse = sse;
+    }
+    pub fn converted_responses(&mut self) {
+        self.converted_responses = self.wire == "responses";
     }
     pub fn native_request(&mut self, body: &Value) {
         if self.wire != "responses" || text(body, "model").is_empty() {
@@ -503,6 +510,19 @@ impl Observer {
             return;
         }
         let kind = text(value, "type");
+        if self.converted_responses {
+            if kind == "response.output_item.done" && is_call(&value["item"]) {
+                self.delivered_call = true;
+            } else if kind == "response.failed" && !self.delivered_call {
+                // The bridge can emit argument deltas before terminal
+                // validation, but the client received no executable item.
+                self.activity.tools(|pending| {
+                    pending.groups.remove(&self.token);
+                });
+                self.finished = true;
+                return;
+            }
+        }
         let tool = (["response.output_item.added", "response.output_item.done"].contains(&kind)
             && is_call(&value["item"]))
             || (kind == "content_block_start" && value["content_block"]["type"] == "tool_use")

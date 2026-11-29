@@ -231,6 +231,29 @@ mod tests {
         assert_eq!(doc(&official).unwrap()["model"].as_str(), Some("external"));
     }
     #[test]
+    fn claude_retired_policy_keys_never_restore_stale_ledger_values() {
+        let old = json!({"env":{"CLAUDE_CODE_SUBAGENT_MODEL":"old-model","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"64000","ANTHROPIC_BASE_URL":"local"}});
+        for env in [
+            json!({}),
+            json!({"CLAUDE_CODE_SUBAGENT_MODEL":"new-model","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"32000"}),
+            json!({"CLAUDE_CODE_SUBAGENT_MODEL":null,"CLAUDE_CODE_AUTO_COMPACT_WINDOW":""}),
+        ] {
+            let current = json!({"model":"haiku","permissions":{"defaultMode":"auto"},"nested":[null,{"keep":[true,"中文"]}],"env":env});
+            let repaired: Value = serde_json::from_str(
+                &claude_owned(&current.to_string(), &old.to_string()).unwrap(),
+            )
+            .unwrap();
+            for key in clients::CLAUDE_RETIRED_KEYS {
+                assert_eq!(repaired["env"].get(*key), current["env"].get(*key));
+            }
+            for key in ["model", "permissions", "nested"] {
+                assert_eq!(repaired[key], current[key]);
+            }
+            assert_eq!(repaired["env"]["ANTHROPIC_BASE_URL"], "local");
+        }
+    }
+
+    #[test]
     fn preserve_unowned_claude_fields_and_rebuild_malformed_targets() {
         let output = claude_owned(r#"{"permissions":{"allow":["Read"]},"env":{"ANTHROPIC_BASE_URL":"external","MY_VAR":"keep"}}"#, r#"{"env":{"ANTHROPIC_BASE_URL":"local","ANTHROPIC_MODEL":"saved"}}"#).unwrap();
         let value: Value = serde_json::from_str(&output).unwrap();

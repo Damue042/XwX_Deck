@@ -38,26 +38,47 @@ pub(crate) fn validated_directory(root: &Path, path: &Path) -> Result<PathBuf> {
     Pilot::directory(root, &path.to_string_lossy(), "")
 }
 
-fn files(directory: &Path, output: &mut Vec<PathBuf>) -> Result<()> {
-    if !directory.exists() {
-        return Ok(());
-    }
-    Pilot::directory_path(directory, &directory.to_string_lossy(), "")?;
-    for entry in fs::read_dir(directory).map_err(err)? {
-        let entry = entry.map_err(err)?;
-        let info = entry.file_type().map_err(err)?;
-        if info.is_symlink() {
-            return Err("数据目录包含重定向，原文件已保留".into());
-        }
-        if info.is_dir() {
-            files(&entry.path(), output)?;
-        } else if info.is_file() {
+fn files(directory: &Path, output: &mut Vec<PathBuf>, skipped: &mut usize) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        *skipped += usize::from(directory.exists());
+        return;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            *skipped += 1;
+            continue;
+        };
+        let Ok(info) = entry.file_type() else {
+            *skipped += 1;
+            continue;
+        };
+        if info.is_dir() && !info.is_symlink() {
+            files(&entry.path(), output, skipped);
+        } else if info.is_file() && !info.is_symlink() {
             output.push(entry.path());
         } else {
-            return Err("数据目录包含非普通文件，原文件已保留".into());
+            *skipped += 1;
         }
     }
-    Ok(())
+}
+
+fn replace_file(target: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
+    let temporary = target.with_extension(format!("storage-{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&temporary);
+    let result = (|| {
+        let mut output = fs::File::create(&temporary).map_err(err)?;
+        write(&mut output)?;
+        output.sync_all().map_err(err)?;
+        drop(output);
+        if target.exists() {
+            let _ = fs::remove_file(target);
+        }
+        fs::rename(&temporary, target).map_err(err)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn remove_empty_directories(path: &Path) {
@@ -72,22 +93,6 @@ fn remove_empty_directories(path: &Path) {
         }
         let _ = fs::remove_dir(path);
     }
-}
-
-fn digest(path: &Path, progress: &mut impl FnMut(u64)) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    let mut input = fs::File::open(path).map_err(err)?;
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let size = input.read(&mut buffer).map_err(err)?;
-        if size == 0 {
-            break;
-        }
-        hash.update(&buffer[..size]);
-        progress(size as u64);
-    }
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn rewrite_index(bytes: &[u8], source: &Path, destination: &Path) -> Result<Vec<u8>> {
@@ -173,29 +178,95 @@ impl Pilot {
         let Some(base) = installation_root() else {
             return Ok(Value::Null);
         };
-        if extension::defer_storage_migration(&self.root)? {
+        if self.settings.other.get("bulkStorageRepairRoot") == Some(&json!(base)) {
+            return Ok(Value::Null);
+        }
+        if extension::defer_storage_migration(&self.root).unwrap_or(false) {
             return Ok(json!({"destination":base,"deferred":true}));
         }
-        self.check_settings_source()?;
         if self.storage_moves(&base).is_empty() {
             return Ok(Value::Null);
         }
         Ok(json!({"destination":base}))
     }
-    pub fn migrate_storage(&mut self, progress: impl FnMut(Value)) -> Result<Value> {
+    pub fn migrate_storage(&mut self, repair: bool, progress: impl FnMut(Value)) -> Result<Value> {
+        if repair {
+            return Ok(self.repair_storage(progress));
+        }
         let base = installation_root().ok_or("当前程序没有有效的安装位置，未移动数据")?;
         self.migrate_storage_to(&base, progress)
+    }
+    /// Automatic repair always finishes: install directory, then the local
+    /// default directory, otherwise the current location stays in use.
+    fn repair_storage(&mut self, mut progress: impl FnMut(Value)) -> Value {
+        let mut errors = vec![];
+        if self.settings_problem.is_some() {
+            let path = self.root.join("settings.json");
+            if let Ok(Some(source)) = read(&path) {
+                let _ = self.save_backup("settings-backup", "json", &source);
+            }
+            self.settings = Settings::default();
+            self.settings_problem = None;
+            if let Err(error) =
+                Self::settings_document(&self.settings).and_then(|text| write(&path, &text))
+            {
+                errors.push(format!("重建设置失败：{error}"));
+            }
+        }
+        let base = installation_root();
+        let fallback = self.root.join("XwXTrace");
+        let mut targets: Vec<PathBuf> = base.iter().cloned().collect();
+        if !targets.contains(&fallback) {
+            targets.push(fallback);
+        }
+        for target in &targets {
+            match self.migrate_storage_to(target, &mut progress) {
+                Ok(mut state) => {
+                    if let Some(base) = base.as_ref().filter(|base| *base != target) {
+                        self.settings
+                            .other
+                            .insert("bulkStorageRepairRoot".into(), json!(base));
+                        if let Err(error) = self.persist() {
+                            errors.push(format!("保存修复位置失败：{error}"));
+                        }
+                    }
+                    let report = &mut state["storageMigrationResult"];
+                    if report.is_object() {
+                        report["repairDestination"] = json!(target);
+                        if !errors.is_empty() {
+                            report["repairError"] = json!(errors.join("；"));
+                        }
+                    }
+                    return state;
+                }
+                Err(error) => errors.push(format!("{}：{error}", target.display())),
+            }
+        }
+        if let Some(base) = &base {
+            self.settings
+                .other
+                .insert("bulkStorageRepairRoot".into(), json!(base));
+            if let Err(error) = self.persist() {
+                errors.push(format!("保存当前位置失败：{error}"));
+            }
+        }
+        let report = json!({"keptCurrentLocation":true,"traceRoot":self.trace_root(),"logRoot":self.log_root(),"repairError":errors.join("；"),"failed":[],"skipped":0,"cleanupPending":0});
+        let _ = write(
+            &self.root.join("storage-migration-result.json"),
+            &report.to_string(),
+        );
+        progress(
+            json!({"phase":"complete","percent":100,"processedBytes":0,"totalBytes":0,"completedFiles":0,"totalFiles":0}),
+        );
+        let mut state = self.state();
+        state["storageMigrationResult"] = report;
+        state
     }
     pub(super) fn migrate_storage_to(
         &mut self,
         base: &Path,
         mut emit: impl FnMut(Value),
     ) -> Result<Value> {
-        self.check_settings_source()?;
-        if self.gateway.is_some() {
-            return Err("请先停止 Trace，再迁移数据".into());
-        }
-        let expected = self.settings_source.lock().map_err(err)?.clone();
         let moves = self.storage_moves(base);
         if moves.is_empty() {
             return Ok(self.state());
@@ -207,12 +278,19 @@ impl Pilot {
         }
         prepare_directory(&self.root, base)?;
         let mut entries = vec![];
+        let mut skipped = 0;
         for (_, source, destination) in &moves {
             let mut found = vec![];
-            files(source, &mut found)?;
+            files(source, &mut found, &mut skipped);
             for path in found {
-                let target = destination.join(path.strip_prefix(source).map_err(err)?);
-                entries.push((path, target, source.clone(), destination.clone()));
+                if let Ok(relative) = path.strip_prefix(source) {
+                    entries.push((
+                        path.clone(),
+                        destination.join(relative),
+                        source.clone(),
+                        destination.clone(),
+                    ));
+                }
             }
         }
         // Copy payloads before the index, so every published reference has a file.
@@ -220,13 +298,12 @@ impl Pilot {
             .sort_by_key(|(source, _, _, _)| source.file_name().is_some_and(|n| n == "index.json"));
         let total = entries
             .iter()
-            .map(|(p, _, _, _)| fs::metadata(p).map(|m| m.len()).map_err(err))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
+            .filter_map(|(path, _, _, _)| fs::metadata(path).ok().map(|m| m.len()))
             .sum::<u64>()
-            .saturating_mul(8);
+            .max(1);
         let mut done = 0u64;
-        let mut retained = vec![];
+        let mut copied = vec![];
+        let mut failed = vec![];
         for (number, (source, target, old_root, new_root)) in entries.iter().enumerate() {
             let mut advance = |bytes: u64| {
                 done = done.saturating_add(bytes);
@@ -234,92 +311,48 @@ impl Pilot {
                     json!({"phase":"merging","percent":done.saturating_mul(100).checked_div(total).unwrap_or(0).min(99),"processedBytes":done,"totalBytes":total,"completedFiles":number,"totalFiles":entries.len()}),
                 );
             };
-            Self::directory(
-                &self.root,
-                &target.parent().ok_or("无效目标目录")?.to_string_lossy(),
-                "",
-            )?;
-            let original = digest(source, &mut advance)?;
             let index = new_root.file_name().is_some_and(|name| name == "traces")
                 && source == &old_root.join("index.json");
-            let rewritten = if index {
-                Some(rewrite_index(
-                    &fs::read(source).map_err(err)?,
-                    old_root,
-                    new_root,
-                )?)
-            } else {
-                None
-            };
-            if let Some(bytes) = &rewritten {
-                let index: Value = serde_json::from_slice(bytes).map_err(err)?;
-                for session in index["sessions"].as_array().unwrap() {
-                    if let Some(path) = session["jsonlPath"].as_str() {
-                        let path = Path::new(path);
-                        if path.starts_with(new_root) && !path.is_file() {
-                            return Err("Trace 历史文件缺失，原索引保留；请先修复历史再迁移".into());
-                        }
-                    }
-                }
-            }
-            if target.exists() {
+            let result = (|| -> Result<()> {
+                let parent = target.parent().ok_or("无效目标目录")?;
+                Self::directory(&self.root, &parent.to_string_lossy(), "")?;
                 if index {
-                    if fs::read(target).map_err(err)? != *rewritten.as_ref().unwrap() {
-                        return Err(
-                            "目标 Trace 索引已有不同内容，两个目录均保留；请选择其他目录后重试"
-                                .into(),
-                        );
-                    }
-                } else if digest(target, &mut advance)? != original {
-                    return Err("目标目录已有同名不同文件，两个版本均保留".into());
-                }
-            } else {
-                let temporary =
-                    target.with_extension(format!("storage-{}.tmp", std::process::id()));
-                let mut output = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temporary)
-                    .map_err(err)?;
-                let copied = (|| -> Result<()> {
-                    if let Some(bytes) = &rewritten {
-                        output.write_all(bytes).map_err(err)?;
-                    } else {
+                    let bytes = fs::read(source).map_err(err)?;
+                    let bytes = rewrite_index(&bytes, old_root, new_root).unwrap_or(bytes);
+                    replace_file(target, |output| output.write_all(&bytes).map_err(err))?;
+                    advance(bytes.len() as u64);
+                } else {
+                    replace_file(target, |output| {
                         let mut input = fs::File::open(source).map_err(err)?;
                         let mut buffer = [0; 64 * 1024];
                         loop {
                             let size = input.read(&mut buffer).map_err(err)?;
                             if size == 0 {
-                                break;
+                                return Ok(());
                             }
                             output.write_all(&buffer[..size]).map_err(err)?;
                             advance(size as u64);
                         }
-                    }
-                    output.sync_all().map_err(err)?;
-                    if let Some(bytes) = &rewritten {
-                        if fs::read(&temporary).map_err(err)? != *bytes {
-                            return Err("Trace 索引复制校验失败，原文件已保留".into());
-                        }
-                    }
-                    if !index && digest(&temporary, &mut advance)? != original {
-                        return Err("复制校验失败，原文件已保留".into());
-                    }
-                    if digest(source, &mut advance)? != original {
-                        return Err("迁移期间源文件发生变化，原文件已保留，请重试".into());
-                    }
-                    fs::hard_link(&temporary, target).map_err(err)?;
-                    Ok(())
-                })();
-                drop(output);
-                let _ = fs::remove_file(&temporary);
-                copied?;
+                    })?;
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => copied.push(source.clone()),
+                Err(error) if index => {
+                    // The index is copied last; without it the new directory has no history.
+                    return Err(format!(
+                        "Trace 索引无法写入目标目录，原目录继续使用：{error}"
+                    ));
+                }
+                Err(error) => failed.push(json!({"path":source,"error":error})),
             }
-            let target_hash = rewritten
-                .as_ref()
-                .map(|bytes| storage::digest(bytes))
-                .unwrap_or_else(|| original.clone());
-            retained.push((source.clone(), original, target.clone(), target_hash));
+        }
+        if copied.is_empty() && !entries.is_empty() {
+            return Err(format!(
+                "目标目录无法写入，原目录继续使用：{}",
+                failed[0]["error"]
+            ));
         }
         let mut settings = self.settings.clone();
         settings
@@ -336,51 +369,27 @@ impl Pilot {
             Self::directory(&self.root, &target.to_string_lossy(), "")?;
         }
         let store = self.relocated_trace_store(PathBuf::from(&settings.trace_root))?;
-        let source = Self::settings_document(&settings)?;
-        let mut advance = |bytes: u64| {
-            done = done.saturating_add(bytes);
-            emit(
-                json!({"phase":"merging","percent":done.saturating_mul(100).checked_div(total).unwrap_or(0).min(99),"processedBytes":done,"totalBytes":total,"completedFiles":entries.len(),"totalFiles":entries.len()}),
-            );
-        };
-        for (path, original, target, target_hash) in &retained {
-            if digest(path, &mut advance)? != *original
-                || digest(target, &mut advance)? != *target_hash
-            {
-                return Err("文件在迁移期间发生变化，未切换目录；请重试".into());
-            }
+        let previous = std::mem::replace(&mut self.settings, settings);
+        if let Err(error) = self.persist() {
+            self.settings = previous;
+            return Err(error);
         }
-        write_checked(
-            &self.root.join("settings.json"),
-            expected.as_deref().unwrap_or(""),
-            &source,
-        )?;
-        self.settings = settings;
-        *self.settings_source.lock().map_err(err)? = Some(source);
         self.store = store;
         self.dashboard = None;
-        // Settings now point at verified copies. Never remove changed/new files.
         let mut cleanup_pending = 0;
-        for (path, original, target, target_hash) in retained {
-            if digest(&path, &mut advance).is_ok_and(|hash| hash == original)
-                && digest(&target, &mut advance).is_ok_and(|hash| hash == target_hash)
-            {
-                if fs::remove_file(path).is_err() {
-                    cleanup_pending += 1;
-                }
-            } else {
+        for path in copied {
+            if fs::remove_file(path).is_err() {
                 cleanup_pending += 1;
             }
         }
         for (_, source, _) in &moves {
             remove_empty_directories(source);
         }
-        let report =
-            json!({"destination":base,"files":entries.len(),"cleanupPending":cleanup_pending});
-        write(
+        let report = json!({"destination":base,"files":entries.len(),"cleanupPending":cleanup_pending,"skipped":skipped,"failed":failed});
+        let _ = write(
             &self.root.join("storage-migration-result.json"),
             &report.to_string(),
-        )?;
+        );
         emit(
             json!({"phase":"complete","percent":100,"processedBytes":total,"totalBytes":total,"completedFiles":entries.len(),"totalFiles":entries.len(),"cleanupPending":cleanup_pending}),
         );

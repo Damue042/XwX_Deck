@@ -35,6 +35,7 @@ if (!isolated && !acceptance && !productionCandidate && !readiness.productionRea
 const productName = isolated ? 'XwXDeck Rust Validation' : 'XwX Deck';
 const appId = isolated ? 'app.xwxdeck.validation' : 'app.xwxdeck.desktop';
 const root = resolve(pilot, '../..');
+if (process.platform === 'darwin' && !isolated) await editionBuild.checkDeviceDownloads?.(root);
 const initialSource = await sourceFingerprint(root);
 const initialGit = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' });
 if (initialGit.status !== 0) throw Error('无法确定原生构建来源提交。');
@@ -53,7 +54,8 @@ if(!version || !/^\d+\.\d+\.\d+$/.test(version))throw Error('Explicit validation
 const { cargo, env } = rustToolchain(root);
 env.XWX_NATIVE_PILOT = isolated ? '1' : '0';
 // rustToolchain supplies the default; keep an explicit isolated build cache.
-env.TAURI_CONFIG = JSON.stringify({ productName, version, identifier: appId, app: { windows: [{ label:'main', title:'XwX Deck', width:1040, height:560, minWidth:780, minHeight:480, decorations: process.platform === 'darwin', backgroundColor:'#f5f5f7', ...(process.platform === 'darwin' ? { titleBarStyle:'Visible' } : {}) }] } });
+const windowConfig = JSON.parse(await readFile(resolve(root, process.platform === 'darwin' ? 'src-native/tauri.macos.conf.json' : 'src-native/tauri.conf.json'), 'utf8')).app.windows;
+env.TAURI_CONFIG = JSON.stringify({ productName, version, identifier: appId, app: { windows: windowConfig.map(window => ({ ...window, decorations: process.platform === 'darwin' })) } });
 function run(command, args) {
   const result = spawnSync(command, args, { cwd: root, env, stdio: 'inherit' });
   if (result.error) throw result.error;

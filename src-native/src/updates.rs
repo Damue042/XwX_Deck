@@ -61,6 +61,46 @@ fn artifact_extension_matches(name: &str, platform: &str, portable: bool) -> boo
         name.ends_with(".dmg")
     }
 }
+fn busy(update: &Update) -> bool {
+    update.installing
+        || ["downloading", "installing", "ready"].contains(&text(&update.state, "status"))
+        || update.state["downloadPath"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+}
+/// Remove finished update files and every old program backup beside the
+/// running executable. Files still in use are skipped and retried next start.
+fn remove_leftovers(updates: &Path, executable: &Path) {
+    for entry in fs::read_dir(updates).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match fs::symlink_metadata(&path) {
+            Ok(info) if info.is_dir() => {
+                let _ = fs::remove_dir_all(&path);
+            }
+            Ok(_) => {
+                let _ = fs::remove_file(&path);
+            }
+            Err(_) => {}
+        }
+    }
+    let (Some(directory), Some(name)) = (
+        executable.parent(),
+        executable.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return;
+    };
+    let prefix = format!("{name}.previous-");
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix))
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
 impl Updates {
     pub fn new(root: PathBuf) -> Self {
         #[cfg(target_os = "windows")]
@@ -123,15 +163,20 @@ impl Updates {
         // Hold the updater lock through removal. A new download cannot move
         // from available to downloading while its directory is being cleared.
         let inner = self.inner.lock().map_err(err)?;
-        if inner.installing
-            || ["downloading", "installing", "ready"].contains(&text(&inner.state, "status"))
-            || inner.state["downloadPath"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-        {
+        if busy(&inner) {
             return Ok(None);
         }
         application_repair::remove_cache(&self.root.join("updates"))
+    }
+    /// Called after the running version has started successfully.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn remove_leftovers(&self, executable: &Path) {
+        let Ok(inner) = self.inner.lock() else {
+            return;
+        };
+        if !busy(&inner) {
+            remove_leftovers(&self.root.join("updates"), executable);
+        }
     }
     async fn manifest(&self) -> Result<Value> {
         source::manifest(&self.root).await
@@ -476,5 +521,46 @@ mod update_check_tests {
         assert!(second > first);
         assert_ne!(updates.inner.lock().unwrap().generation, first);
         assert_eq!(updates.inner.lock().unwrap().generation, second);
+    }
+    #[test]
+    fn startup_cleanup_removes_update_leftovers_and_old_backups_only() {
+        let root = std::env::temp_dir().join(format!("update-leftovers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let install = root.join("install");
+        let updates = root.join("data/updates");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(updates.join("startup-abc")).unwrap();
+        for name in [
+            "XwX-Deck-1.2.3-setup.exe",
+            "XwX-Deck-1.2.3-setup.install.log",
+            "xwx-setup-update-1.exe",
+            "xwx-setup-update-1.result.json",
+            "startup-abc/confirmed.json",
+        ] {
+            fs::write(updates.join(name), "old").unwrap();
+        }
+        for name in [
+            "XwX Deck.exe",
+            "XwX Deck.exe.previous-0123456789abcdef",
+            "XwX Deck.exe.previous-0123456789abcdef-held",
+            "uninstall.exe",
+            "keep.txt",
+        ] {
+            fs::write(install.join(name), "keep").unwrap();
+        }
+        let updater = Updates::new(root.join("data"));
+        updater.inner.lock().unwrap().state = json!({"status":"downloading"});
+        updater.remove_leftovers(&install.join("XwX Deck.exe"));
+        assert!(updates.join("XwX-Deck-1.2.3-setup.exe").exists());
+        updater.inner.lock().unwrap().state = json!({"status":"up-to-date"});
+        updater.remove_leftovers(&install.join("XwX Deck.exe"));
+        assert_eq!(fs::read_dir(&updates).unwrap().count(), 0);
+        let mut left: Vec<_> = fs::read_dir(&install)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["XwX Deck.exe", "keep.txt", "uninstall.exe"]);
+        fs::remove_dir_all(root).unwrap();
     }
 }

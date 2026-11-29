@@ -22,6 +22,7 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
   const [pickedClients, setPickedClients] = React.useState<readonly DownloadClientId[]>([]);
   const seenClients = React.useRef(new Set<DownloadClientId>());
   const [busy, setBusy] = React.useState(false);
+  const [scanning, setScanning] = React.useState(false);
   const [error, setError] = React.useState('');
   const specs = React.useRef<readonly ConfigurationImportSpec[] | undefined>(undefined);
   const manualPath = React.useRef('');
@@ -34,7 +35,7 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
   const scan = React.useCallback(async (refreshDetection = false) => {
     if (lock.current) return;
     const current = ++generation.current;
-    lock.current = true; setBusy(true); callbacks.current.onBusyChange(true); setError('');
+    setScanning(true); setError('');
     // Discovery is read-only and independent of configuration preview. A failed
     // client check must not prevent the user from importing a valid file.
     if (refreshDetection) void refreshClients?.();
@@ -47,7 +48,7 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
       const eligible = next.sources.flatMap(source => source.items.filter(item => ['new', 'paused', 'needs-login'].includes(item.status)));
       setPicked(current => current.filter(id => eligible.some(item => item.fingerprint === id)));
     } catch (failure) { if (current === generation.current) { callbacks.current.onDetected?.(-1); setError(failure instanceof Error ? failure.message : String(failure)); } }
-    finally { if (current === generation.current) { lock.current = false; setBusy(false); callbacks.current.onBusyChange(false); } }
+    finally { if (current === generation.current) setScanning(false); }
   }, [api, refreshClients]);
   React.useEffect(() => {
     if (visible) void scan();
@@ -66,14 +67,18 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
     if (chosen) await scan();
   };
   const apply = async () => {
-    if (!preview || (!picked.length && !selectedClients.length) || !api.importConfigurations || lock.current) return;
+    if ((!picked.length && !selectedClients.length) || !api.importConfigurations || lock.current) return;
     lock.current = true; setBusy(true); onBusyChange(true);
     try {
-      const result = await api.importConfigurations({ sources: preview.sources.map(({ source, path }) => ({ source, path })), targetDigest: preview.targetDigest, fingerprints: picked, clients: selectedClients });
+      const result = await api.importConfigurations({ sources: preview?.sources.map(({ source, path }) => ({ source, path })) ?? [], targetDigest: preview?.targetDigest, fingerprints: picked, clients: selectedClients });
       patch({ providers: result.providers, ...(result.modelClients ? { modelClients: result.modelClients } : {}) });
       const count = result.added.length + (result.addedAccounts?.length ?? 0);
       const clientCount = result.addedClients?.length ?? 0;
-      showToast(clientCount ? count ? t('已导入 {0} 个配置与账号，已添加 {1} 个客户端', count, clientCount) : t('已添加 {0} 个客户端', clientCount) : count ? t("已导入 {0} 个配置与账号", count) : t('所选配置已存在'), 'success', undefined, { actionProps: result.backupPath ? { children: t('查看备份'), onClick: () => openBackups(result.backupPath ?? undefined) } : undefined });
+      const title = clientCount && count ? t('已导入 {0} 个配置与账号，已添加 {1} 个客户端', count, clientCount)
+        : clientCount ? t('已添加 {0} 个客户端', clientCount)
+        : count ? t('已导入 {0} 个配置与账号', count)
+        : result.warning ? t('导入未完成') : t('所选配置已存在');
+      showToast(title, result.warning ? 'warning' : 'success', undefined, { description: result.warning, actionProps: result.backupPath ? { children: t('查看备份'), onClick: () => openBackups(result.backupPath ?? undefined) } : undefined });
       if (onImported) onImported(result);
       else onBack();
     } catch (failure) { showErrorToast(t('导入未完成'), failure); }
@@ -97,7 +102,7 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
     setPickedClients(current => [...new Set([...current, ...discovered])]);
   }, [detection.snapshot]);
   const hasSelection = picked.length > 0 || selectedClients.length > 0;
-  const cannotApply = !preview || !api.importConfigurations;
+  const cannotApply = !api.importConfigurations;
   const actions = <div className="configuration-import-actions">
     {(!onboarding || hasSelection) && <Button variant="outline" type="button" disabled={busy} onClick={onBack}>{onboarding ? t('跳过') : t('取消')}</Button>}
     <Button variant="default" type="button" disabled={busy || (!onboarding && !hasSelection) || (hasSelection && cannotApply)} onClick={() => { if (onboarding && !hasSelection) onBack(); else void apply(); }}>{busy ? t('处理中') : onboarding ? hasSelection ? picked.length ? t('导入并继续') : t('确认并继续') : t('继续') : picked.length ? t('导入') : t('确认')}</Button>
@@ -125,7 +130,7 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
           </Popover.Popup>
         </Popover.Positioner></Popover.Portal>
       </Popover.Root>
-      <RefreshButton className="configuration-close configuration-import-refresh" label={t("重新检测")} busy={busy || !!clientDetection?.checking} onClick={() => void scan(true)} />
+      <RefreshButton className="configuration-close configuration-import-refresh" label={t("重新检测")} busy={busy || scanning || !!clientDetection?.checking} onClick={() => void scan(true)} />
     </div>
     <div className="configuration-import-body">
       <section className="configuration-import-clients" aria-label={t('本机客户端')} aria-busy={detection.checking}>
@@ -143,7 +148,7 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
           : detection.snapshot?.available === false ? <p className="configuration-import-status">{t('当前环境暂不支持客户端检测')}</p>
           : detection.snapshot && !installedClients.length ? <p className="configuration-import-status">{t('未检测到已安装客户端')}</p> : null}
       </section>
-      {busy && !preview && <p className="configuration-import-status" role="status">{t("正在读取本地配置…")}</p>}
+      {scanning && !preview && <p className="configuration-import-status" role="status">{t("正在读取本地配置…")}</p>}
       {error && <p className="provider-field-error" role="alert">{error}</p>}
       {problems.map(source => {
         const label = t(source.name);

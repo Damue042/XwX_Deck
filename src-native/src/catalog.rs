@@ -18,6 +18,45 @@ const FIELDS: &[&str] = &[
     "interleavedThinking",
     "inputModalities",
 ];
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(12);
+
+async fn send_catalog_page(
+    request: reqwest::RequestBuilder,
+    kind: &str,
+    retry_transient: bool,
+) -> Result<reqwest::Response> {
+    let retry = retry_transient.then(|| request.try_clone()).flatten();
+    let started = std::time::Instant::now();
+    let mut result = request.send().await;
+    if let Some(retry) = retry {
+        let transient = match &result {
+            Ok(response) => matches!(response.status().as_u16(), 502..=504),
+            Err(error) => error.is_request() && !error.is_timeout() && !error.is_builder(),
+        };
+        let delay = Duration::from_millis(200);
+        if transient && started.elapsed() + delay < CATALOG_TIMEOUT {
+            tokio::time::sleep(delay).await;
+            let remaining = CATALOG_TIMEOUT.saturating_sub(started.elapsed());
+            if !remaining.is_zero() {
+                result = retry.timeout(remaining).send().await;
+            }
+        }
+    }
+    result.map_err(|error| {
+        let reason = if error.is_timeout() {
+            "目录请求超时"
+        } else if error.is_builder() {
+            "目录请求构造失败"
+        } else {
+            "目录网络请求失败"
+        };
+        if kind.is_empty() {
+            reason.into()
+        } else {
+            format!("{kind} {reason}")
+        }
+    })
+}
 // The model's service capacity and Codex's current operational default are
 // different facts. Never hard-code the client's default for future models.
 fn codex_window(entry: &Value, native: Option<&Value>) -> u64 {
@@ -281,6 +320,35 @@ fn protocols(row: &Value) -> Vec<Value> {
         };
     }
     out
+}
+
+/// Responses support does not imply `/responses/compact`; only an explicit
+/// flag or listed compact endpoint counts.
+fn responses_compact(row: &Value) -> Option<bool> {
+    for key in ["supports_responses_compact", "responses_compact"] {
+        if let Some(value) = row[key].as_bool() {
+            return Some(value);
+        }
+    }
+    let listed = [
+        "native_endpoints",
+        "supported_endpoints",
+        "supported_endpoint_types",
+        "endpoint_types",
+    ]
+    .iter()
+    .flat_map(|key| row[*key].as_array().into_iter().flatten())
+    .filter_map(Value::as_str)
+    .any(|value| {
+        let value = value.trim().trim_end_matches('/').to_ascii_lowercase();
+        value.ends_with("/responses/compact") || value == "responses_compact"
+    });
+    listed.then_some(true)
+}
+
+/// Whether this provider model explicitly offers the native compact endpoint.
+pub(super) fn supports_responses_compact(root: &Path, p: &Provider, model: &str) -> bool {
+    cached_entry(root, p, model).is_some_and(|entry| entry["responsesCompact"] == true)
 }
 
 pub(super) fn official_protocol_registry() -> &'static Value {
@@ -619,6 +687,7 @@ fn merge(entries: impl IntoIterator<Item = Value>) -> Vec<Value> {
                 "taskTypes",
                 "providerFeatures",
                 "providerPrice",
+                "responsesCompact",
             ] {
                 if !entry[key].is_null()
                     && (old[key].is_null()
@@ -755,7 +824,7 @@ impl Catalog {
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(12))
+            .timeout(CATALOG_TIMEOUT)
             .build()
             .map_err(err)?;
         let endpoints = extension::catalog_endpoints(p).unwrap_or_else(|| {
@@ -783,7 +852,7 @@ impl Catalog {
             pages += 1;
             let mut request=client.get(page_url.clone()).header("accept","application/json").header("X-Magpie-Prices","1");
             if !p.bearer_token.is_empty(){request=if p.adapter=="gemini" {request.header("x-goog-api-key",&p.bearer_token)}else if p.adapter=="anthropic-messages" {request.header("x-api-key",&p.bearer_token).header("anthropic-version","2023-06-01")}else{request.bearer_auth(&p.bearer_token)};}
-            let response=request.send().await.map_err(|_|"目录网络请求失败".to_string())?;
+            let response=send_catalog_page(request, kind, extension::automatic_adapter(&p.adapter)).await?;
             let status=response.status();if !status.is_success(){return Err(format!("{kind} HTTP {}",status.as_u16()));}
             let bytes=response.bytes().await.map_err(err)?;if bytes.len()>8*1024*1024{return Err("模型目录超过 8 MB".into());}
             let body:Value=serde_json::from_slice(&bytes).map_err(|_|"模型目录 JSON 无效".to_string())?;
@@ -803,6 +872,7 @@ impl Catalog {
                     }
                 }
                 metadata::attach(&mut entry,r);
+                if let Some(compact) = responses_compact(r) { entry["responsesCompact"] = json!(compact); }
                 entry
             })).collect::<Vec<_>>();
             result.extend(page);
@@ -888,8 +958,9 @@ impl Catalog {
             let mut row=exact.cloned().unwrap_or_else(||json!({"shell_type":"shell_command","base_instructions":"You are a coding agent. Follow the user instructions, use the provided tools carefully, and report the completed result clearly.","apply_patch_tool_type":"freeform","default_verbosity":"medium","truncation_policy":{"mode":"tokens","limit":10000},"experimental_supported_tools":[]}));
             row["slug"]=r["id"].clone();row["display_name"]=r["id"].clone();row["description"]=r["vendor"].clone();row["visibility"]=json!("list");row["supported_in_api"]=json!(true);row["priority"]=json!(i);
             row["context_window"]=json!(context);row["max_context_window"]=json!(r["contextWindow"].as_u64().unwrap_or(context).max(context));row.as_object_mut().unwrap().remove("auto_compact_token_limit");for (key,value) in compatibility::gateway_resolve(r,exact,&entry_wire(p,Some(r),"responses"),trace_enabled)["values"].as_object().unwrap() {row[key]=value.clone();}
-            row["input_modalities"]=if vision{json!(["text","image"])}else{json!(["text"])};row["supports_image_detail_original"]=json!(vision);
-            let gemini = model_wire(p, Some(r), "responses") == "gemini";
+            let wire = model_wire(p, Some(r), "responses");
+            row["input_modalities"]=if vision{json!(["text","image"])}else{json!(["text"])};row["supports_image_detail_original"]=json!(vision && wire != "chat-completions");
+            let gemini = wire == "gemini";
             if gemini {
                 let (levels, _) = gemini_reasoning_controls(r);
                 row["supported_reasoning_levels"] = json!(levels.into_iter().map(|effort| json!({"effort":effort,"description":format!("{effort} reasoning effort")})).collect::<Vec<_>>());
@@ -1243,6 +1314,26 @@ mod client_contract_tests {
             ]
         );
         assert!(protocols(&json!({"endpoint_types":["openai_embeddings"]})).is_empty());
+    }
+    #[test]
+    fn responses_support_does_not_declare_native_compact() {
+        // A relay row may list Responses without listing compact.
+        assert_eq!(
+            responses_compact(&json!({"endpoint_types":["openai","openai_responses","anthropic"]})),
+            None
+        );
+        assert_eq!(
+            responses_compact(&json!({"supported_endpoints":["/responses"]})),
+            None
+        );
+        assert_eq!(
+            responses_compact(&json!({"supported_endpoints":["/v1/responses/compact/"]})),
+            Some(true)
+        );
+        assert_eq!(
+            responses_compact(&json!({"supports_responses_compact":false})),
+            Some(false)
+        );
     }
     #[test]
     fn reasoning_default_prefers_declared_then_nearest_enabled_tier() {

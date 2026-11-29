@@ -902,17 +902,21 @@ impl TraceStore {
         // Another writer may have completed while this window was read-only.
         // Adopt its complete index only after taking exclusive ownership.
         let source = read(&self.root.join("index.json"))?;
-        let index = source
-            .as_ref()
-            .map(|s| {
-                serde_json::from_str::<Value>(s)
-                    .map_err(|_| "Trace 索引损坏，请先手动检查并修复".to_string())
-            })
-            .transpose()?
-            .unwrap_or_else(empty_index);
-        if !index["sessions"].is_array() {
-            return Err("Trace 索引无效，未开始写入".into());
-        }
+        // A damaged index never blocks starting Trace: keep a copy and start a
+        // fresh index. Session files stay in place for the manual repair tool.
+        let parsed = source
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .map(|r| r.ok().filter(|v| v["sessions"].is_array()));
+        let index = match parsed {
+            Some(Some(index)) => index,
+            Some(None) => {
+                let backup = self.root.join(format!("index-damaged-{}.json", millis()));
+                fs::copy(self.root.join("index.json"), &backup).map_err(err)?;
+                empty_index()
+            }
+            None => empty_index(),
+        };
         let changed = self.index != index;
         self.index = index;
         self.index_source = source;
@@ -939,7 +943,7 @@ impl TraceStore {
     ) -> Result<T> {
         let temporary = self.writer.is_none();
         if temporary {
-            self.writer = Some(super::trace_writer::Lease::acquire(&self.root)?);
+            self.writer = Some(super::trace_writer::Lease::borrow(&self.root)?);
         }
         let result = (|| {
             self.writer.as_ref().unwrap().validate()?;

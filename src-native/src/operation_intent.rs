@@ -57,6 +57,17 @@ pub(super) fn restore_json_fields(
 }
 
 impl Pilot {
+    pub(super) fn trace_desired(&self) -> bool {
+        self.settings
+            .other
+            .get("traceDesiredEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(
+                self.selected().is_some()
+                    || self.selected_for("claude").is_some()
+                    || !self.generic_routes().is_empty(),
+            )
+    }
     pub(super) fn recover_runtime(&self) -> Result<()> {
         if self.active() {
             return Ok(());
@@ -79,6 +90,14 @@ impl Pilot {
                 self.write_claude_direct(false)
             } else {
                 Ok(())
+            },
+            // History repair is only for a client that is about to resume
+            // directly. When Trace will run again the Gateway handles foreign
+            // reasoning in flight, so busy sessions must not raise a failure.
+            if self.trace_desired() {
+                Ok(())
+            } else {
+                self.repair_direct_threads()
             },
             self.recover_legacy_helper(),
             self.write_vscode_direct(false),

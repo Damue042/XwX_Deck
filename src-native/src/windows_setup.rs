@@ -432,8 +432,8 @@ fn shortcut_owned_at(
             return Ok(false);
         }
         let mut path = vec![0u16; 32768];
-        if unsafe { link.GetPath(&mut path, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32) }.is_err()
-        {
+        // Let Windows expand environment variables stored in the shortcut target.
+        if unsafe { link.GetPath(&mut path, std::ptr::null_mut(), 0) }.is_err() {
             return Ok(false);
         }
         let end = path.iter().position(|c| *c == 0).unwrap_or(path.len());
@@ -847,6 +847,18 @@ mod legacy_tests {
         assert!(owned(None, false)); // A free slot can be created/restored.
         save_link(&link, &target, "");
         assert!(owned(None, false));
+        fs::write(&target, b"fixture executable").unwrap();
+        std::env::set_var("XWX_SETUP_SHORTCUT_TEST_ROOT", &root);
+        let env_target = Path::new("%XWX_SETUP_SHORTCUT_TEST_ROOT%")
+            .join("current")
+            .join(APP_FILE);
+        save_link(&link, &env_target, "");
+        assert!(owned(None, false));
+        let staged = target.with_file_name(".xwx-deck-remove.exe");
+        fs::rename(&target, &staged).unwrap();
+        assert!(owned(None, false));
+        std::env::remove_var("XWX_SETUP_SHORTCUT_TEST_ROOT");
+        fs::remove_file(staged).unwrap();
         save_link(&link, &previous, "");
         assert!(owned(Some(&previous), true));
         assert!(!owned(None, false)); // Uninstall cannot claim registered/legacy paths.

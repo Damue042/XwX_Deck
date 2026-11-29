@@ -542,7 +542,12 @@ summary.diff-section-header::-webkit-details-marker{display:none}
 .dash-table [data-col="actions"]{position:sticky;right:0;background:var(--panel);z-index:2}
 .dash-table [data-col="cost"]{position:sticky;right:var(--dash-actions-width,48px);background:var(--panel);z-index:2}
 .dash-table thead [data-col="cost"],.dash-table thead [data-col="actions"]{background:var(--bg);z-index:3}
-.dash-table tbody tr:hover [data-col="cost"],.dash-table tbody tr:hover [data-col="actions"]{background:var(--hover)}
+/* The cost and action columns are sticky and need their own opaque fill, so they
+   never show the row background. Give them the row's transition: switching them
+   instantly made the sticky edge jump a row ahead while the rest of the row was
+   still inside the 120ms fade, which read as a lagging, split hover band. */
+.dash-table tbody [data-col="cost"],.dash-table tbody [data-col="actions"]{transition:background .12s}
+.dash-table tbody tr:hover [data-col="cost"],.dash-table tbody tr:hover [data-col="actions"],.dash-table tbody tr:focus-visible [data-col="cost"],.dash-table tbody tr:focus-visible [data-col="actions"]{background:var(--hover)}
 .dash-table .col-spacer{width:auto;padding:0;border:0}
 .dash-table thead th .col-resizer{position:absolute;top:0;right:0;width:8px;height:100%;cursor:col-resize;z-index:2}
 .dash-table-wrap.is-col-resizing,.dash-table-wrap.is-col-resizing *{cursor:col-resize;user-select:none}

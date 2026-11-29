@@ -30,7 +30,7 @@ export const CLIENT_DOWNLOADS = [
   { id: 'workbuddy', label: 'WorkBuddy', downloadLabel: 'WorkBuddy Desktop', icon: 'workbuddy', url: 'https://www.workbuddy.cn/' },
   { id: 'codebuddy-code', label: 'CodeBuddy Code', downloadLabel: 'CodeBuddy Code CLI', icon: 'codebuddy', url: 'https://www.codebuddy.ai/docs/cli/quickstart' },
   { id: 'hermes-agent', label: 'Hermes Agent', downloadLabel: 'Hermes Agent CLI', icon: 'hermes', url: 'https://hermes-agent.nousresearch.com/docs/' },
-  { id: 'antigravity-cli', label: 'Antigravity', downloadLabel: 'Antigravity CLI', icon: 'antigravity', url: 'https://www.antigravity.google/docs/cli/install/' },
+  { id: 'antigravity-cli', label: 'Antigravity', downloadLabel: 'Antigravity Desktop', icon: 'antigravity', url: 'https://antigravity.google/download' },
   { id: 'openchamber', label: 'OpenChamber', downloadLabel: 'OpenChamber Desktop', icon: 'openchamber', url: 'https://openchamber.dev/download/' },
   { id: 't3-code', label: 'T3 Code', downloadLabel: 'T3 Code Desktop', icon: 't3code', url: 'https://t3.codes/download' },
   { id: 'cherry-studio', label: 'Cherry Studio', icon: 'cherry-studio', url: 'https://www.cherry-ai.com/download' },

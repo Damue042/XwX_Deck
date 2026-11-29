@@ -12,7 +12,7 @@ globalThis.requestAnimationFrame = callback => setTimeout(() => callback(perform
 globalThis.cancelAnimationFrame = clearTimeout;
 const require = createRequire(resolve(base, 'package.json'));
 const React = require('react'), { act } = React, { createRoot } = require('react-dom/client');
-const bridge = { booted: true, ripples: 0, modelClients: ['claude', 'codex'], api: {}, patch() {}, refreshStats: async () => {}, runtime: { tracingEnabled: true, clients: [
+const bridge = { booted: true, ripples: 0, toasts: [], modelClients: ['claude', 'codex'], api: {}, patch() {}, refreshStats: async () => {}, runtime: { tracingEnabled: true, clients: [
   { id: 'claude-cli', label: 'Claude', enabled: true, status: 'taken', statusText: '追踪中', detail: '' },
   { id: 'codex-cli', label: 'ChatGPT', enabled: true, status: 'taken', statusText: '追踪中', detail: '' },
   { id: 'pi', label: 'Pi', enabled: true, status: 'taken', statusText: '追踪中', detail: '' }
@@ -24,7 +24,7 @@ const bundle = await esbuild.build({ stdin: { contents: "export { SignalPage } f
   build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents:
     args.path.endsWith('store') ? 'export const useBridge=()=>globalThis.__traceClientsFixture;' :
     args.path.endsWith('i18n') ? 'export const t=s=>s;export const useLanguage=()=>{};export const getLanguage=()=>"zh-CN";' :
-    args.path.endsWith('toast') ? 'export const TRACE_ACTION_EVENT="trace-action";export const clearLifecycleNotice=()=>{};export const showLifecycleNotice=()=>{};export const showToast=()=>{};export const setLifecycleActionsBusy=()=>{};export const closeToast=()=>{};export const openBackups=()=>{};' :
+    args.path.endsWith('toast') ? 'export const TRACE_ACTION_EVENT="trace-action";export const clearLifecycleNotice=()=>{};export const showLifecycleNotice=()=>{};export const showToast=(title,type,key,options)=>globalThis.__traceClientsFixture.toasts.push({title,type,key,options});export const setLifecycleActionsBusy=()=>{};export const closeToast=()=>{};export const openBackups=()=>{};' :
     args.path.endsWith('confirm-dialog') ? 'export const useConfirm=()=>async()=>false;' :
     args.path.endsWith('ParticleField') ? 'export const ParticleField=()=>null;export const emitFieldRipple=()=>{globalThis.__traceClientsFixture.ripples++;};' :
     args.path.endsWith('AppearanceDrawer') ? 'import React from "react";export const AppearanceButton=({id,onClick})=>React.createElement("button",{id,onClick});export const AppearanceDrawer=()=>null;export const customBackgroundStyle=()=>({});' :
@@ -36,8 +36,25 @@ const root = createRoot(document.getElementById('root'));
 const render = active => act(async () => root.render(React.createElement(React.Fragment,null,React.createElement(module.exports.TraceRecoveryActions),React.createElement(module.exports.SignalPage, { active }))));
 const sources = variant => [...document.querySelectorAll(`.${variant === 'idle' ? 'idle-state' : 'live-layout'} [data-client]`)].map(node => node.dataset.client);
 try {
+  let rejectedListener;
+  bridge.api.onClientRouteDisabled = listener => { rejectedListener = listener; return () => { rejectedListener = undefined; }; };
   await render(true);
   assert.deepEqual(sources('live'), ['claude-live', 'codex-live']);
+  bridge.runtime = { ...bridge.runtime, clients: bridge.runtime.clients.map(client => client.id === 'codex-cli' ? { ...client, enabled: false, status: 'idle' } : client) };
+  await render(true);
+  await act(async () => rejectedListener({ client: 'codex', label: 'ChatGPT', atMs: 1 }));
+  const rejected = bridge.toasts.at(-1);
+  assert.equal(rejected.title, '{0} 请求未接入 Trace');
+  assert.match(rejected.options.description, /开关已关闭/);
+  assert.equal(document.querySelector('[data-client="codex-live"]').dataset.requested, 'true');
+  let toggled = '';
+  bridge.api.toggleClient = async id => { toggled = id; return { ...bridge.runtime, clients: bridge.runtime.clients.map(client => client.id === id ? { ...client, enabled: true, status: 'taken' } : client) }; };
+  bridge.patch = ({ runtime }) => { bridge.runtime = runtime; return true; };
+  await act(async () => rejected.options.actionProps.onClick());
+  await render(true);
+  assert.equal(toggled, 'codex-cli');
+  assert.equal(document.querySelector('[data-client="codex-live"]').dataset.requested, undefined);
+  bridge.patch = () => {};
   bridge.modelClients = ['codex']; await render(true);
   assert.deepEqual(sources('idle'), ['codex-idle']); assert.deepEqual(sources('live'), ['codex-live']);
   bridge.runtime = { ...bridge.runtime, tracingEnabled: false }; await render(true);

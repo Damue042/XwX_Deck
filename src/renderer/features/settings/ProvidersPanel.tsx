@@ -37,6 +37,7 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
     ?? bridge.providers?.connections.find(provider => provider.subscriptionAccountId && subscriptionPlatformForAccount(provider.subscriptionAccountId) === subscriptionPlatform) : undefined;
   const configuredConnections = groupSubscriptionConnections(bridge.providers?.connections ?? []);
   const [dialogOpen, setDialogOpen] = React.useState(false);
+  const [directImport, setDirectImport] = React.useState(false);
   const [managementOpen, setManagementOpen] = React.useState(false);
   const [checksOpen, setChecksOpen] = React.useState(false);
   const returnProviderId = React.useRef<string | null | undefined>(undefined);
@@ -62,7 +63,8 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
       if (lock.current) return;
       const { trigger, tab } = (event as CustomEvent<ConfigurationEntry>).detail;
       editorTrigger.current = trigger;
-      setConfigurationTab(tab);
+      setConfigurationTab(tab === 'import' ? 'services' : tab);
+      setDirectImport(tab === 'import');
       setSubscriptionPlatform(null); setSubscriptionConnectionId(null);
       setManagementOpen(tab === 'saved'); setChecksOpen(false); returnProviderId.current = undefined;
       if (tab === 'saved') setDraftKey('new');
@@ -153,8 +155,9 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
     else { setConfigurationTab('saved'); setManagementOpen(true); setChecksOpen(false); setSetupProvider(null); setEditorOpen(false); }
   };
   const imported = (providers: ProviderSnapshot, added: readonly string[]) => {
-    const provider = providers.connections.find(item => added.includes(item.displayName) && !item.subscriptionAccountId);
     refresh();
+    if (directImport) return;
+    const provider = providers.connections.find(item => added.includes(item.displayName) && !item.subscriptionAccountId);
     if (provider) {
       edit(provider, editorTrigger.current);
       requestAnimationFrame(() => document.getElementById('provider-config-tab')?.focus());
@@ -258,7 +261,7 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
       onBack={() => { setSetupProvider(null); setEditorOpen(false); }} editor={checksOpen && savedProvider ? <ProviderConnectionChecks key={savedProvider.id} provider={savedProvider} disabled={busy} draftChanged={draftChanged} /> : managementOpen ? <div id="provider-config-panel" className="provider-detail-panel" role={savedProvider ? "tabpanel" : undefined} aria-labelledby={savedProvider ? "provider-config-tab" : undefined}>{editor}</div> : editor} finalFocus={editorTrigger}
       subscriptionEditor={managementOpen && subscriptionConnection && <SubscriptionAccountsPanel key={subscriptionPlatform} embedded initialPlatform={subscriptionPlatform} open={dialogOpen} visible={dialogOpen && configurationTab === 'saved'} onNavigate={closeEditor} />}
       managementOpen={managementOpen} onStartAdding={startAdding}
-      onImported={imported}
+      directImport={directImport} onImported={imported}
       editorNavigation={savedProvider && managementOpen && <div className="configuration-tabs provider-detail-tabs" role="tablist" aria-label={t('模型服务详情')} onKeyDown={event => {
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
         event.preventDefault();
@@ -272,7 +275,7 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
       draftName={editorOpen ? draft?.displayName : undefined} connectionNames={Object.fromEntries(Object.entries(drafts).filter(([, value]) => !!value.id).map(([id, value]) => [id, value.displayName]))}
       savedConnections={bridge.providers?.connections} selectedConnectionId={subscriptionConnection?.id ?? (editorOpen ? draft?.id : undefined)}
       onEditConnection={provider => edit(provider, editorTrigger.current)}
-      onOpenChange={open => { setDialogOpen(open); if (!open) { setEditorOpen(false); setChecksOpen(false); } }} />
+      onOpenChange={open => { setDialogOpen(open); if (!open) { setDirectImport(false); setEditorOpen(false); setChecksOpen(false); } }} />
     {configuredConnections.map(p => <div className="provider" key={p.id}>
       <div className="provider-list-row">
         <button id={`provider-edit-${p.id}`} type="button" className="provider-disclosure" disabled={busy} aria-label={t("编辑模型服务 {0}", p.subscriptionAccountId ? t(subscriptionServiceNames[subscriptionPlatformForAccount(p.subscriptionAccountId)]) : p.displayName)} aria-haspopup="dialog" onClick={e => {

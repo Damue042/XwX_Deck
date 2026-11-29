@@ -36,6 +36,9 @@ pub(crate) fn migrate_root(_root: &std::path::Path) {}
 pub(crate) fn smoke_script() -> Option<&'static str> {
     None
 }
+pub(crate) fn run_command_line() -> bool {
+    false
+}
 pub(crate) fn default_data_root() -> Result<(PathBuf, Option<PathBuf>), String> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let parent = if cfg!(target_os = "windows") {

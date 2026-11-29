@@ -28,17 +28,18 @@ let report={passed:false,checks,isolatedFixtures:true};
 try {
   start(); await rpc('getState');
   await writeFile(codexPath,"# keep top\nmodel='initial' # preserve model comment\nuser_flag=true\n[model_providers.other]\nbase_url='https://other.invalid'\n");
-  await writeFile(claudePath,JSON.stringify({permissions:{allow:['Read']},env:{MY_VAR:'keep'}}));
+  await writeFile(claudePath,JSON.stringify({permissions:{allow:['Read']},env:{MY_VAR:'keep',CLAUDE_CODE_SUBAGENT_MODEL:'initial-subagent',CLAUDE_CODE_AUTO_COMPACT_WINDOW:'64000'}}));
   await rpc('saveProvider',{id:'codex-api',displayName:'Fixture_8526ade3',providerPreset:'custom',baseUrl,bearerToken:'synthetic-codex',adapter:'responses',codexModel:'latest-codex-model'});
   await rpc('saveProvider',{id:'claude-api',displayName:'Fixture_8526ade3',providerPreset:'custom',baseUrl,bearerToken:'synthetic-claude',adapter:'anthropic-messages',claudeModels:{sonnet:'latest-claude-model'}});
   await rpc('switchClientProvider',{client:'codex',providerId:'codex-api'});
   await rpc('switchClientProvider',{client:'claude',providerId:'claude-api'});
   await rpc('updateClaudeModels',{sonnet:'latest-claude-model'});
+  const initialPolicy=JSON.parse(await readFile(claudePath,'utf8')).env;assert.equal(initialPolicy.CLAUDE_CODE_SUBAGENT_MODEL,'initial-subagent');assert.equal(initialPolicy.CLAUDE_CODE_AUTO_COMPACT_WINDOW,'64000');
   const active=await rpc('toggleTracing',true), gateway=active.localBaseUrl;
   const accepted=await fetch(gateway+'/responses',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'latest-codex-model',input:'held',stream:true})});
   assert.equal(accepted.status,200);
   let outsideCodex=(await readFile(codexPath,'utf8')).replaceAll(gateway,'https://external.invalid').replace(/model\s*=\s*['"]latest-codex-model['"]/,'model="external-model"')+'\n# latest external note\n';
-  const outsideClaude=JSON.stringify({permissions:{allow:['Read','Glob']},custom:{keep:true},env:{MY_VAR:'new-value',ANTHROPIC_BASE_URL:'https://external.invalid',ANTHROPIC_AUTH_TOKEN:'OUTSIDE-SYNTHETIC-SECRET',ANTHROPIC_DEFAULT_SONNET_MODEL:'external-model'}},null,2);
+  const outsideClaude=JSON.stringify({permissions:{allow:['Read','Glob']},custom:{keep:true},env:{MY_VAR:'new-value',CLAUDE_CODE_SUBAGENT_MODEL:'external-subagent',CLAUDE_CODE_AUTO_COMPACT_WINDOW:'32000',ANTHROPIC_BASE_URL:'https://external.invalid',ANTHROPIC_AUTH_TOKEN:'OUTSIDE-SYNTHETIC-SECRET',ANTHROPIC_DEFAULT_SONNET_MODEL:'external-model'}},null,2);
   await writeFile(codexPath,outsideCodex); await writeFile(claudePath,outsideClaude);
   const beforeBackups=(await readdir(root)).filter(name=>name.startsWith('client-repair-'));
   const invalid=await call('repairClientProviderSwitch',{client:'codex',providerId:'missing'});assert.equal(invalid.ok,false);assert.equal(await readFile(codexPath,'utf8'),outsideCodex);assert.deepEqual((await readdir(root)).filter(name=>name.startsWith('client-repair-')),beforeBackups);
@@ -48,7 +49,7 @@ try {
   assert.equal((await rpc('getState')).localBaseUrl,gateway);assert.equal(requestCount,1);
   pass('confirmed Codex repair uses the latest saved model, retains comments and foreign providers, and leaves the separately conflicting Claude file and in-flight request untouched');
   await rpc('repairClientProviderSwitch',{client:'claude'});
-  const claude=JSON.parse(await readFile(claudePath,'utf8'));assert.equal(claude.env.ANTHROPIC_DEFAULT_SONNET_MODEL,'latest-claude-model');assert.equal(claude.env.MY_VAR,'new-value');assert.deepEqual(claude.permissions.allow,['Read','Glob']);assert.equal(claude.custom.keep,true);assert.equal((await rpc('getState')).activeRequests,1);assert.equal(requestCount,1);
+  const claude=JSON.parse(await readFile(claudePath,'utf8'));assert.equal(claude.env.CLAUDE_CODE_SUBAGENT_MODEL,'external-subagent');assert.equal(claude.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW,'32000');assert.equal(claude.env.ANTHROPIC_DEFAULT_SONNET_MODEL,'latest-claude-model');assert.equal(claude.env.MY_VAR,'new-value');assert.deepEqual(claude.permissions.allow,['Read','Glob']);assert.equal(claude.custom.keep,true);assert.equal((await rpc('getState')).activeRequests,1);assert.equal(requestCount,1);
   await rpc('toggleTracing',false);
   assert.equal((await rpc('getState')).tracingEnabled,false);
   await accepted.text().catch(()=>{});
@@ -61,8 +62,12 @@ try {
   pass('confirmed direct Claude repair accepts drift for a regular API configuration and preserves unrelated fields');
   const directCodex=await readFile(codexPath,'utf8');await rpc('toggleTracing',true);await writeFile(codexPath,directCodex);
   const exit=once(child,'exit');child.kill('SIGKILL');await exit;start();const recovered=await rpc('getState');assert.equal(recovered.tracingEnabled,false);assert.ok(!(await readFile(codexPath,'utf8')).includes(gateway));assert.ok(!(await readFile(claudePath,'utf8')).includes('44233'));await stop();
+  const recoveredPolicy=JSON.parse(await readFile(claudePath,'utf8')).env;assert.equal(recoveredPolicy.CLAUDE_CODE_SUBAGENT_MODEL,'external-subagent');assert.equal(recoveredPolicy.CLAUDE_CODE_AUTO_COMPACT_WINDOW,'32000');
   pass('restart recovers a partially restored gateway idempotently without overwriting already-direct fields');
   start(); await rpc('switchClientProvider',{client:'codex',providerId:null});
+  await rpc('switchClientProvider',{client:'claude',providerId:null});
+  const releasedPolicy=JSON.parse(await readFile(claudePath,'utf8')).env;assert.equal(releasedPolicy.CLAUDE_CODE_SUBAGENT_MODEL,'external-subagent');assert.equal(releasedPolicy.CLAUDE_CODE_AUTO_COMPACT_WINDOW,'32000');
+  for(const name of await readdir(root))if(name.startsWith('client-repair-')&&!rawBackups.includes(name))rawBackups.push(name);
   await writeFile(join(root,'codex/auth.json'),JSON.stringify({OPENAI_API_KEY:'SYNTHETIC-OFFICIAL-ONLY'}));
   await writeFile(codexPath,'openai_base_url = '+JSON.stringify(baseUrl)+'\n'+await readFile(codexPath,'utf8'));
   await rpc('updateCodexConfig',{officialModel:'official-saved',modelContextWindow:64000});
@@ -78,6 +83,7 @@ try {
   try {
     const result=spawnSync(nativeTestBinary,['--export-credential-backup',root,'--export-destination',destination,'--export-isolated-test'],{env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);
     const backups=await Promise.all(rawBackups.map(async name=>JSON.parse(await readFile(join(destination,name),'utf8'))));
+    assert.ok(backups.some(value=>value.client==='claude-direct-released'&&JSON.parse(value.before).before.env.CLAUDE_CODE_SUBAGENT_MODEL==='initial-subagent'));
     assert.ok(backups.some(value=>value.client==='codex'&&value.before===outsideCodex));assert.ok(backups.some(value=>value.client==='claude'&&value.before===outsideClaude));
     for(const value of backups)assert.equal(value.sha256,createHash('sha256').update(value.before).digest('hex'));
     pass('sealed repair backups export the exact pre-repair bytes and matching hashes for both clients');

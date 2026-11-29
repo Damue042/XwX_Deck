@@ -2,7 +2,7 @@ import { t, useLanguage } from '@/lib/i18n';
 import * as React from 'react';
 import type { ClientStateRow, ManagerTraceStats } from '@/bridge/types';
 import { useBridge } from '@/bridge/store';
-import { TRACE_ACTION_EVENT, clearLifecycleNotice, showLifecycleNotice, showToast } from '@/lib/toast';
+import { TRACE_ACTION_EVENT, clearLifecycleNotice, closeToast, showLifecycleNotice, showToast } from '@/lib/toast';
 import { lifecycleFailure } from '../../../shared/lifecycleNotice';
 import { tokenCostPresentation, readoutRange } from '@/lib/format';
 import { isConfiguredModelClient, traceClientLabel } from '../../../shared/clientDownloads';
@@ -16,6 +16,8 @@ type PeriodKey = 'total' | 'today' | 'week';
 const CHATGPT_RESTART_TOAST_ID = 'chatgpt-restart-recommended';
 const CHATGPT_RESTART_DESCRIPTION = '当前对话通常可继续使用；若连接未切换、模型未更新或对话无法继续，再完全退出并重新打开 ChatGPT。';
 export const TRACE_TOGGLE_REQUEST_EVENT = 'xwxdeck:toggle-trace-request';
+const rejectedToastId = (id: string) => `client-route-disabled:${id}`;
+const runtimeClientId = (client: string) => client === 'codex' ? 'codex-cli' : client === 'claude' ? 'claude-cli' : client;
 // The page being left needs this long to fade out before the next one may
 // appear, even when the backend answers faster.
 
@@ -67,24 +69,31 @@ interface ClientToggleProps {
   readonly client: ClientStateRow;
   readonly onToggle: (id: string) => void;
   readonly variant: 'idle' | 'live';
-  readonly busy: boolean;
+  /** The user's latest choice while the switch is still running. */
+  readonly intent: boolean | undefined;
+  readonly rejected: boolean;
 }
 
-function ClientToggle({ client, onToggle, variant, busy }: ClientToggleProps): React.ReactElement {
+function ClientToggle({ client, onToggle, variant, intent, rejected }: ClientToggleProps): React.ReactElement {
   useLanguage();
   const uiId = client.id === 'claude-cli' ? 'claude' : client.id === 'codex-cli' ? 'codex' : client.id;
   const label = traceClientLabel(client.id, client.label);
+  const enabled = intent ?? client.enabled;
+  const pending = intent !== undefined;
+  const requested = rejected && !enabled;
+  const hint = requested ? t('{0} 仍在请求 Deck，点击接入', label) : t(client.detail || client.statusText || '');
   return (
     <button
       type="button"
-      className={`src-t${client.enabled ? ' on' : ''}${client.status === 'skipped' ? ' skipped' : ''}`}
+      className={`src-t${enabled ? ' on' : ''}${client.status === 'skipped' ? ' skipped' : ''}`}
       data-client={`${uiId}-${variant}`}
       data-status={client.status}
-      aria-pressed={client.enabled}
-      aria-label={`${label}：${t(client.statusText)}，${t(client.detail)}`}
-      title={t(client.detail || client.statusText || '')}
-      disabled={busy}
-      aria-busy={busy || undefined}
+      data-requested={requested || undefined}
+      data-pending={pending || undefined}
+      aria-pressed={enabled}
+      aria-label={requested ? `${label}：${hint}` : `${label}：${t(client.statusText)}，${t(client.detail)}`}
+      title={hint}
+      aria-busy={pending || undefined}
       onClick={() => onToggle(client.id)}
     >
       {label}
@@ -103,8 +112,13 @@ export function SignalPage({ active }: Props): React.ReactElement {
   const [appearanceOpen, setAppearanceOpen] = React.useState(() => (
     typeof location !== 'undefined' && new URLSearchParams(location.search).get('appearance') === '1'
   ));
-  const [busyClients, setBusyClients] = React.useState<ReadonlySet<string>>(() => new Set());
-  const busyClientRef = React.useRef(new Set<string>());
+  // Latest wanted state per client. The text shows it at once and blinks until the backend matches it.
+  const [clientIntents, setClientIntents] = React.useState<ReadonlyMap<string, boolean>>(() => new Map());
+  const clientIntentRef = React.useRef(new Map<string, boolean>());
+  const runningClientRef = React.useRef(new Set<string>());
+  const [rejectedClients, setRejectedClients] = React.useState<ReadonlySet<string>>(() => new Set());
+  const runtimeRef = React.useRef(bridge.runtime);
+  runtimeRef.current = bridge.runtime;
   const statsTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const initialRestartNoticeCheckedRef = React.useRef(false);
 
@@ -182,33 +196,67 @@ export function SignalPage({ active }: Props): React.ReactElement {
     return () => window.removeEventListener(TRACE_TOGGLE_REQUEST_EVENT, requestToggle);
   }, [handleToggle]);
 
-  const handleClientToggle = React.useCallback(async (id: string) => {
-    if (busyClientRef.current.has(id)) return;
-    busyClientRef.current.add(id);
-    setBusyClients(current => new Set(current).add(id));
+  const handleClientToggle = React.useCallback(async (id: string, wanted?: boolean) => {
+    const enabledNow = () => runtimeRef.current?.clients.find(client => client.id === id)?.enabled;
+    clientIntentRef.current.set(id, wanted ?? !(clientIntentRef.current.get(id) ?? enabledNow()));
+    setClientIntents(new Map(clientIntentRef.current));
+    if (runningClientRef.current.has(id)) return;
+    runningClientRef.current.add(id);
     try {
-      const next = await (id === 'claude-cli' || id === 'codex-cli' ? bridge.api.toggleClient(id) : bridge.api.toggleGatewayClient!(id));
-      bridge.patch({ runtime: next });
-      clearLifecycleNotice();
-      if (id === 'codex-cli'
-        && next.chatGptRestartRecommended
-        && next.clients.some(client => client.id === 'codex-cli' && client.enabled)) {
-        showToast(t('ChatGPT 连接已更新'), 'info', CHATGPT_RESTART_TOAST_ID, {
-          description: CHATGPT_RESTART_DESCRIPTION,
-          timeout: 12_000
-        });
+      // Clicks during a switch only change the target; this loop keeps going until the backend matches it.
+      for (;;) {
+        const target = clientIntentRef.current.get(id);
+        const before = enabledNow();
+        if (target === undefined || before === target) break;
+        const next = await (id === 'claude-cli' || id === 'codex-cli' ? bridge.api.toggleClient(id) : bridge.api.toggleGatewayClient!(id));
+        runtimeRef.current = next;
+        bridge.patch({ runtime: next });
+        clearLifecycleNotice();
+        const row = next.clients.find(client => client.id === id);
+        if (row?.enabled) {
+          closeToast(rejectedToastId(id));
+          setRejectedClients(current => { const rest = new Set(current); rest.delete(id); return rest; });
+        }
+        if (id === 'codex-cli'
+          && next.chatGptRestartRecommended
+          && next.clients.some(client => client.id === 'codex-cli' && client.enabled)) {
+          showToast(t('ChatGPT 连接已更新'), 'info', CHATGPT_RESTART_TOAST_ID, {
+            description: CHATGPT_RESTART_DESCRIPTION,
+            timeout: 12_000
+          });
+        }
+        if (row?.enabled === before) break;
       }
     } catch (e) {
       showLifecycleNotice(lifecycleFailure(e, id === 'codex-cli' ? t('ChatGPT 接入') : t('Claude 接入')));
     } finally {
-      busyClientRef.current.delete(id);
-      setBusyClients(current => {
-        const next = new Set(current);
-        next.delete(id);
-        return next;
-      });
+      runningClientRef.current.delete(id);
+      clientIntentRef.current.delete(id);
+      setClientIntents(new Map(clientIntentRef.current));
     }
   }, [bridge.api, bridge.patch]);
+
+  React.useEffect(() => bridge.api.onClientRouteDisabled?.(event => {
+    const id = runtimeClientId(event.client);
+    const label = traceClientLabel(id, event.label);
+    if (runtimeRef.current?.clients.find(row => row.id === id)?.enabled !== false) return;
+    setRejectedClients(current => current.has(id) ? current : new Set(current).add(id));
+    showToast(t('{0} 请求未接入 Trace', label), 'error', rejectedToastId(id), {
+      diagnostic: false,
+      description: t('{0} 开关已关闭，刚才的请求没有发出。开启后重试；如需直连，请完全退出并重新打开 {0}。', label),
+      actionProps: { type: 'button', children: t('开启 {0}', label), onClick: () => {
+        if (runtimeRef.current?.clients.find(row => row.id === id)?.enabled === false) void handleClientToggle(id, true);
+      } }
+    });
+  }), [bridge.api, handleClientToggle]);
+
+  React.useEffect(() => {
+    if (!rejectedClients.size) return;
+    const stale = [...rejectedClients].filter(id => !capturing || bridge.runtime?.clients.find(row => row.id === id)?.enabled !== false);
+    if (!stale.length) return;
+    for (const id of stale) closeToast(rejectedToastId(id));
+    setRejectedClients(current => new Set([...current].filter(id => !stale.includes(id))));
+  }, [capturing, bridge.runtime?.clients, rejectedClients]);
 
   return (
     <section
@@ -255,7 +303,7 @@ export function SignalPage({ active }: Props): React.ReactElement {
           <div className="idle-sources">
             <div className="srcs" role="group" aria-label={t("捕获来源")}>
               {clients.map(c => (
-                <ClientToggle key={c.id} client={c} onToggle={handleClientToggle} variant="idle" busy={busyClients.has(c.id)} />
+                <ClientToggle key={c.id} client={c} onToggle={handleClientToggle} variant="idle" intent={clientIntents.get(c.id)} rejected={rejectedClients.has(c.id)} />
               ))}
             </div>
           </div>
@@ -266,7 +314,7 @@ export function SignalPage({ active }: Props): React.ReactElement {
           <div className="signal-top">
             <div className="srcs" role="group" aria-label={t("捕获来源")}>
               {clients.map(c => (
-                <ClientToggle key={c.id} client={c} onToggle={handleClientToggle} variant="live" busy={busyClients.has(c.id)} />
+                <ClientToggle key={c.id} client={c} onToggle={handleClientToggle} variant="live" intent={clientIntents.get(c.id)} rejected={rejectedClients.has(c.id)} />
               ))}
             </div>
             <div className="signal-top-right">

@@ -561,10 +561,16 @@ pub fn worker() -> Option<i32> {
             .ok()
             .as_deref()
             == Some(&job.version);
-        // `open` only acknowledges a LaunchServices request. It does not prove
-        // the new process reached a working renderer. Retain the swapped-out
-        // application until a separately verified acceptance/cleanup step.
-        let report = serde_json::json!({"status":if state.startup_verified{"completed"}else{"error"},"version":job.version,"installed":installed,"restartRequested":state.restart_requested,"startupVerified":state.startup_verified,"startupPid":state.ready_pid,"dataAccessGranted":state.data_access_granted,"rollbackPerformed":false,"manualRecoveryRequired":state.swap_performed && !state.startup_verified,"backupApplication":job.staged,"backupRole":if state.swap_performed{"previous-application"}else{"staged-candidate"},"backupRetained":job.staged.is_dir(),"error":applied.as_ref().err(),"application":job.target});
+        // `open` only acknowledges a LaunchServices request. The health channel
+        // confirms that the new renderer loaded its backend snapshot. Only that
+        // confirmation removes the swapped-out application; failures keep both.
+        if applied.is_ok() && state.startup_verified && installed {
+            if let Some(directory) = job.helper.parent() {
+                let _ = fs::remove_dir_all(directory);
+            }
+        }
+        let retained = job.staged.is_dir();
+        let report = serde_json::json!({"status":if state.startup_verified{"completed"}else{"error"},"version":job.version,"installed":installed,"restartRequested":state.restart_requested,"startupVerified":state.startup_verified,"startupPid":state.ready_pid,"dataAccessGranted":state.data_access_granted,"rollbackPerformed":false,"manualRecoveryRequired":state.swap_performed && !state.startup_verified,"backupApplication":if retained{serde_json::json!(job.staged)}else{serde_json::Value::Null},"backupRole":if state.swap_performed{"previous-application"}else{"staged-candidate"},"backupRetained":retained,"error":applied.as_ref().err(),"application":job.target});
         let report_path = job.root.join("updates/macos-install-result.json");
         fs::create_dir_all(report_path.parent().unwrap()).map_err(|e| e.to_string())?;
         fs::write(

@@ -2,7 +2,7 @@ import { nativeTestBinary } from './test-support.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { mkdtemp, mkdir, readFile, writeFile, readdir, unlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
@@ -109,14 +109,40 @@ try {
   await mkdir(join(conflictTarget, 'traces'), { recursive: true });
   await writeFile(join(conflictTarget, 'traces/payload.bin'), 'conflict');
   const settings = await readFile(join(conflictRoot, 'settings.json'));
-  await assert.rejects(rpc('smokeStorageMigration', { destination: conflictTarget }), /同名不同/);
-  check('conflict retains original payload and settings', await readFile(join(conflictRoot, 'traces/payload.bin'), 'utf8') === 'original' && (await readFile(join(conflictRoot, 'settings.json'))).equals(settings));
   await assert.rejects(rpc('smokeStorageMigration', { destination: join(conflictRoot, 'traces/nested') }), /互相包含/);
   await assert.rejects(rpc('smokeStorageMigration', { destination: join(directory, 'outside') }), /隔离根目录/);
   check('overlapping and out-of-scope destinations are rejected', true);
-  await unlink(join(conflictTarget, 'traces/payload.bin'));
-  await rpc('smokeStorageMigration', { destination: conflictTarget });
-  check('retry after removing the isolated conflict completes without losing data', await readFile(join(conflictTarget, 'traces/payload.bin'), 'utf8') === 'original');
+  check('rejected destinations retain settings', (await readFile(join(conflictRoot, 'settings.json'))).equals(settings));
+  const resolved = await rpc('smokeStorageMigration', { destination: conflictTarget });
+  const conflictReport = resolved.storageMigrationResult;
+  check('same-name target is overwritten without manual cleanup', resolved.traceRoot === join(conflictTarget, 'traces') && await readFile(join(conflictTarget, 'traces/payload.bin'), 'utf8') === 'original' && conflictReport.failed.length === 0);
+  await stop();
+
+  const brokenRoot = join(directory, 'broken-index');
+  rpc = await start(brokenRoot); await rpc('getState');
+  await writeFile(join(brokenRoot, 'traces/index.json'), '{broken');
+  const brokenTarget = join(brokenRoot, 'installation/XwXTrace');
+  const broken = await rpc('smokeStorageMigration', { destination: brokenTarget });
+  check('damaged Trace index still moves and switches directory', broken.traceRoot === join(brokenTarget, 'traces') && await readFile(join(brokenTarget, 'traces/index.json'), 'utf8') === '{broken');
+  await stop();
+
+  const repairRoot = join(directory, 'repair');
+  rpc = await start(repairRoot); await rpc('getState');
+  await writeFile(join(repairRoot, 'traces/repair.bin'), 'repair payload');
+  const repaired = await rpc('migrateStorage', true);
+  check('automatic repair completes from the visible migration action', repaired.traceRoot === join(repairRoot, 'XwXTrace/traces') && await readFile(join(repairRoot, 'XwXTrace/traces/repair.bin'), 'utf8') === 'repair payload');
+  await stop();
+
+  const blockedRoot = join(directory, 'repair-blocked');
+  rpc = await start(blockedRoot); const blockedBefore = await rpc('getState');
+  await writeFile(join(blockedRoot, 'traces/keep.bin'), 'keep in place');
+  // A file where the destination directory belongs makes every target unwritable.
+  await writeFile(join(blockedRoot, 'XwXTrace'), 'not a directory');
+  await assert.rejects(rpc('migrateStorage', false), /安装位置/);
+  const blocked = await rpc('migrateStorage', true);
+  const blockedReport = blocked.storageMigrationResult;
+  check('automatic repair still finishes when no target is writable', blockedReport.keptCurrentLocation === true && typeof blockedReport.repairError === 'string' && blockedReport.repairError.length > 0);
+  check('unfinished repair keeps using the current directory and files', blocked.traceRoot === blockedBefore.traceRoot && await readFile(join(blockedRoot, 'traces/keep.bin'), 'utf8') === 'keep in place');
   await stop();
 
   const customRoot = join(directory, 'custom');

@@ -56,6 +56,7 @@ bridge.onUpdateState = (listener: any) => subscribe('update', listener);
 bridge.onShowUpdateDetails = (listener: any) => subscribe('showUpdate', listener);
 bridge.getPathForFile = () => ''; // Tauri supplies real paths through its native drag-drop event.
 bridge.onNotice = (listener: any) => subscribe('notice', listener);
+bridge.onClientRouteDisabled = (listener: any) => subscribe('clientRouteDisabled', listener);
 registerEditionBridge({bridge,rpc,native,subscribe,publish});
 (window as any).xwxDeck = bridge;
 let lastSubscriptionNotice = 0;
@@ -84,6 +85,7 @@ native.event.listen('pilot-trace-action', (event: any) => {
   if (typeof event.payload === 'boolean') window.dispatchEvent(new CustomEvent('xwxdeck:trace-action', { detail: event.payload }));
 });
 native.event.listen('pilot-notice', (event: any) => publish('notice', event.payload));
+native.event.listen('pilot-client-route-disabled', (event: any) => publish('clientRouteDisabled', event.payload));
 native.event.listen('pilot-state', (event: any) => publish('state', event.payload));
 native.event.listen('pilot-update', (event: any) => publish('update', event.payload));
 native.event.listen('pilot-window', (event: any) => { windowState = event.payload; publish('window', windowState); });

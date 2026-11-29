@@ -666,7 +666,10 @@ impl Discovery {
             "workbuddy" => (&["WorkBuddy"], &["workbuddy"]),
             "codebuddy-code" => (&[], &["codebuddy", "cbc"]),
             "hermes-agent" => (&[], &["hermes"]),
-            "antigravity-cli" => (&[], &["agy"]),
+            "antigravity-cli" => (
+                &["Antigravity", "Antigravity IDE", "Google Antigravity"],
+                &["agy", "antigravity"],
+            ),
             "openchamber" => (&["OpenChamber"], &["openchamber"]),
             "t3-code" => (&["T3 Code", "T3 Code (Alpha)"], &["t3code"]),
             "windsurf" => (&["Windsurf", "Devin"], &["windsurf"]),
@@ -1083,6 +1086,43 @@ mod tests {
         assert!(codex_bundle_identity(&path));
         fs::write(&path, vec![b' '; 256 * 1024 + 1]).unwrap();
         assert!(!codex_bundle_identity(&path));
+    }
+    #[test]
+    fn finds_antigravity_desktop_and_cli_installations() {
+        let f = Fixture::new();
+        f.file(".gemini/settings.json", false);
+        assert!(!Discovery::in_home(&f.0).installed("antigravity-cli"));
+        f.file(
+            if cfg!(windows) {
+                "Applications/Antigravity/Antigravity.exe"
+            } else {
+                "Applications/Antigravity.app/Contents/MacOS/Antigravity"
+            },
+            true,
+        );
+        assert!(Discovery::in_home(&f.0).installed("antigravity-cli"));
+
+        let ide = Fixture::new();
+        ide.file(
+            if cfg!(windows) {
+                "Applications/Antigravity IDE/Antigravity IDE.exe"
+            } else {
+                "Applications/Antigravity IDE.app/Contents/MacOS/Antigravity IDE"
+            },
+            true,
+        );
+        assert!(Discovery::in_home(&ide.0).installed("antigravity-cli"));
+
+        let cli = Fixture::new();
+        cli.file(
+            if cfg!(windows) {
+                ".local/bin/agy.cmd"
+            } else {
+                ".local/bin/agy"
+            },
+            true,
+        );
+        assert!(Discovery::in_home(&cli.0).installed("antigravity-cli"));
     }
     #[test]
     fn finds_qwen_desktop_without_a_separate_cli() {

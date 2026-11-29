@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -13,7 +13,7 @@ const { nativeTestBinary } = testSupport;
 // destinations belong to this temporary test. It does not run a real AI client.
 const root = await mkdtemp(join(await realpath(tmpdir()), 'xwx-gemini-outbound-'));
 const installationHome = join(root, 'installation-home');
-const vscodeInstallation = join(installationHome, 'Applications/Microsoft VS Code');
+const vscodeInstallation = join(installationHome, process.platform === 'darwin' ? 'Applications/Visual Studio Code.app/Contents' : 'Applications/Microsoft VS Code');
 const calls = [], checks = [], caseFailures = [], sockets = new Set();
 const observeProductionTimeout = process.env.XWX_GEMINI_TEST_PRODUCTION_TIMEOUT === '1';
 const key = 'SYNTHETIC-GEMINI-UPSTREAM-KEY';
@@ -159,10 +159,14 @@ try {
   await freshHelpers[0][1](app.rpc);
   assert.deepEqual((await app.rpc('getProviders')).connections, []);
   await app.rpc('getState');
-  await mkdir(join(vscodeInstallation, 'resources/app'), { recursive: true });
-  await writeFile(join(vscodeInstallation, 'Code.exe'), 'installation fixture');
-  await writeFile(join(vscodeInstallation, 'resources/app/package.json'), '{"version":"1.141.2"}');
-  await writeFile(join(vscodeInstallation, 'resources/app/product.json'), '{"applicationName":"code","nameShort":"Code"}');
+  const resources = join(vscodeInstallation, process.platform === 'darwin' ? 'Resources/app' : 'resources/app');
+  await mkdir(resources, { recursive: true });
+  const executable = join(vscodeInstallation, process.platform === 'darwin' ? 'MacOS/Electron' : 'Code.exe');
+  if (process.platform === 'darwin') await mkdir(join(vscodeInstallation, 'MacOS'), { recursive: true });
+  await writeFile(executable, 'installation fixture');
+  if (process.platform === 'darwin') await chmod(executable, 0o700);
+  await writeFile(join(resources, 'package.json'), '{"version":"1.141.2"}');
+  await writeFile(join(resources, 'product.json'), '{"applicationName":"code","nameShort":"Code"}');
   const registry = await app.rpc('saveProvider', { displayName: 'Gemini outbound fixture', adapter: 'gemini', baseUrl: base, bearerToken: key, codexApiFormat: 'gemini', codexModel: 'gemini-basic' });
   const provider = registry.connections.find(p => p.displayName === 'Gemini outbound fixture'); assert.ok(provider);
   const catalog = await app.rpc('fetchProviderModels', { providerId: provider.id, refresh: true });

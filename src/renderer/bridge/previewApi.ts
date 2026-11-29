@@ -76,6 +76,7 @@ export function createPreviewApi(): XwXDeckApi {
     language: NonNullable<XwXDeckRuntimeState['language']>;
     traceDetailLimitGB: number;
     traceAutoCleanup: boolean;
+    automaticUpdates: boolean;
     traceStorageNotice?: string;
     clients: Array<{
       id: ClientId; label: string; enabled: boolean;
@@ -105,6 +106,7 @@ export function createPreviewApi(): XwXDeckApi {
     language: 'zh-CN',
     traceDetailLimitGB: 2,
     traceAutoCleanup: false,
+    automaticUpdates: true,
     clients: [
       { id: 'claude-cli', label: 'Claude', enabled: true, status: 'idle', statusText: '待命', detail: '追踪未开启' },
       { id: 'codex-cli', label: 'ChatGPT', enabled: true, status: 'idle', statusText: '待命', detail: '追踪未开启' }
@@ -270,29 +272,69 @@ export function createPreviewApi(): XwXDeckApi {
     ] };
   }
   let serviceSwitching: import('../../shared/serviceSwitching').ServiceSwitchingConfig = scenario === 'service-switching' ? {codex: {enabled:true,providerIds:['initial-provider','fixture-deepseek','fixture-ark']}} : {};
+  let previewModelClients: DownloadClientId[] = scenario === 'empty-models'
+    ? []
+    : scenario === 'large-lists'
+      ? MODEL_CLIENT_CATALOG.map(client => client.id)
+      : ['import-layout', 'import-slow'].includes(scenario ?? '')
+        ? ['claude']
+        : ['codex', 'claude'];
+  const previewRoutes = new Map<string, import('./types').GatewayClientRoute>();
   const api: XwXDeckApi = {
     ...createEditionPreviewApi(previewQuery,()=>api),
-    ...(scenario === 'service-switching' ? { getModelClients: async (): Promise<DownloadClientId[]> => ['codex', 'claude'] } : {}),
-    ...(scenario === 'large-lists' ? {
-      getModelClients: async (): Promise<DownloadClientId[]> => MODEL_CLIENT_CATALOG.map(client => client.id),
-      getClientRoute: async client => ({ client, providerId: null, model: '', enabled: false, automatic: true, baseUrl: null, configDigest: 'preview-only', requiresTakeover: false, configPaths: [] }),
-      setClientRoute: async ({ client, providerId, model }) => ({ client, providerId, model, enabled: true, automatic: true, baseUrl: null, configDigest: 'preview-only', requiresTakeover: false, configPaths: [] }),
-      detectClientInstallations: async (): Promise<ClientInstallationSnapshot> => ({ available: true, clients: MODEL_CLIENT_CATALOG.map(client => ({ id: client.id, installed: true, modelManagement: true })) }),
-    } : {}),
-    ...(['import-layout', 'import-slow'].includes(scenario ?? '') ? {
-      // Visual regression fixtures never read client files or contact a model.
-      getModelClients: async (): Promise<DownloadClientId[]> => ['claude'],
-      detectClientInstallations: async (): Promise<ClientInstallationSnapshot> => {
-        if (scenario === 'import-slow') await new Promise(resolve => setTimeout(resolve, 9000));
-        return { available: true, clients: ['codex', 'claude', 'vscode', 'copilot-cli'].map(id => ({ id: id as DownloadClientId, installed: true, modelManagement: true })) };
-      },
-      chooseConfigurationImportFile: async () => '/demo/selected.json',
-      previewConfigurationImport: async (): Promise<ConfigurationImportPreview> => ({ targetDigest: 'synthetic-preview', sources: [{
-        source: 'claude', path: '/demo/settings.json', name: 'Claude', found: true, error: '',
-        items: Array.from({ length: 36 }, (_, index) => ({ fingerprint: `demo-${index}`, name: `示例配置 ${index + 1}`, adapter: 'responses', baseUrl: 'https://example.test/v1', status: 'new', reason: '' }))
-      }] }),
-      importConfigurations: async (selection: ConfigurationImportSelection) => ({ providers: structuredClone(providers), added: [...selection.fingerprints], modelClients: ['claude', ...(selection.clients ?? [])] as DownloadClientId[], addedClients: selection.clients ?? [] }),
-    } : {}),
+    getModelClients: async (): Promise<DownloadClientId[]> => [...previewModelClients],
+    addModelClient: async (client: DownloadClientId): Promise<DownloadClientId[]> => {
+      if (!previewModelClients.includes(client)) previewModelClients = [...previewModelClients, client];
+      return [...previewModelClients];
+    },
+    removeModelClient: async (client: DownloadClientId): Promise<DownloadClientId[]> => {
+      previewModelClients = previewModelClients.filter(id => id !== client);
+      return [...previewModelClients];
+    },
+    getClientRoute: async client => {
+      return structuredClone(previewRoutes.get(client) ?? { client, providerId: null, model: '', enabled: false, automatic: true, baseUrl: null, configDigest: 'preview-only', requiresTakeover: false, configPaths: [] });
+    },
+    setClientRoute: async ({ client, providerId, model }) => {
+      const next = { client, providerId, model, enabled: !!providerId, automatic: true, baseUrl: providerId ? 'http://127.0.0.1:44233' : null, configDigest: 'preview-only', requiresTakeover: false, configPaths: [] };
+      previewRoutes.set(client, next);
+      return structuredClone(next);
+    },
+    toggleGatewayClient: async () => emitState(),
+    detectClientInstallations: async (): Promise<ClientInstallationSnapshot> => {
+      if (scenario === 'import-slow') await new Promise(resolve => setTimeout(resolve, 9000));
+      if (scenario === 'large-lists') {
+        return { available: true, clients: MODEL_CLIENT_CATALOG.map(client => ({ id: client.id, installed: true, modelManagement: true })) };
+      }
+      const installedIds: readonly DownloadClientId[] = ['import-layout', 'import-slow'].includes(scenario ?? '')
+        ? ['codex', 'claude', 'vscode', 'copilot-cli']
+        : ['codex', 'claude', 'cursor', 'vscode', 'antigravity-cli'];
+      return { available: true, clients: installedIds.map(id => ({ id, installed: true, modelManagement: id !== 'antigravity-cli' && id !== 'cursor' })) };
+    },
+    inspectClientInstallation: async ({ location }) => ({ location, installed: true, modelManagement: true }),
+    chooseConfigurationImportFile: async () => '/demo/selected.json',
+    previewConfigurationImport: async (): Promise<ConfigurationImportPreview> => {
+      if (['import-layout', 'import-slow'].includes(scenario ?? '')) {
+        return { targetDigest: 'synthetic-preview', sources: [{
+          source: 'claude', path: '/demo/settings.json', name: 'Claude', found: true, error: '',
+          items: Array.from({ length: 36 }, (_, index) => ({ fingerprint: `demo-${index}`, name: `示例配置 ${index + 1}`, adapter: 'responses', baseUrl: 'https://example.test/v1', status: 'new', reason: '' }))
+        }] };
+      }
+      return {
+        targetDigest: 'synthetic-preview',
+        sources: [{
+          source: 'claude', path: '~/.claude/settings.json', name: 'Claude', found: true, error: '',
+          items: [
+          { fingerprint: 'preview-claude-1', name: '中转服务（示例）', adapter: 'anthropic-messages', baseUrl: 'https://relay.example/anthropic', status: 'new', reason: '' },
+            { fingerprint: 'preview-claude-2', name: 'DeepSeek（示例）', adapter: 'chat-completions', baseUrl: 'https://api.deepseek.com', status: 'new', reason: '' }
+          ]
+        }]
+      };
+    },
+    importConfigurations: async (selection: ConfigurationImportSelection) => {
+      const addedClients = (selection.clients ?? []).filter(client => !previewModelClients.includes(client));
+      previewModelClients = [...previewModelClients, ...addedClients];
+      return { providers: structuredClone(providers), added: [...selection.fingerprints], modelClients: [...previewModelClients], addedClients };
+    },
     getServiceSwitching: async () => structuredClone(serviceSwitching),
     setServiceSwitching: async ({client, policy}) => {serviceSwitching = {...serviceSwitching, [client]: structuredClone(policy)};return structuredClone(serviceSwitching);},
     updateProviderClientModel: async ({providerId,client,model,role}) => {
@@ -302,25 +344,26 @@ export function createPreviewApi(): XwXDeckApi {
       return structuredClone(providers);
     },
 
-    ...(scenario === 'subscription-accounts' ? {
-      getSubscriptionAccounts: async () => structuredClone(subscriptionPreview),
-      renameSubscriptionAccount: async ({ accountId, label }: { accountId: string; label: string }) => {
-        subscriptionPreview = { ...subscriptionPreview, accounts: subscriptionPreview.accounts.map(account => account.id === accountId ? { ...account, label } : account) };
-        return structuredClone(providers);
-      },
-      beginSubscriptionSignIn: async (input: { accountId?: string; platform?: SubscriptionRoutingGroup }) => {
-        subscriptionPreview = { ...subscriptionPreview, flow: { id: 'preview-login', platform: input.platform === 'chatgpt-official' ? 'chatgpt' : input.platform, authKind: input.platform === 'chatgpt-official' ? 'official' : 'api', accountId: input.accountId, status: 'waiting', ...(input.platform === 'copilot' ? { userCode: 'DEMO-CODE' } : {}) } };
-        return structuredClone(subscriptionPreview);
-      },
-      cancelSubscriptionSignIn: async () => {
-        subscriptionPreview = { ...subscriptionPreview, flow: null }; return structuredClone(subscriptionPreview);
-      },
-      refreshSubscriptionUsage: async () => structuredClone(subscriptionPreview),
-      setSubscriptionRouting: async ({ platform, policy }: { platform: SubscriptionRoutingGroup; policy: SubscriptionRoutingPolicy }) => {
-        subscriptionPreview = { ...subscriptionPreview, routing: { ...subscriptionPreview.routing, [platform]: structuredClone(policy) } };
-        return structuredClone(subscriptionPreview);
-      }
-    } : {}),
+    getSubscriptionAccounts: async () => structuredClone(subscriptionPreview),
+    renameSubscriptionAccount: async ({ accountId, label }: { accountId: string; label: string }) => {
+      subscriptionPreview = { ...subscriptionPreview, accounts: subscriptionPreview.accounts.map(account => account.id === accountId ? { ...account, label } : account) };
+      return structuredClone(providers);
+    },
+    beginSubscriptionSignIn: async (input: { accountId?: string; platform?: SubscriptionRoutingGroup }) => {
+      subscriptionPreview = { ...subscriptionPreview, flow: { id: 'preview-login', platform: input.platform === 'chatgpt-official' ? 'chatgpt' : input.platform, authKind: input.platform === 'chatgpt-official' ? 'official' : 'api', accountId: input.accountId, status: 'waiting', ...(input.platform === 'copilot' ? { userCode: 'DEMO-CODE' } : {}) } };
+      return structuredClone(subscriptionPreview);
+    },
+    cancelSubscriptionSignIn: async () => {
+      subscriptionPreview = { ...subscriptionPreview, flow: null }; return structuredClone(subscriptionPreview);
+    },
+    refreshSubscriptionUsage: async () => structuredClone(subscriptionPreview),
+    setSubscriptionRouting: async ({ platform, policy }: { platform: SubscriptionRoutingGroup; policy: SubscriptionRoutingPolicy }) => {
+      subscriptionPreview = { ...subscriptionPreview, routing: { ...subscriptionPreview.routing, [platform]: structuredClone(policy) } };
+      return structuredClone(subscriptionPreview);
+    },
+    connectSubscriptionAccount: async () => structuredClone(providers),
+    signOutSubscriptionAccount: async () => ({ revoked: true, localCredentialsCleared: true }),
+    openSubscriptionUsage: async () => undefined,
     setupWebsites: setupWebsitesFor(navigator.platform.startsWith('Mac') ? 'darwin' : 'win32', 'arm64'),
     openSetupWebsite: async site => { window.open(setupWebsiteUrl(site,navigator.platform.startsWith('Mac')?'darwin':'win32','arm64'),'_blank','noopener,noreferrer'); },
     validateProvider: async input => ({status:'unavailable', providerId:input.providerId,providerName:providers.connections.find(p=>p.id===input.providerId)?.displayName ?? ''}),
@@ -418,6 +461,10 @@ export function createPreviewApi(): XwXDeckApi {
     },
     setTheme: async (theme) => {
       state.theme = theme;
+      return emitState();
+    },
+    setAutomaticUpdates: async (enabled) => {
+      state.automaticUpdates = enabled;
       return emitState();
     },
     setLanguage: async language => { state.language = language; return emitState(); },
@@ -531,6 +578,7 @@ export function createPreviewApi(): XwXDeckApi {
       return emitState();
     },
     toggleClient: async (id) => {
+      if (previewQuery?.get('slow-client') === '1') await new Promise(resolve => setTimeout(resolve, 2000));
       const c = state.clients.find(x => x.id === id);
       if (c) {
         c.enabled = !c.enabled;
@@ -674,7 +722,11 @@ export function createPreviewApi(): XwXDeckApi {
       { id: 'deepseek-v3.2', vendor: 'DeepSeek', protocols: ['anthropic-messages', 'chat-completions'], protocolsDeclared: true, clients: ['claude'] }
       ] as ModelCatalogEntry[];
     },
-    chooseDirectory: async () => undefined,
+    chooseDirectory: async (payload) => payload?.kind === 'trace'
+      ? 'D:\\XwX Deck\\Trace'
+      : payload?.kind === 'logs'
+        ? 'D:\\XwX Deck\\Logs'
+        : 'C:\\Projects\\Example\\AICodingConfig',
     updateTraceDirectories: async (value) => {
       if (typeof value?.traceRoot === 'string') state.traceRoot = value.traceRoot;
       if (typeof value?.logRoot === 'string') state.logRoot = value.logRoot;

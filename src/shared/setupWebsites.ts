@@ -19,7 +19,8 @@ export const CLIENT_DOWNLOAD_WEBSITES = {
   'opencode-windows-x64-download': 'https://github.com/anomalyco/opencode/releases/latest/download/opencode-desktop-win-x64.exe',
   'opencode-windows-arm64-download': 'https://github.com/anomalyco/opencode/releases/latest/download/opencode-desktop-win-arm64.exe',
   'opencode-cli-official': 'https://opencode.ai/docs/#install',
-  'qwen-code-cli-official': 'https://qwenlm.github.io/qwen-code-docs/en/users/quickstart/'
+  'qwen-code-cli-official': 'https://qwenlm.github.io/qwen-code-docs/en/users/quickstart/',
+  'antigravity-cli-official': 'https://www.antigravity.google/docs/cli/install/'
 } as const;
 
 export type SetupWebsite = keyof SetupWebsites;

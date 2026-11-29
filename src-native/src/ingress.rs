@@ -451,13 +451,17 @@ pub(super) async fn forward(
     routes: State<Arc<std::sync::RwLock<Route>>>,
     mut request: Request,
 ) -> Response {
-    let activity = match routes.0.read() {
-        Ok(route) => route.activity.clone(),
+    let (activity, store) = match routes.0.read() {
+        Ok(route) => (route.activity.clone(), route.store.clone()),
         Err(_) => return protocol_error(503, "responses", "路由暂不可用"),
     };
+    let language = client_messages::language(&store);
     let lease = match activity.enter() {
         Ok(lease) => Arc::new(lease),
-        Err(error) => return protocol_error(503, "responses", &error),
+        // Admission only fails while Trace is stopping.
+        Err(_) => {
+            return protocol_error(503, "responses", &client_messages::trace_stopped(&language))
+        }
     };
     // The upgrade task retains the same lease beyond the HTTP handshake.
     request.extensions_mut().insert(lease.clone());
@@ -475,7 +479,8 @@ pub(super) async fn forward(
     }
     let evidence = storage::ClientEvidence::default();
     request.extensions_mut().insert(evidence.clone());
-    let response = evidence.response(forward_inner(routes, request).await);
+    let response = forward_inner(routes, request).await;
+    let response = evidence.response(client_messages::explain(response, &language).await);
     hold_response(response, lease)
 }
 fn hold_response(response: Response, lease: Arc<request_activity::Lease>) -> Response {
@@ -542,7 +547,7 @@ async fn forward_inner(
             route.clients.get(&id)
         })
         .cloned() else {
-            return protocol_error(404, "responses", "请先为客户端选择模型服务");
+            return client_access::reject(&route, &id, "responses");
         };
         route.provider = Some(provider.clone());
         route.claude = Some(provider);

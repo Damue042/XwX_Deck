@@ -890,6 +890,9 @@ Section "Uninstall"
   IfErrors uninstall_failed
   Delete "$INSTDIR\.xwx-deck-remove.exe"
   IfErrors uninstall_failed
+  ; Old program backups from automatic updates belong to this installation.
+  Delete "$INSTDIR\XwX Deck.exe.previous-*"
+  ClearErrors
   StrCpy $Stage 9
   RMDir "$INSTDIR"
   SetErrorLevel 0

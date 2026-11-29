@@ -434,22 +434,36 @@ async fn pilot_rpc_inner(
             tokio::task::spawn_blocking(macos_update::notify_ready)
                 .await
                 .map_err(|e| e.to_string())??;
-
+            // The update helper may still be confirming this start. Wait past
+            // its timeout, then remove old installers, helpers and backups.
+            #[cfg(target_os = "windows")]
+            if let Ok(executable) = std::env::current_exe() {
+                let updates = pilot.lock().await.updates_context();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    let _ =
+                        tokio::task::spawn_blocking(move || updates.remove_leftovers(&executable))
+                            .await;
+                });
+            }
             Ok(Value::Null)
         }
         "inspectStorageMigration" => pilot.lock().await.inspect_storage_migration(),
         "migrateStorage" => {
+            let repair = args.first().and_then(Value::as_bool).unwrap_or(false);
             let resume = {
                 let mut state = pilot.lock().await;
                 let active = state.active();
-                state.stop().await?;
+                if active {
+                    let _ = state.stop().await;
+                }
                 active
             };
             let shared = pilot.inner().clone();
             let handle = app.clone();
             let result = tauri::async_runtime::spawn_blocking(move || {
                 let mut last = std::time::Instant::now();
-                shared.blocking_lock().migrate_storage(|progress| {
+                shared.blocking_lock().migrate_storage(repair, |progress| {
                     if progress["phase"] == "complete" || last.elapsed().as_millis() >= 100 {
                         last = std::time::Instant::now();
                         let _ = handle.emit("xwxdeck-storage-migration-progress", progress);
@@ -464,9 +478,23 @@ async fn pilot_rpc_inner(
                 Ok(pilot.lock().await.state())
             };
             let migrated = result?;
-            let mut state = resumed?;
+            let mut state = match resumed {
+                Ok(state) => state,
+                Err(error) => {
+                    let mut state = pilot.lock().await.state();
+                    state["warning"] = json!(format!("数据已迁移，Trace 未能恢复运行：{error}"));
+                    state
+                }
+            };
             state["storageMigrationResult"] = migrated["storageMigrationResult"].clone();
             Ok(state)
+        }
+        "previewConfigurationImport" => {
+            let scan = pilot
+                .lock()
+                .await
+                .preview_import(args.first().unwrap_or(&Value::Null));
+            scan.await
         }
         "detectClientInstallations" => {
             let job = pilot.lock().await.client_installations_job();
@@ -1242,6 +1270,11 @@ async fn pilot_rpc_inner(
                 } else {
                     builder
                 };
+                #[cfg(target_os = "windows")]
+                let builder = match windows_tray::main_environment(&app) {
+                    Some(environment) => builder.with_environment(environment),
+                    None => builder,
+                };
                 builder.build().map_err(|e| e.to_string())?;
             }
             Ok(Value::Null)
@@ -1453,6 +1486,10 @@ async fn isolated_rpc_inner(pilot: Shared, request: &Value) -> Result<Value, Str
                 json!(renderer_preferences::initialization_script(&report));
             Ok(report)
         }
+        "previewConfigurationImport" => {
+            let scan = pilot.lock().await.preview_import(&input);
+            scan.await
+        }
         "validateProvider" => {
             let job = pilot.lock().await.validation_job(&input)?;
             Pilot::execute_validation(job).await
@@ -1547,11 +1584,27 @@ fn window_theme(preference: &str) -> Option<tauri::Theme> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn tint_main_titlebar(window: &tauri::Window, theme: tauri::Theme) -> tauri::Result<()> {
+    // Match the rendered sidebar behind the transparent AppKit titlebar.
+    let gray = if theme == tauri::Theme::Dark { 0x18 } else { 0xf7 };
+    window.set_background_color(Some(tauri::window::Color(gray, gray, gray, 255)))
+}
+
 fn sync_window_theme(app: &tauri::AppHandle, preference: &str) -> Result<(), String> {
     for window in app.webview_windows().values() {
         window
             .set_theme(window_theme(preference))
             .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(main) = app.get_webview_window("main") {
+        let window = main.as_ref().window();
+        let theme = match window_theme(preference) {
+            Some(selected) => selected,
+            None => window.theme().map_err(|e| e.to_string())?,
+        };
+        tint_main_titlebar(&window, theme).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1593,6 +1646,11 @@ fn show_licenses(app: &tauri::AppHandle) {
         } else {
             builder
         };
+        #[cfg(target_os = "windows")]
+        let builder = match windows_tray::main_environment(app) {
+            Some(environment) => builder.with_environment(environment),
+            None => builder,
+        };
         let _ = builder.build();
     }
 }
@@ -1627,6 +1685,10 @@ fn show_startup_recovery(message: &str) {
 }
 
 fn main() {
+    // Edition command-line tools finish before the desktop runtime starts.
+    if edition::run_command_line() {
+        return;
+    }
     #[cfg(windows)]
     match windows_lifetime::detach_normal_launch() {
         Ok(true) => return,
@@ -2101,11 +2163,18 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 let Ok(mut events)=capture_shared.lock().await.trace_events() else {return;};
                 loop {
+                    let mut disabled=vec![];
                     match events.recv().await {
-                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                        Ok(event) => if let Some(data)=event.strip_prefix("event: client-route-disabled\ndata: ") {disabled.push(data.trim().to_string());},
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    while events.try_recv().is_ok() {}
+                    while let Ok(event)=events.try_recv() {
+                        if let Some(data)=event.strip_prefix("event: client-route-disabled\ndata: ") {disabled.push(data.trim().to_string());}
+                    }
+                    for data in disabled {
+                        if let Ok(payload)=serde_json::from_str::<serde_json::Value>(&data) {let _=capture_handle.emit("pilot-client-route-disabled",payload);}
+                    }
                     let state=capture_shared.lock().await.state();
                     let _=capture_handle.emit("pilot-state",state);
                 }
@@ -2216,6 +2285,12 @@ fn main() {
                 && window.label() == "main" { let _=window.show(); let _=window.set_focus(); let script=if cfg!(feature="update-validation") && std::env::args().any(|arg|arg=="--smoke-nightly-update"){include_str!("../../tools/native/macos-nightly-validation-smoke.js")}else if cfg!(feature="update-validation") && std::env::args().any(|arg|arg=="--smoke-macos-update"){include_str!("../../tools/native/macos-update-validation-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-setup-update" || arg=="--smoke-setup-restart"){include_str!("../../tools/native/setup-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-reminders"){include_str!("../../tools/native/reminders-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-tray"){include_str!("../../tools/native/tray-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-performance"){include_str!("../../tools/native/performance-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-window-lifecycle"){include_str!("../../tools/native/window-lifecycle-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-theme"){include_str!("../../tools/native/theme-smoke.js")}else if let Some(script)=edition::smoke_script(){script}else if std::env::args().any(|arg|arg=="--smoke-application-reset"){include_str!("../../tools/native/application-reset-smoke.js")}else if argument("--smoke-renderer-restart").is_some(){include_str!("../../tools/native/renderer-restart-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-provider-switch"){include_str!("../../tools/native/provider-switch-native-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-routing"){include_str!("../../tools/native/subscription-routing-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-universal"){include_str!("../../tools/native/universal-native-smoke.js")}else{include_str!("../../tools/native/native-smoke.js")};let _=window.eval(script); }
         })
         .on_window_event(move |window,event| {
+            #[cfg(target_os = "macos")]
+            if window.label() == "main" {
+                if let tauri::WindowEvent::ThemeChanged(theme) = event {
+                    let _ = tint_main_titlebar(window, *theme);
+                }
+            }
             #[cfg(target_os="windows")]
             if window.label()==windows_tray::LABEL {
                 // WebView2 can emit blur while focus moves between its child

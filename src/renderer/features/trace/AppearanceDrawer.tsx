@@ -2,7 +2,8 @@ import { Button } from '@/components/ui/button';
 import { SegmentedControl } from '@/components/ui/segmented-control';
 import { t, useLanguage } from '@/lib/i18n';
 import * as React from 'react';
-import { Sun, Moon, Check, ImagePlus, Shirt, Trash2, X } from 'lucide-react';
+import { Sun, Moon, Check, ImagePlus, Shirt, Trash2 } from 'lucide-react';
+import { SidePanel } from '@/components/ui/side-panel';
 import type { XwXDeckRuntimeState, TraceAppearanceSnapshot, TraceSkin } from '@/bridge/types';
 import { useBridge } from '@/bridge/store';
 import { Toggle } from '@/features/shell/Toggle';
@@ -50,31 +51,18 @@ export function AppearanceDrawer({ open, onOpenChange }: Props): React.ReactElem
   }, [bridge.api]);
   const [theme, setTheme] = useTheme(bridge.runtime?.theme, persistTheme);
   const [busy, setBusy] = React.useState(false);
-  const [pendingSaves, setPendingSaves] = React.useState(0);
   const [overlayDraft, setOverlayDraft] = React.useState(appearance?.customImageOverlay ?? 42);
 
   React.useEffect(() => {
     setOverlayDraft(appearance?.customImageOverlay ?? 42);
   }, [appearance?.customImageOverlay]);
 
-  React.useEffect(() => {
-    if (!open) return;
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onOpenChange(false);
-    };
-    window.addEventListener('keydown', closeOnEscape);
-    return () => window.removeEventListener('keydown', closeOnEscape);
-  }, [open, onOpenChange]);
-
   const commit = React.useCallback(async (patch: Partial<TraceAppearanceSnapshot>) => {
-    setPendingSaves(value => value + 1);
     try {
       const next = await bridge.api.setTraceAppearance(patch);
       bridge.patch({ runtime: next });
     } catch (error) {
       showErrorToast(t('无法保存 Trace 外观'), error);
-    } finally {
-      setPendingSaves(value => Math.max(0, value - 1));
     }
   }, [bridge.api, bridge.patch]);
 
@@ -116,29 +104,8 @@ export function AppearanceDrawer({ open, onOpenChange }: Props): React.ReactElem
   const activeSkin = appearance?.skin ?? 'classic';
 
   return (
-    <>
-      <div
-        className={`appearance-dismiss${open ? ' open' : ''}`}
-        id="appearanceDismiss"
-        aria-hidden="true"
-        onPointerDown={() => onOpenChange(false)}
-      />
-      <aside
-        className={`appearance-drawer${open ? ' open' : ''}`}
-        id="appearanceDrawer"
-        aria-label={t("Trace 外观")}
-        aria-hidden={!open}
-        inert={open ? undefined : true}
-      >
-        <div className="appearance-head">
-          <h2>{t("外观")}</h2>
-          {pendingSaves > 0 && <span role="status" className="appearance-saving">{t("保存中…")}</span>}
-          <button type="button" className="appearance-close" aria-label={t("关闭外观设置")} onClick={() => onOpenChange(false)}>
-            <X aria-hidden="true" />
-          </button>
-        </div>
-
-        <div className="appearance-body">
+    <SidePanel open={open} onOpenChange={onOpenChange} id="appearanceDrawer" closeId="appearanceClose" backdrop="clear"
+      title={t("外观")} description={t("Trace 外观")} closeLabel={t("关闭外观设置")}>
           <section className="appearance-section" aria-labelledby="skinTitle">
             <h3 id="skinTitle">{t("皮肤")}</h3>
             <div className="skin-list" role="radiogroup" aria-label={t("Trace 皮肤")}>
@@ -226,9 +193,7 @@ export function AppearanceDrawer({ open, onOpenChange }: Props): React.ReactElem
             </div>
           </section>
 
-        </div>
-      </aside>
-    </>
+    </SidePanel>
   );
 }
 

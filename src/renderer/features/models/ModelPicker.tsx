@@ -4,12 +4,29 @@ import type { ModelCatalogEntry } from '@/bridge/types';
 import { Badge } from '@/components/ui/badge';
 import { ChoiceSelect } from '@/components/ui/choice-select';
 import { isUnavailableModel, isNonConversationalModel } from '../../../shared/modelAvailability';
+import { isKnownNonConversationalModel } from '../../../shared/codex-protocol-policy';
 
 const VENDOR_ORDER = ['Anthropic', 'DeepSeek', 'Google', 'Kimi', 'MiniMax', 'OpenAI', 'xAI', '阿里百炼', '火山方舟', '智谱', '已配置', '其他'];
 
 function vendorRank(vendor: string): number {
   const i = VENDOR_ORDER.indexOf(vendor);
   return i === -1 ? VENDOR_ORDER.length : i;
+}
+
+export function selectableModelIds(catalog: readonly ModelCatalogEntry[]): string[] {
+  return catalog.filter(model => !isUnavailableModel(model) && !isNonConversationalModel(model))
+    .sort((a, b) => vendorRank(a.vendor) - vendorRank(b.vendor) || a.id.localeCompare(b.id))
+    .map(model => model.id);
+}
+
+export function codexModelCatalog(catalog: readonly ModelCatalogEntry[], configuredId?: string): ModelCatalogEntry[] {
+  const models = new Map(catalog.map(model => [model.id, model]));
+  if (configuredId && !models.has(configuredId)) {
+    models.set(configuredId, { id: configuredId, vendor: t('已配置'), protocols: [], clients: ['codex'] });
+  }
+  return [...models.values()].filter(model => !isKnownNonConversationalModel(model.id)
+    && (!Array.isArray(model.clients) || model.clients.includes('codex') || model.vendor === '已配置'))
+    .sort((a, b) => a.id.localeCompare(b.id));
 }
 
 /**
@@ -45,10 +62,7 @@ interface Props {
 /** Select from discovered models while retaining an explicitly saved selection. */
 export function ModelPicker({ id, value, catalog, onChange, disabled, allowEmpty, noteFor, dataAttr }: Props): React.ReactElement {
   useLanguage();
-  const sorted = React.useMemo(() => [...catalog]
-    .filter(model => !isUnavailableModel(model) && !isNonConversationalModel(model))
-    .sort((a, b) => vendorRank(a.vendor) - vendorRank(b.vendor) || a.id.localeCompare(b.id))
-    .map(model => model.id), [catalog]);
+  const sorted = React.useMemo(() => selectableModelIds(catalog), [catalog]);
   const unavailable = catalog.some(model => model.id === value && isUnavailableModel(model));
   const nonConversational = isNonConversationalModel(catalog.find(model => model.id === value) ?? { id: value });
   const choices = [...new Set(value && !unavailable && !nonConversational && !sorted.includes(value) ? [value, ...sorted] : sorted)];

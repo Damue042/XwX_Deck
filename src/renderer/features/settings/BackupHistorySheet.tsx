@@ -1,6 +1,6 @@
 import * as React from 'react';
-import { Dialog } from '@base-ui/react/dialog';
-import { ChevronRight, FolderOpen, LoaderCircle, X } from 'lucide-react';
+import { ChevronRight, FolderOpen } from 'lucide-react';
+import { SidePanel, SidePanelLoading, SidePanelPlaceholder, SidePanelTrigger } from '@/components/ui/side-panel';
 import { Button } from '@/components/ui/button';
 import { useConfirm } from '@/components/ui/confirm-dialog';
 import { useBridge } from '@/bridge/store';
@@ -114,23 +114,13 @@ export function BackupHistorySheet(): React.ReactElement {
     return date.toLocaleDateString(locale, { year: date.getFullYear() === today.getFullYear() ? undefined : 'numeric', month: 'short', day: 'numeric' });
   };
   return <section className="group repair-entry-group">
-    <Dialog.Root open={open} onOpenChange={setOpen}>
-      <Dialog.Trigger ref={trigger} type="button" className="repair-entry" id="backupEntry" onClick={() => setSelectedPath(undefined)}>
+    <SidePanel open={open} onOpenChange={setOpen} id="backupsSheet" finalFocus={trigger} bodyRef={body} bodyClassName="backup-history-body"
+      title={t('备份')} description={t('查看备份历史')} closeLabel={t('关闭备份')}
+      trigger={<SidePanelTrigger ref={trigger} type="button" className="repair-entry" id="backupEntry" onClick={() => setSelectedPath(undefined)}>
         <span className="repair-entry-title">{t('备份')}</span><ChevronRight className="ic repair-entry-chevron" aria-hidden="true" />
-      </Dialog.Trigger>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="repair-sheet-backdrop" />
-        <Dialog.Popup className="repair-sheet-popup backup-history-sheet" id="backupsSheet" finalFocus={trigger}>
-          <header className="repair-sheet-header backup-history-header">
-            <Dialog.Title>{t('备份')}</Dialog.Title>
-            <Dialog.Description className="sr-only">{t('查看备份历史')}</Dialog.Description>
-            <span className="backup-header-actions">
-              <Button type="button" variant="ghost" size="icon" title={t('打开备份目录')} aria-label={t('打开备份目录')} disabled={openingId !== null} aria-busy={openingId === 'directory'} onClick={() => void openFolder()}><FolderOpen className="ic" aria-hidden="true" /></Button>
-              <Dialog.Close render={<Button type="button" variant="ghost" size="icon" aria-label={t('关闭备份')} />}><X className="ic" aria-hidden="true" /></Dialog.Close>
-            </span>
-          </header>
-          <div ref={body} className="repair-sheet-body backup-history-body">
-            {loading ? <LoaderCircle className="ic backup-history-loading" aria-label={t('正在读取备份')} /> : failed ? <div className="backup-history-empty">{t('无法读取备份')}<Button type="button" variant="ghost" onClick={() => void load()}>{t('重试')}</Button></div> : records.length === 0 ? <p className="backup-history-empty">{t('暂无备份')}</p> : records.map((record, index) => <React.Fragment key={record.id}>
+      </SidePanelTrigger>}
+      actions={<Button type="button" variant="ghost" size="icon" title={t('打开备份目录')} aria-label={t('打开备份目录')} disabled={openingId !== null} aria-busy={openingId === 'directory'} onClick={() => void openFolder()}><FolderOpen className="ic" aria-hidden="true" /></Button>}>
+            {loading ? <SidePanelLoading label={t('正在读取备份')} /> : failed ? <SidePanelPlaceholder onRetry={() => void load()}>{t('无法读取备份')}</SidePanelPlaceholder> : records.length === 0 ? <SidePanelPlaceholder>{t('暂无备份')}</SidePanelPlaceholder> : records.map((record, index) => <React.Fragment key={record.id}>
               {(!index || day(records[index - 1].createdAt) !== day(record.createdAt)) && <p className="backup-day">{day(record.createdAt)}</p>}
               <div className="backup-record" data-backup-id={record.id} data-selected={record.path === selectedPath || undefined}>
                 <time dateTime={new Date(record.createdAt).toISOString()}>{new Date(record.createdAt).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })}</time>
@@ -155,9 +145,6 @@ export function BackupHistorySheet(): React.ReactElement {
                 </span>
               </div>
             </React.Fragment>)}
-          </div>
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
+    </SidePanel>
   </section>;
 }

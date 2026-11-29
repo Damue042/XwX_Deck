@@ -1,6 +1,6 @@
 import { Button } from '@/components/ui/button';
 import { t, useLanguage } from '@/lib/i18n';
-import { Dialog } from '@base-ui/react/dialog';
+import { SidePanel, SidePanelTrigger } from '@/components/ui/side-panel';
 import * as React from 'react';
 import { ChevronRight, X } from 'lucide-react';
 import { useBridge } from '@/bridge/store';
@@ -87,39 +87,14 @@ export function RepairCenterSheet({
 
   return (
     <section className="group repair-entry-group">
-      <Dialog.Root open={open} onOpenChange={setOpen}>
-        <Dialog.Trigger
-          render={(
-            <button
-              type="button"
-              className="repair-entry"
-              id="repairCenterTrigger"
-            />
-          )}
-        >
-          <span className="repair-entry-title">{t("诊断与修复")}</span>
-          <ChevronRight className="ic repair-entry-chevron" aria-hidden="true" />
-        </Dialog.Trigger>
-
-        <Dialog.Portal>
-          <Dialog.Backdrop className="repair-sheet-backdrop" />
-          <Dialog.Popup className="repair-sheet-popup" id="repairCenterSheet">
-            <header className="repair-sheet-header">
-              <span className="repair-sheet-heading">
-                <Dialog.Title>{t("诊断与修复")}</Dialog.Title>
-                <Dialog.Description className="sr-only">{t("查看当前问题或重置本地数据")}</Dialog.Description>
-              </span>
-              <Dialog.Close
-                type="button"
-                className="repair-sheet-close"
-                id="repairCenterClose"
-                aria-label={t("关闭诊断与修复")}
-              >
-                <X className="ic" aria-hidden="true" />
-              </Dialog.Close>
-            </header>
-
-            <div className="repair-sheet-body">
+      <SidePanel open={open} onOpenChange={setOpen} id="repairCenterSheet" closeId="repairCenterClose"
+        title={t("诊断与修复")} description={t("查看当前问题或重置本地数据")} closeLabel={t("关闭诊断与修复")}
+        trigger={(
+          <SidePanelTrigger render={<button type="button" className="repair-entry" id="repairCenterTrigger" />}>
+            <span className="repair-entry-title">{t("诊断与修复")}</span>
+            <ChevronRight className="ic repair-entry-chevron" aria-hidden="true" />
+          </SidePanelTrigger>
+        )}>
               {notices.length > 0 ? (
                 <section className="repair-notices" aria-label={t("问题提示")}>
                   <p className="repair-recent-label">{t("问题提示")}</p>
@@ -164,10 +139,7 @@ export function RepairCenterSheet({
                   onClick={openReset}
                 >{t("重置")}</Button>
               </section>
-            </div>
-          </Dialog.Popup>
-        </Dialog.Portal>
-      </Dialog.Root>
+      </SidePanel>
     </section>
   );
 }

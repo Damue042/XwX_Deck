@@ -73,6 +73,32 @@ pub fn ready(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// WebView2 can update while the app is running. A window created later with
+/// a new environment may then fail with RPC_E_DISCONNECTED, so later windows
+/// reuse the environment of the running main window.
+pub(crate) fn main_environment(
+    app: &tauri::AppHandle,
+) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment> {
+    struct Environment(webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment);
+    // The environment is only handed back to Tauri, which creates the
+    // window on the UI thread that owns it.
+    unsafe impl Send for Environment {}
+    // A persistent isolated main window uses another data folder.
+    if std::env::args().any(|arg| arg == "--pilot-webview-persistent") {
+        return None;
+    }
+    let main = app.get_webview_window("main")?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    main.with_webview(move |webview| {
+        let _ = sender.send(Environment(webview.environment()));
+    })
+    .ok()?;
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .ok()
+        .map(|environment| environment.0)
+}
+
 fn bounds(
     point: [f64; 2],
     area: [f64; 4],
@@ -155,6 +181,10 @@ pub fn show(
                 )?)
         } else {
             builder
+        };
+        let builder = match main_environment(app) {
+            Some(environment) => builder.with_environment(environment),
+            None => builder,
         };
         builder.build().map_err(|e| e.to_string())?
     };
