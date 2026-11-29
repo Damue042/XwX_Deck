@@ -36,7 +36,7 @@ try {
     await page.evaluate(value => document.documentElement.dataset.theme = value, theme);
     if (process.env.XWX_TOAST_TEST_BASELINE === '1') await page.addStyleTag({ content: ':root{--z-toast:40}' });
     assert.equal(await page.locator('[id^="provider-edit-"]').count(), 0, 'A fresh public preview has no connections');
-    assert.equal(await page.locator('[data-page="sync"], [data-page="tools"]').count(), 0, 'Excluded pages stay absent');
+    assert.equal(await page.locator('[data-page="sync"], [data-page="tools"]').count(), 2, 'Sync and tools are available');
     await page.locator('#provider-add').click();
     await page.locator('[data-service="custom"]').click();
     await page.locator('#provider-name').fill('测试服务');

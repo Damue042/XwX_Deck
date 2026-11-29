@@ -62,7 +62,6 @@ struct Runtime {
     rotation: HashMap<String, String>,
     exhaust_account: HashMap<String, String>,
     models: HashMap<String, HashSet<String>>,
-    rejected_models: HashSet<(String, String)>,
     quota_refresh: HashMap<String, u64>,
 }
 #[derive(Clone)]
@@ -363,7 +362,6 @@ impl Pool {
                     && (policy.strategy == "fixed" || !policy.excluded_account_ids.contains(id))
                     && (policy.strategy != "fixed" || *id == policy.fixed_account_id)
                     && state.blocked.get(id).is_none_or(|(until, _)| *until <= now)
-                    && !state.rejected_models.contains(&(id.clone(), model.into()))
                     && (id == preferred
                         || model.is_empty()
                         || policy.strategy == "fixed"
@@ -508,27 +506,6 @@ impl Pool {
             .insert(id.into(), (now + delay, reason.into()));
         true
     }
-    pub fn reject_model(&self, id: &str, model: &str, body: &[u8]) -> bool {
-        let code = serde_json::from_slice::<Value>(body)
-            .ok()
-            .map(|value| text(&value["error"], "code").to_string())
-            .unwrap_or_default();
-        if ![
-            "model_not_found",
-            "model_not_supported",
-            "unsupported_model",
-        ]
-        .contains(&code.as_str())
-        {
-            return false;
-        }
-        self.runtime
-            .lock()
-            .unwrap()
-            .rejected_models
-            .insert((id.into(), model.into()));
-        true
-    }
     pub fn catalog(&self, id: &str, entries: &Value) {
         if let Some(entries) = entries.as_array() {
             self.runtime.lock().unwrap().models.insert(
@@ -567,9 +544,7 @@ impl Pool {
         }
     }
     pub fn recovered(&self, id: &str) {
-        let mut state = self.runtime.lock().unwrap();
-        state.blocked.remove(id);
-        state.rejected_models.retain(|(account, _)| account != id);
+        self.runtime.lock().unwrap().blocked.remove(id);
     }
     pub fn switched(&self, from: &str, to: &str, accounts: &Value) {
         let label = accounts["accounts"]

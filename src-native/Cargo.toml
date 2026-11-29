@@ -16,6 +16,12 @@ tauri-build = { version = "2", features = [] }
 cc = "1"
 
 [dependencies]
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
+quick-xml = "0.41"
+csv = "1"
+calamine = { version = "0.36", features = ["chrono", "picture"] }
+jsonc-parser = { version = "0.34", default-features = false, features = ["cst", "serde_json"] }
+http-body-util = "0.1"
 tauri = { version = "2", default-features = false, features = ["wry", "compression", "common-controls-v6", "tray-icon"] }
 tauri-runtime = "2"
 serde = { version = "1", features = ["derive"] }
@@ -59,6 +65,14 @@ rusqlite = { version = "0.40", features = ["backup", "bundled"] }
 webview2-com = "0.39.1"
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = ["Foundation", "System", "Win32_System_WinRT", "Win32_System_Registry", "Win32_Storage_Packaging_Appx", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+mdns-sd = { version = "0.22.0", default-features = false }
+qrcodegen = "1.8.0"
+xwx-device = { path = "device-tool" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = "z"

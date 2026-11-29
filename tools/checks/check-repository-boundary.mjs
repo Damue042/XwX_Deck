@@ -119,7 +119,8 @@ check(contract.identity?.dataNamespace === 'xwx-deck' && contract.identity?.appI
 check(/DATA_DIRECTORY\s*:\s*&str\s*=\s*"xwx-deck"/.test(editionConfig) && editionHost.includes('config::DATA_DIRECTORY'), 'native default data roots must retain the public namespace');
 check(contract.identity?.gatewayPort === 45233 && /GATEWAY_PORT\s*:\s*u16\s*=\s*45233/.test(editionConfig) && core.includes('crate::edition::config::GATEWAY_PORT') && core.includes('let preferred_port = gateway_listen_port(self.isolated);') && core.includes('bind_gateway_listener(if upstream_uses_port'), 'Gateway must prefer the independent public port and use an alternate listener when necessary');
 check(/name\s*=\s*"xwx-deck-native"/u.test(cargo), 'native binary identity must remain public');
-for (const feature of ['configurationSync', 'toolsPage', 'conversationDiagnostics', 'excelToMarkdown']) check(contract.features?.[feature] === false, `release contract must disable ${feature}`);
+for (const feature of ['configurationSync', 'toolsPage', 'excelToMarkdown']) check(contract.features?.[feature] === true, `release contract must enable ${feature}`);
+check(contract.features?.conversationDiagnostics === false, 'conversation diagnostics remain disabled');
 check(contract.providerFramework?.defaultConnections?.length === 0, 'release contract must not seed connections');
 check(contract.traceRetention?.defaultStorageLimitGB === 1 && contract.traceRetention?.automaticCleanupEnabledByDefault === true, 'release contract must preserve public retention defaults');
 check(/connections:\s*vec!\[\s*\]/u.test(settings), 'native fresh registry must be empty');

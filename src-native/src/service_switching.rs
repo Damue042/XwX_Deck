@@ -347,6 +347,9 @@ pub(super) async fn forward(
         }
         return forward_subscription(route, routes, request).await;
     }
+    if !route.switching.enabled(client) {
+        return forward_subscription(route, routes, request).await;
+    }
     let generation = request.method() == axum::http::Method::POST
         && (request.uri().path().ends_with("/responses")
             || request.uri().path().ends_with("/messages")
@@ -364,9 +367,9 @@ pub(super) async fn forward(
         Err((s, e)) => return protocol_error(s, "responses", &e),
     };
     let (parts, body) = request.into_parts();
-    let bytes = match to_bytes(body, 16 * 1024 * 1024).await {
+    let bytes = match request_encoding::read_body(body).await {
         Ok(b) => b,
-        Err(_) => return protocol_error(413, "responses", "请求过大"),
+        Err((status, message)) => return protocol_error(status, "responses", &message),
     };
     let payload = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
     let session = conversation_identity::session(&parts.headers, &payload, !is_claude)
@@ -377,10 +380,6 @@ pub(super) async fn forward(
         .get::<ingress::Origin>()
         .map(|o| format!("{}:{session}", o.client))
         .unwrap_or(session);
-    if !route.switching.enabled(client) {
-        return forward_subscription(route, routes, Request::from_parts(parts, Body::from(bytes)))
-            .await;
-    }
     let initial_selection = route.switching.selected(client);
     let mut selected = route.switching.current(client, &base, &session);
     let mut attempted = HashSet::new();

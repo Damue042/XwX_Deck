@@ -1,5 +1,14 @@
-//! Shared, side-effect-free evidence for account and service quota routing.
+//! Shared, side-effect-free evidence for account and service routing.
 use super::*;
+
+pub(super) fn unsupported_model(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes).is_ok_and(|value| {
+        matches!(
+            text(&value["error"], "code"),
+            "model_not_found" | "model_not_supported" | "unsupported_model"
+        )
+    })
+}
 
 pub(super) fn quota_error(status: u16, bytes: &[u8]) -> bool {
     if ![400, 402, 403, 429].contains(&status) {

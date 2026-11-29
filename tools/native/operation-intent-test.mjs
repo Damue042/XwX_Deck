@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, readFile, writeFile, rm, chmod, access } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, readFile, writeFile, rm, chmod, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { parse } from 'smol-toml';
 import { nativeTestBinary } from './test-support.mjs';
 
@@ -106,6 +107,32 @@ try {
   assert.ok(!(await readFile(config, 'utf8')).includes('https://external.invalid'));
   await rpc('toggleTracing', false); await rpc('toggleTracing', false, true);
   pass('normal and forced stop both override owned conflicts, close the listener and allow repeated stop');
+
+  await rpc('toggleTracing', true);
+  live = await rpc('getState');
+  const thread = '01234567-1111-2222-3333-123456789abc';
+  const rollout = join(root, 'codex/sessions', thread + '.jsonl');
+  const db = new DatabaseSync(join(root, 'codex/state_history.sqlite'));
+  try {
+    db.exec('CREATE TABLE threads(id TEXT, rollout_path TEXT)');
+    db.prepare('INSERT INTO threads VALUES (?, ?)').run(thread, rollout);
+  } finally { db.close(); }
+  const ledgerDir = join(root, 'continuations', 'history-fixture');
+  await mkdir(ledgerDir, { recursive: true });
+  const ledger = join(ledgerDir, 'owners.json');
+  const pending = { pendingDirectThread: thread, directCheckpointsExpanded: false };
+  await writeFile(ledger, JSON.stringify(pending));
+  await rpc('toggleTracing', false);
+  await listenerClosed(live.localBaseUrl);
+  assert.deepEqual(JSON.parse(await readFile(ledger, 'utf8')), pending);
+  await assert.rejects(access(join(root, 'gateway-recovery.json')), { code: 'ENOENT' });
+  await mkdir(join(root, 'codex/sessions'), { recursive: true });
+  await mkdir(join(root, 'codex/thread-writer-locks'), { recursive: true });
+  await writeFile(join(root, 'codex/thread-writer-locks/.coordination.lock'), '');
+  await writeFile(rollout, JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n');
+  await rpc('toggleTracing', false);
+  assert.deepEqual(JSON.parse(await readFile(ledger, 'utf8')), { directCheckpointsExpanded: true });
+  pass('a missing indexed rollout defers only its history repair until the file is available');
 
   await rpc('toggleTracing', true); live = await rpc('getState');
   await writeFile(config, 'model = [broken while Trace is active');

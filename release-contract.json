@@ -14,10 +14,10 @@
     "modelGateway": true,
     "repairCenter": true,
     "safeExitRecovery": true,
-    "configurationSync": false,
-    "toolsPage": false,
+    "configurationSync": true,
+    "toolsPage": true,
     "conversationDiagnostics": false,
-    "excelToMarkdown": false,
+    "excelToMarkdown": true,
     "automaticTraceCleanup": true
   },
   "traceRetention": {

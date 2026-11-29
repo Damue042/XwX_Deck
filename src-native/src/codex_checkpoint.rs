@@ -199,7 +199,7 @@ pub(super) fn read_hash(
     if thread.is_empty() || thread.len() > 128 || seal.is_empty() {
         return Ok(None);
     }
-    let Some(canonical) = indexed_path(home, thread)? else {
+    let Some(canonical) = indexed_path(home, thread, false)? else {
         return Ok(None);
     };
     let file = fs::File::open(&canonical).map_err(err)?;
@@ -240,7 +240,11 @@ pub(super) fn read_hash(
     }))
 }
 
-pub(super) fn indexed_path(home: &Path, thread: &str) -> Result<Option<PathBuf>> {
+pub(super) fn indexed_path(
+    home: &Path,
+    thread: &str,
+    defer_missing: bool,
+) -> Result<Option<PathBuf>> {
     let mut indexed = None;
     for entry in fs::read_dir(home).map_err(err)? {
         let entry = entry.map_err(err)?;
@@ -273,7 +277,11 @@ pub(super) fn indexed_path(home: &Path, thread: &str) -> Result<Option<PathBuf>>
     };
     let requested = PathBuf::from(indexed);
     let canonical_home = fs::canonicalize(home).map_err(err)?;
-    let canonical = fs::canonicalize(&requested).map_err(err)?;
+    let canonical = match fs::canonicalize(&requested) {
+        Ok(path) => path,
+        Err(e) if defer_missing && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(err(e)),
+    };
     if !same_physical_path(&requested)?
         || !["sessions", "archived_sessions"]
             .iter()

@@ -5,10 +5,11 @@ import { t, useLanguage } from '@/lib/i18n';
 import { useBridge } from '@/bridge/store';
 import type { GatewayClientRoute, ModelCatalogEntry } from '@/bridge/types';
 import { ProviderPicker } from './ProviderPicker';
-import { ModelPicker } from './ModelPicker';
+import { ModelPicker, type ModelPickerNote } from './ModelPicker';
 import { showErrorToast, showToast } from '@/lib/toast';
 import { CLIENT_DOWNLOADS, type DownloadClientId } from '../../../shared/clientDownloads';
 import { CLIENT_GATEWAY_HELP } from '../../../shared/clientGatewaySetup';
+import { vscodeModelRequiresTrace } from '../../../shared/codex-protocol-policy';
 import { ClientDownloads } from '../settings/ProviderSetupShortcuts';
 
 export function GatewayClientModels({ client, active }: { client: DownloadClientId; active: boolean }): React.ReactElement {
@@ -100,7 +101,26 @@ export function GatewayClientModels({ client, active }: { client: DownloadClient
       void bridge.api.getState().then(runtime => {
         if (mounted.current && current === revision.current && runtimeRef.current === observedRuntime) bridge.patch({ runtime });
       }).catch(() => undefined);
-      if (activeRef.current) showToast(t(client === 'vscode' ? '模型已同步，可在 Copilot 中选择' : client === 'workbuddy' ? '已保存，请在 WorkBuddy 任务中选择模型' : !value.automatic ? '模型配置已保存，请在客户端连接' : bridge.runtime?.tracingEnabled ? '模型配置已保存' : '已保存，开启 Trace 后生效'), 'success');
+      if (activeRef.current) {
+        const savedProvider = bridge.providers?.connections.find(item => item.id === providerId);
+        const vscodeTraceReason = client === 'vscode'
+          ? vscodeModelRequiresTrace(savedProvider, catalog.find(item => item.id === modelId))
+          : undefined;
+        if (client === 'vscode' && !bridge.runtime?.tracingEnabled && vscodeTraceReason) {
+          showToast(t('模型已保存，开启 Trace 后可用'), 'info', undefined, {
+            description: t(vscodeTraceReason === 'subscription-authentication'
+              ? '此连接需要 Deck 提供认证，请开启 Trace 后使用。'
+              : '此模型与客户端使用的协议不同，需要开启 Trace 在本地转换请求。'),
+            actionProps: {
+              type: 'button',
+              children: t('开启 Trace'),
+              onClick: () => window.dispatchEvent(new CustomEvent('xwxdeck:trace-action', { detail: true }))
+            }
+          });
+        } else {
+          showToast(t(client === 'vscode' ? '模型已同步，可在 Copilot 中选择' : client === 'workbuddy' ? '已保存，请在 WorkBuddy 任务中选择模型' : !value.automatic ? '模型配置已保存，请在客户端连接' : bridge.runtime?.tracingEnabled ? '模型配置已保存' : '已保存，开启 Trace 后生效'), 'success');
+        }
+      }
     } catch (error) {
       if (mounted.current && activeRef.current) showErrorToast(t('模型配置保存失败'), error, `client-save:${client}`, {
         actionProps: { children: t('重试'), onClick: () => void save(desired.current.providerId, desired.current.model) }
@@ -128,6 +148,23 @@ export function GatewayClientModels({ client, active }: { client: DownloadClient
   const base = gatewayBase ? `${gatewayBase}${['gemini-cli', 'antigravity-cli'].includes(client) ? '' : '/v1'}` : null;
   const helpKey = `gateway-help-${client}` as keyof typeof CLIENT_GATEWAY_HELP;
   const help = CLIENT_GATEWAY_HELP[helpKey];
+  const selectedProvider = bridge.providers?.connections.find(item => item.id === provider);
+  const modelNote = React.useCallback((id: string): ModelPickerNote | undefined => {
+    if (catalog.length && !catalog.some(item => item.id === id)) {
+      return { label: t('不在目录'), hint: t('保留已选择的模型') };
+    }
+    if (client === 'vscode') {
+      const reason = vscodeModelRequiresTrace(selectedProvider, catalog.find(item => item.id === id));
+      if (reason === 'subscription-authentication') {
+        return { label: t('需 Trace'), hint: t('此连接需要 Deck 提供认证，请开启 Trace 后使用。') };
+      }
+      if (reason === 'protocol-conversion') {
+        return { label: t('需 Trace'), hint: t('此模型与客户端使用的协议不同，需要开启 Trace 在本地转换请求。') };
+      }
+      return undefined;
+    }
+    return { label: t('需 Trace'), hint: t('此客户端通过本地 Gateway 接入，需要开启 Trace 后使用。') };
+  }, [catalog, client, selectedProvider]);
   if (client === 'cursor') return <><div className="field-row"><span className="fr-label">{t('模型连接')}</span><span className="fr-value">{t('Cursor CLI 暂不支持自动接管')}</span></div><ClientDownloads client="cursor" officialOnly /></>;
   return <>
     <div className="field-row">
@@ -136,7 +173,7 @@ export function GatewayClientModels({ client, active }: { client: DownloadClient
     </div>
     <div className="field-row">
       <span className="fr-label">{t('默认模型')}</span>
-      <div className="fr-value" aria-busy={busy || catalogBusy}><ModelPicker value={model} catalog={catalog} disabled={!provider} onChange={id => choose(provider, id)} noteFor={id => catalog.length && !catalog.some(item => item.id === id) ? { label: t('不在目录'), hint: t('保留已选择的模型') } : undefined} /></div>
+      <div className="fr-value" aria-busy={busy || catalogBusy}><ModelPicker value={model} catalog={catalog} disabled={!provider} onChange={id => choose(provider, id)} noteFor={modelNote} /></div>
     </div>
     {route && !route.automatic && <>
       {client === 'qoder' && <p className="strategy-order-help">{t('这里只保存 XwX Deck 的模型选择，不修改 Qoder 配置。请在 Qoder 中使用 /model → Custom 向导；可用服务、模型和凭据字段以当前账号的向导为准。')}{' '}{t('仅在向导允许时填写下面的 Gateway 信息，不要手动修改 settings.json。')}</p>}

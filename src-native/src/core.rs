@@ -1024,7 +1024,9 @@ impl Pilot {
                     value["nativeMigrationInputSha256"] = json!(storage::digest(source.as_bytes()));
                     value["nativeMigrationVersion"] = json!(1);
                 }
-                serde_json::from_value(value).map_err(err)
+                let mut settings: Settings = serde_json::from_value(value).map_err(err)?;
+                extension::normalize_settings(&mut settings);
+                Ok(settings)
             })() {
                 Ok(settings) => (settings, None),
                 Err(_) => (
@@ -3167,7 +3169,7 @@ impl Pilot {
                 };
                 let old = self.settings.connections.iter().find(|p| p.id == id);
                 if old.is_some_and(|p| !p.subscription_account_id.is_empty()) { return Err("订阅账号请在订阅账号页面管理".into()); }
-                let provider = Provider {
+                let mut provider = Provider {
                     other: old.map(|p|p.other.clone()).unwrap_or_default(),
                     subscription_account_id: String::new(),
                     account_label: String::new(),
@@ -3191,6 +3193,7 @@ impl Pilot {
                         .map(|p| p.claude_models.clone())
                         .unwrap_or_else(|| json!({"fable":"","opus":"","sonnet":"","haiku":""})),
                 };
+                extension::normalize_provider(&mut provider);
                 if let Some(index) = self.settings.connections.iter().position(|p| p.id == id) {
                     self.settings.connections[index] = provider;
                 } else {
@@ -3488,9 +3491,9 @@ async fn forward_subscription(
     };
     let preferred = provider.subscription_account_id.clone();
     let (parts, body) = request.into_parts();
-    let body = match to_bytes(body, 16 * 1024 * 1024).await {
+    let body = match request_encoding::read_body(body).await {
         Ok(body) => body,
-        Err(_) => return protocol_error(413, "responses", "请求过大"),
+        Err((status, message)) => return protocol_error(status, "responses", &message),
     };
     let payload = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
     let session = conversation_identity::session(&parts.headers, &payload, !is_claude)
@@ -3604,10 +3607,7 @@ async fn forward_subscription(
                 status,
                 &response_parts.headers,
                 &error_body,
-            ) || route
-                .subscriptions
-                .pool
-                .reject_model(&lease.id, model, &error_body);
+            ) || routing_errors::unsupported_model(&error_body);
             previous = Some(Response::from_parts(response_parts, Body::from(error_body)));
             if retry {
                 continue;
@@ -3669,9 +3669,9 @@ async fn forward_once_impl(
             .body(Body::empty())
             .unwrap();
     }
-    let body = match to_bytes(body, 16 * 1024 * 1024).await {
+    let body = match request_encoding::read_body(body).await {
         Ok(b) => b,
-        Err(_) => return Response::builder().status(413).body(Body::empty()).unwrap(),
+        Err((status, message)) => return protocol_error(status, "responses", &message),
     };
     let is_claude =
         parts.uri.path().ends_with("/messages") || parts.uri.path().starts_with("/claude-desktop/");

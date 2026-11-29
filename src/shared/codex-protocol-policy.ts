@@ -95,6 +95,27 @@ export function resolveCatalogCodexProtocol(entry: ModelCatalogEntry, fallback: 
 
 export type ClaudeModelProtocol = 'anthropic-messages' | 'responses' | 'chat-completions' | 'gemini';
 
+const VSCODE_DIRECT_PROTOCOLS = new Set([
+  'responses',
+  'openai-responses',
+  'anthropic-messages',
+  'messages',
+  'chat-completions',
+]);
+
+/** Whether a VS Code Copilot Chat model requires Trace (local Gateway) to run. */
+export function vscodeModelRequiresTrace(
+  provider: Partial<Pick<ProviderConnection, 'adapter' | 'subscriptionAccountId'>> | undefined,
+  entry: Pick<ModelCatalogEntry, 'protocols'> | undefined
+): 'subscription-authentication' | 'protocol-conversion' | undefined {
+  if (provider?.subscriptionAccountId) return 'subscription-authentication';
+  if (provider?.adapter === 'gemini') return 'protocol-conversion';
+  if (entry?.protocols?.length && !entry.protocols.some(protocol => VSCODE_DIRECT_PROTOCOLS.has(protocol))) {
+    return 'protocol-conversion';
+  }
+  return undefined;
+}
+
 /**
  * How a Claude client reaches this model. Messages is native; Responses and
  * Chat Completions and Gemini go through the local Gateway's bridge (needs Trace).

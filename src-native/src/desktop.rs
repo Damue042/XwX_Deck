@@ -492,7 +492,7 @@ impl Pilot {
         let Some(provider) = self.selected_for("claude") else {
             return self.desktop_apply_official(port, partition);
         };
-        if self.needs_gateway(provider, "claude") && port.is_none() {
+        if !provider.subscription_account_id.is_empty() && port.is_none() {
             self.desktop_restore_impl(true, port, partition)?;
             return Ok(());
         }
@@ -522,20 +522,12 @@ impl Pilot {
         let mut legacy_used = used.clone();
         let mut aliases = serde_json::Map::new();
         for (id, entry) in ids {
-            if catalog::metadata::unavailable(&entry)
-                || !conversational(&entry)
-                || (port.is_none()
-                    && resolve_wire(&self.root, provider, Some(&id), "anthropic-messages")
-                        != "anthropic-messages")
-            {
+            if catalog::metadata::unavailable(&entry) || !conversational(&entry) {
                 continue;
             }
             let name = if native(&id) {
                 id.clone()
             } else {
-                if port.is_none() {
-                    continue;
-                }
                 let hash = storage::digest(id.as_bytes());
                 let base = format!(
                     "claude-sonnet-4-6-v{}",

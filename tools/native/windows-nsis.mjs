@@ -1,3 +1,4 @@
+import { editionBuild } from './edition/build.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
@@ -66,6 +67,23 @@ export async function buildWindowsSetup({ root, binary, output, version, failure
   await writeFile(join(work, 'skin-build.log'), (compiled.stdout || '') + (compiled.stderr || ''));
   if (compiled.error || compiled.status) throw Error(compiled.error?.message || compiled.stdout + compiled.stderr);
   let template = await readFile(join(root, 'tools/native/windows-setup.nsi'), 'utf8');
+  // Local preview installers may carry the pinned optional iPhone worker.
+  const worker = join(dirname(binary), 'xwx-device.exe');
+  let optionalWorker = '';
+  if (editionBuild.windowsWorkerCatalog && !failureFixture && existsSync(worker)) {
+    const catalog = JSON.parse(await readFile(join(root, editionBuild.windowsWorkerCatalog), 'utf8'));
+    const expected = catalog['windows-x64-worker'];
+    const bytes = await readFile(worker);
+    if (bytes.length !== expected?.size || createHash('sha256').update(bytes).digest('hex') !== expected.sha256)
+      throw Error('Windows 设备工具与内置清单不一致');
+    optionalWorker = [
+      'SetOutPath "$LOCALAPPDATA\\XwX Deck\\tool-cache\\' + expected.sha256 + '"',
+      'File /oname=xwx-device.exe "' + quote(worker) + '"',
+      'IfErrors install_failed',
+      'SetOutPath "$INSTDIR"',
+    ].join('\n');
+  }
+  template = template.replace('@@OPTIONAL_WORKER@@', () => optionalWorker);
   const binarySha256 = createHash('sha256').update(await readFile(binary)).digest('hex');
   for (const [key, value] of Object.entries({ OUTPUT: output, BINARY: binary, SKIN: skin, ICON: join(root, 'assets/icon.ico'), VERSION: version, BINARY_SHA256: binarySha256, FAILURE_FIXTURE: failureFixture === 'uninstall' ? '3' : failureFixture === 'registered' ? '2' : failureFixture ? '1' : '0' })) template = template.replaceAll(`@@${key}@@`, quote(value));
   const source = join(work, 'installer.nsi'); await writeFile(source, template);

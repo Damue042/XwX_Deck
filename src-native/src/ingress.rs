@@ -552,10 +552,14 @@ async fn forward_inner(
         route.provider = Some(provider.clone());
         route.claude = Some(provider);
     }
+    let request = match request_encoding::decode(request).await {
+        Ok(request) => request,
+        Err((status, message)) => return protocol_error(status, "responses", &message),
+    };
     let (mut parts, body) = request.into_parts();
-    let body = match to_bytes(body, 16 * 1024 * 1024).await {
+    let body = match request_encoding::read_body(body).await {
         Ok(b) => b,
-        Err(_) => return protocol_error(413, "responses", "请求过大"),
+        Err((status, message)) => return protocol_error(status, "responses", &message),
     };
     if token_count {
         if relative.ends_with(":countTokens") {

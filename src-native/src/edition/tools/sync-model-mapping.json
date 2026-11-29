@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 2,
+  "defaultReasoningEffort": "high",
+  "rules": [
+    { "source": "opus", "target": "gpt-6.1-sol" },
+    { "source": "claude-opus-*", "target": "gpt-6.1-sol" },
+    { "source": "sonnet", "target": "gpt-6.1-terra" },
+    { "source": "claude-sonnet-*", "target": "gpt-6.1-terra" },
+    { "source": "deepseek-*", "target": "gpt-6.1-terra" },
+    { "source": "haiku", "target": "gpt-6-luna" },
+    { "source": "claude-haiku-*", "target": "gpt-6-luna" },
+    { "source": "glm-*", "target": "gpt-6-luna" }
+  ]
+}

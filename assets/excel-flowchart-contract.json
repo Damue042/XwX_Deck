@@ -1,0 +1,65 @@
+[
+  {
+    "name": "branch labels uncertain links and cycle",
+    "valid": true,
+    "reply": "{\"kind\":\"flowchart\",\"title\":\"分支流程\",\"direction\":\"LR\",\"nodes\":[{\"id\":\"a\",\"text\":\"入口 [特殊] \\\"引号\\\" 😀\"},{\"id\":\"b\",\"text\":\"允许\"},{\"id\":\"c\",\"text\":\"退出\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"条件满足\",\"evidence\":\"上方连线进入允许\",\"uncertain\":false},{\"from\":\"a\",\"to\":\"c\",\"label\":\"不可辨认\",\"evidence\":\"箭头遮挡\",\"uncertain\":true},{\"from\":\"b\",\"to\":\"a\",\"label\":\"再次检查\",\"evidence\":\"下方回环\",\"uncertain\":false}],\"notes\":[\"保留原图核对\"]}",
+    "expected": "## 分支流程\n```mermaid\nflowchart LR\n  N0[\"入口 #91;特殊#93; #34;引号#34; #128512;\"]\n  N1[\"允许\"]\n  N2[\"退出\"]\n  N0 -->|\"条件满足\"| N1\n  N1 -->|\"再次检查\"| N0\n```\n\n待核对连线（未写入流程图）：\n- 入口 &#91;特殊&#93; \"引号\" 😀 → 退出；条件：不可辨认；箭头遮挡\n\n- 保留原图核对"
+  },
+  {
+    "name": "vertical graph",
+    "valid": true,
+    "reply": "{\"kind\":\"flowchart\",\"title\":\"\",\"direction\":\"TD\",\"nodes\":[{\"id\":\"a\",\"text\":\"入口 [特殊] \\\"引号\\\" 😀\"},{\"id\":\"b\",\"text\":\"允许\"},{\"id\":\"c\",\"text\":\"退出\"}],\"edges\":[],\"notes\":[\"保留原图核对\"]}",
+    "expected": "```mermaid\nflowchart TD\n  N0[\"入口 #91;特殊#93; #34;引号#34; #128512;\"]\n  N1[\"允许\"]\n  N2[\"退出\"]\n```\n\n- 保留原图核对"
+  },
+  {
+    "name": "duplicate nodes",
+    "valid": false,
+    "reply": "{\"kind\":\"flowchart\",\"title\":\"分支流程\",\"direction\":\"LR\",\"nodes\":[{\"id\":\"a\",\"text\":\"入口 [特殊] \\\"引号\\\" 😀\"},{\"id\":\"a\",\"text\":\"入口 [特殊] \\\"引号\\\" 😀\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"条件满足\",\"evidence\":\"上方连线进入允许\",\"uncertain\":false},{\"from\":\"a\",\"to\":\"c\",\"label\":\"不可辨认\",\"evidence\":\"箭头遮挡\",\"uncertain\":true},{\"from\":\"b\",\"to\":\"a\",\"label\":\"再次检查\",\"evidence\":\"下方回环\",\"uncertain\":false}],\"notes\":[\"保留原图核对\"]}"
+  },
+  {
+    "name": "dangling edge",
+    "valid": false,
+    "reply": "{\"kind\":\"flowchart\",\"title\":\"分支流程\",\"direction\":\"LR\",\"nodes\":[{\"id\":\"a\",\"text\":\"入口 [特殊] \\\"引号\\\" 😀\"},{\"id\":\"b\",\"text\":\"允许\"},{\"id\":\"c\",\"text\":\"退出\"}],\"edges\":[{\"from\":\"a\",\"to\":\"absent\",\"label\":\"条件满足\",\"evidence\":\"上方连线进入允许\",\"uncertain\":false}],\"notes\":[\"保留原图核对\"]}"
+  },
+  {
+    "name": "duplicate edges",
+    "valid": false,
+    "reply": "{\"kind\":\"flowchart\",\"title\":\"分支流程\",\"direction\":\"LR\",\"nodes\":[{\"id\":\"a\",\"text\":\"入口 [特殊] \\\"引号\\\" 😀\"},{\"id\":\"b\",\"text\":\"允许\"},{\"id\":\"c\",\"text\":\"退出\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"条件满足\",\"evidence\":\"上方连线进入允许\",\"uncertain\":false},{\"from\":\"a\",\"to\":\"b\",\"label\":\"条件满足\",\"evidence\":\"上方连线进入允许\",\"uncertain\":false}],\"notes\":[\"保留原图核对\"]}"
+  },
+  {
+    "name": "missing evidence",
+    "valid": false,
+    "reply": "{\"kind\":\"flowchart\",\"title\":\"分支流程\",\"direction\":\"LR\",\"nodes\":[{\"id\":\"a\",\"text\":\"入口 [特殊] \\\"引号\\\" 😀\"},{\"id\":\"b\",\"text\":\"允许\"},{\"id\":\"c\",\"text\":\"退出\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"条件满足\",\"evidence\":\"\",\"uncertain\":false}],\"notes\":[\"保留原图核对\"]}"
+  },
+  {
+    "name": "uncertain must be boolean",
+    "valid": false,
+    "reply": "{\"kind\":\"flowchart\",\"title\":\"分支流程\",\"direction\":\"LR\",\"nodes\":[{\"id\":\"a\",\"text\":\"入口 [特殊] \\\"引号\\\" 😀\"},{\"id\":\"b\",\"text\":\"允许\"},{\"id\":\"c\",\"text\":\"退出\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"条件满足\",\"evidence\":\"上方连线进入允许\",\"uncertain\":\"false\"}],\"notes\":[\"保留原图核对\"]}"
+  },
+  {
+    "name": "invalid direction",
+    "valid": false,
+    "reply": "{\"kind\":\"flowchart\",\"title\":\"分支流程\",\"direction\":\"BT\",\"nodes\":[{\"id\":\"a\",\"text\":\"入口 [特殊] \\\"引号\\\" 😀\"},{\"id\":\"b\",\"text\":\"允许\"},{\"id\":\"c\",\"text\":\"退出\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"条件满足\",\"evidence\":\"上方连线进入允许\",\"uncertain\":false},{\"from\":\"a\",\"to\":\"c\",\"label\":\"不可辨认\",\"evidence\":\"箭头遮挡\",\"uncertain\":true},{\"from\":\"b\",\"to\":\"a\",\"label\":\"再次检查\",\"evidence\":\"下方回环\",\"uncertain\":false}],\"notes\":[\"保留原图核对\"]}"
+  },
+  {
+    "name": "empty node label",
+    "valid": false,
+    "reply": "{\"kind\":\"flowchart\",\"title\":\"分支流程\",\"direction\":\"LR\",\"nodes\":[{\"id\":\"a\",\"text\":\"\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"条件满足\",\"evidence\":\"上方连线进入允许\",\"uncertain\":false},{\"from\":\"a\",\"to\":\"c\",\"label\":\"不可辨认\",\"evidence\":\"箭头遮挡\",\"uncertain\":true},{\"from\":\"b\",\"to\":\"a\",\"label\":\"再次检查\",\"evidence\":\"下方回环\",\"uncertain\":false}],\"notes\":[\"保留原图核对\"]}"
+  },
+  {
+    "name": "description outer wrapper",
+    "valid": true,
+    "reply": "{\"kind\":\"description\",\"markdown\":\"```markdown\\n## 按钮\\n```js\\nconst x = 1;\\n```\\n```\"}",
+    "expected": "## 按钮\n```js\nconst x = 1;\n```"
+  },
+  {
+    "name": "description cannot smuggle mermaid",
+    "valid": false,
+    "reply": "{\"kind\":\"description\",\"markdown\":\"```mermaid\\nflowchart LR\\nA-->B\\n```\"}"
+  },
+  {
+    "name": "raw Mermaid is rejected",
+    "valid": false,
+    "reply": "```mermaid\nflowchart LR\nA-->B\n```"
+  }
+]

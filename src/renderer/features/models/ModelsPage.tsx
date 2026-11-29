@@ -435,7 +435,8 @@ export function ModelsPage({ active }: Props): React.ReactElement {
 
   // Models come from the selected connection's catalog. Its declared protocol
   // and adapter decide whether local Gateway conversion is needed.
-  const claudeProviderAdapter = bridge.providers?.connections.find(provider => provider.id === claudeProviderId)?.adapter;
+  const selectedClaudeProvider = bridge.providers?.connections.find(provider => provider.id === claudeProviderId);
+  const claudeProviderAdapter = selectedClaudeProvider?.adapter;
   const claudeBridgedIds = React.useMemo(() => new Set(claudeProviderCatalog.filter(m => {
     const protocol = resolveClaudeModelProtocol({ adapter: claudeProviderAdapter }, m);
     return protocol === 'responses' || protocol === 'chat-completions' || protocol === 'gemini';
@@ -538,12 +539,14 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     }
   }, [bridge.api, bridge.patch, claudeProviderId, claudeDesktopSyncEnabled, claudeTraceEnabled, claudeBridgedIds]);
   const claudeModelNote = React.useCallback((modelId: string): ModelPickerNote | undefined => (
-    claudeBridgedIds.has(modelId)
-      ? { label: t('需 Trace'), hint: t('此模型与 Claude 使用的协议不同，需要开启 Trace 在本地转换请求。') }
-      : claudeDesktopSyncEnabled && !isClaudeDesktopCompatibleModelId(modelId)
-        ? { label: t('需 Trace'), hint: t('Claude CLI 可直接使用；Claude Desktop 需要开启 Trace 转换模型请求。') }
-        : undefined
-  ), [claudeDesktopSyncEnabled, claudeBridgedIds]);
+    selectedClaudeProvider?.subscriptionAccountId
+      ? { label: t('需 Trace'), hint: claudeTraceEnabled ? t('此连接由 Deck 提供认证，授权凭证保留在本机。') : t('此连接需要 Deck 提供认证，请开启 Trace 后使用。') }
+      : claudeBridgedIds.has(modelId)
+        ? { label: t('需 Trace'), hint: t('此模型与 Claude 使用的协议不同，需要开启 Trace 在本地转换请求。') }
+        : claudeDesktopSyncEnabled && !isClaudeDesktopCompatibleModelId(modelId)
+          ? { label: t('需 Trace'), hint: t('Claude CLI 可直接使用；Claude Desktop 需要开启 Trace 转换模型请求。') }
+          : undefined
+  ), [selectedClaudeProvider, claudeTraceEnabled, claudeDesktopSyncEnabled, claudeBridgedIds]);
 
   const handleProviderChange = async (client: ClientTab, providerId: string | null) => {
     const startedAt = Date.now();
@@ -827,9 +830,6 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     : '';
   const selectedCodexProvider = bridge.providers?.connections.find(
     provider => provider.id === codexProviderId
-  );
-  const selectedClaudeProvider = bridge.providers?.connections.find(
-    provider => provider.id === claudeProviderId
   );
   // Only mark routes that actually need Chat Completions or Messages conversion.
   const traceEnabled = bridge.runtime?.tracingEnabled === true;

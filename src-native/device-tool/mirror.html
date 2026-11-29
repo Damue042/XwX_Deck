@@ -1,0 +1,23 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>XwX 真机调试</title>
+<style>body{margin:0;background:#17191d;color:#fff;font:15px system-ui;text-align:center}main{height:88vh;display:flex;align-items:center;justify-content:center}img{max-height:100%;max-width:100%;touch-action:none;user-select:none}input,button{font:inherit;padding:.4rem}p{margin:.3rem}</style>
+<main><img alt="真机画面" draggable="false"></main>
+<form><input aria-label="输入到手机" placeholder="输入到当前文本框"><button>发送文字</button></form><p role="status"></p>
+<script>
+const frame=document.querySelector('img'),status=document.querySelector('[role=status]'),input=document.querySelector('input');
+let start=null,busy=false;
+function refresh(){if(!start&&!busy)frame.src='frame?t='+Date.now();else setTimeout(refresh,200)}
+frame.onload=()=>setTimeout(refresh,180);
+frame.onerror=()=>{status.textContent='画面中断，正在重连';setTimeout(refresh,1200)};
+async function action(payload){
+ if(busy)return;busy=true;
+ try{const r=await fetch('action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!r.ok)throw Error(await r.text());status.textContent='操作已执行'}
+ catch(e){status.textContent=String(e)}finally{busy=false}
+}
+function point(e){const r=frame.getBoundingClientRect();return [(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height]}
+frame.onpointerdown=e=>{if(!busy&&e.isPrimary){start=point(e);frame.setPointerCapture(e.pointerId)}};
+frame.onpointercancel=()=>{start=null};
+frame.onpointerup=e=>{if(!start||!e.isPrimary)return;const from=start,to=point(e);start=null;if(to.some(v=>v<0||v>=1))return;const moved=Math.hypot((to[0]-from[0])*frame.width,(to[1]-from[1])*frame.height)>8;
+ action({kind:moved?'swipe':'tap',points:moved?[...from,...to]:to,aspect:frame.naturalWidth/frame.naturalHeight})};
+document.querySelector('form').onsubmit=e=>{e.preventDefault();if(input.value)action({kind:'input',text:input.value})};
+refresh();
+</script></html>

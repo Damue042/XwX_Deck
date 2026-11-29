@@ -325,10 +325,9 @@ async fn pilot_tray(
             app.exit(0);
             return Ok(Value::Null);
         }
-        let state = pilot.lock().await.state();
-        let snapshot = windows_tray::snapshot(&state, false);
         match action.as_str() {
-            "state" => Ok(snapshot),
+            // The popup must not wait for a long operation holding Pilot.
+            "state" => Ok(windows_tray::current(&app).await),
             "ready" => {
                 windows_tray::ready(&app)?;
                 Ok(Value::Null)
@@ -337,20 +336,13 @@ async fn pilot_tray(
                 windows_tray::hide(&app);
                 Ok(Value::Null)
             }
-            "trace" | "exit" => {
-                let requested = if action == "trace" {
-                    Some(enabled.ok_or("缺少 Trace 目标状态")?)
-                } else {
-                    None
-                };
+            "trace" => {
+                let requested = enabled.ok_or("缺少 Trace 目标状态")?;
                 windows_tray::hide(&app);
-                if let Some(requested) = requested {
-                    if snapshot["enabled"] != requested {
-                        sync_trace_tray(&app, &state, true);
-                        request_trace_from_tray(&app, requested);
-                    }
-                } else {
-                    app.exit(0);
+                let state = pilot.lock().await.state();
+                if state["tracingEnabled"].as_bool().unwrap_or(false) != requested {
+                    sync_trace_tray(&app, &state, true);
+                    request_trace_from_tray(&app, requested);
                 }
                 Ok(Value::Null)
             }
@@ -680,7 +672,7 @@ async fn pilot_rpc_inner(
                         + f64::from(area.size.height) / 2.0
                         + 50.0 * monitor.scale_factor(),
                 );
-                let state = pilot.lock().await.state();
+                let state = windows_tray::snapshot(&pilot.lock().await.state(), false);
                 windows_tray::show(&app, point, &state)?;
             }
             let Some(tray) = app.get_webview_window(windows_tray::LABEL) else {
@@ -1587,7 +1579,11 @@ fn window_theme(preference: &str) -> Option<tauri::Theme> {
 #[cfg(target_os = "macos")]
 fn tint_main_titlebar(window: &tauri::Window, theme: tauri::Theme) -> tauri::Result<()> {
     // Match the rendered sidebar behind the transparent AppKit titlebar.
-    let gray = if theme == tauri::Theme::Dark { 0x18 } else { 0xf7 };
+    let gray = if theme == tauri::Theme::Dark {
+        0x18
+    } else {
+        0xf7
+    };
     window.set_background_color(Some(tauri::window::Color(gray, gray, gray, 255)))
 }
 
@@ -2274,7 +2270,7 @@ fn main() {
                 let _=window.eval(script);
             }
             #[cfg(target_os="windows")]
-            if window.label()=="main" && payload.event()==tauri::webview::PageLoadEvent::Finished { windows_menus::sync_activity(window.app_handle()); }
+            if window.label()=="main" && payload.event()==tauri::webview::PageLoadEvent::Finished { windows_menus::sync_activity(window.app_handle()); windows_tray::preload(window.app_handle()); }
             if window.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Finished
                 && !startup_reported.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 // Local durations only: no client paths, account data or request bodies.
@@ -2282,7 +2278,7 @@ fn main() {
                 let _ = std::fs::write(startup_report_root.join("startup-timings.json"), report.to_string());
             }
             if smoke && payload.event()==tauri::webview::PageLoadEvent::Finished
-                && window.label() == "main" { let _=window.show(); let _=window.set_focus(); let script=if cfg!(feature="update-validation") && std::env::args().any(|arg|arg=="--smoke-nightly-update"){include_str!("../../tools/native/macos-nightly-validation-smoke.js")}else if cfg!(feature="update-validation") && std::env::args().any(|arg|arg=="--smoke-macos-update"){include_str!("../../tools/native/macos-update-validation-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-setup-update" || arg=="--smoke-setup-restart"){include_str!("../../tools/native/setup-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-reminders"){include_str!("../../tools/native/reminders-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-tray"){include_str!("../../tools/native/tray-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-performance"){include_str!("../../tools/native/performance-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-window-lifecycle"){include_str!("../../tools/native/window-lifecycle-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-theme"){include_str!("../../tools/native/theme-smoke.js")}else if let Some(script)=edition::smoke_script(){script}else if std::env::args().any(|arg|arg=="--smoke-application-reset"){include_str!("../../tools/native/application-reset-smoke.js")}else if argument("--smoke-renderer-restart").is_some(){include_str!("../../tools/native/renderer-restart-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-provider-switch"){include_str!("../../tools/native/provider-switch-native-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-routing"){include_str!("../../tools/native/subscription-routing-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-universal"){include_str!("../../tools/native/universal-native-smoke.js")}else{include_str!("../../tools/native/native-smoke.js")};let _=window.eval(script); }
+                && window.label() == "main" { let _=window.show(); let _=window.set_focus(); let script=if cfg!(feature="update-validation") && std::env::args().any(|arg|arg=="--smoke-nightly-update"){include_str!("../../tools/native/macos-nightly-validation-smoke.js")}else if cfg!(feature="update-validation") && std::env::args().any(|arg|arg=="--smoke-macos-update"){include_str!("../../tools/native/macos-update-validation-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-setup-update" || arg=="--smoke-setup-restart"){include_str!("../../tools/native/setup-smoke.js")}else if cfg!(windows) && std::env::args().any(|arg|arg=="--smoke-windows-ios"){include_str!("../../tools/native/windows-ios-workbench-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-reminders"){include_str!("../../tools/native/reminders-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-tray"){include_str!("../../tools/native/tray-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-performance"){include_str!("../../tools/native/performance-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-window-lifecycle"){include_str!("../../tools/native/window-lifecycle-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-theme"){include_str!("../../tools/native/theme-smoke.js")}else if let Some(script)=edition::smoke_script(){script}else if std::env::args().any(|arg|arg=="--smoke-application-reset"){include_str!("../../tools/native/application-reset-smoke.js")}else if argument("--smoke-renderer-restart").is_some(){include_str!("../../tools/native/renderer-restart-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-provider-switch"){include_str!("../../tools/native/provider-switch-native-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-routing"){include_str!("../../tools/native/subscription-routing-smoke.js")}else if std::env::args().any(|arg|arg=="--smoke-universal"){include_str!("../../tools/native/universal-native-smoke.js")}else{include_str!("../../tools/native/native-smoke.js")};let _=window.eval(script); }
         })
         .on_window_event(move |window,event| {
             #[cfg(target_os = "macos")]

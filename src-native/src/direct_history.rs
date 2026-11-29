@@ -177,8 +177,16 @@ fn rewrite_idle_file(
     Ok(())
 }
 
+fn lock_available(result: std::result::Result<(), fs::TryLockError>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(e)) => Err(err(e)),
+    }
+}
+
 fn repair_file(root: &Path, home: &Path, thread: &str, foreign: &HashSet<&str>) -> Result<bool> {
-    let Some(path) = codex_checkpoint::indexed_path(home, thread)? else {
+    let Some(path) = codex_checkpoint::indexed_path(home, thread, true)? else {
         return Ok(false);
     };
     // Follow the native writer's coordination protocol. Hold shared coordination
@@ -193,9 +201,9 @@ fn repair_file(root: &Path, home: &Path, thread: &str, foreign: &HashSet<&str>) 
         .write(true)
         .open(&coord)
         .map_err(err)?;
-    coordination
-        .try_lock_shared()
-        .map_err(|e| format!("Codex 正在协调会话写入：{e}"))?;
+    if !lock_available(coordination.try_lock_shared())? {
+        return Ok(false);
+    }
     let lock = dir.join(format!("{thread}.lock"));
     if lock.try_exists().map_err(err)? && !same_physical_path(&lock)? {
         return Err("Codex 写锁路径已变化".into());
@@ -207,9 +215,9 @@ fn repair_file(root: &Path, home: &Path, thread: &str, foreign: &HashSet<&str>) 
         .truncate(false)
         .open(lock)
         .map_err(err)?;
-    writer
-        .try_lock()
-        .map_err(|e| format!("无法独占 Codex 会话，退出该会话后重试：{e}"))?;
+    if !lock_available(writer.try_lock())? {
+        return Ok(false);
+    }
     drop(coordination);
     if !same_physical_path(&path)? {
         return Err("Codex 会话路径已变化".into());
@@ -342,7 +350,7 @@ impl Pilot {
                     && !repair_file(&self.root, &self.codex_home(), thread, &foreign)
                         .map_err(|e| format!("会话 {thread}：{e}"))?
                 {
-                    // Native clients may publish the thread index after the last event.
+                    // Keep the ledger pending until the rollout is present and idle.
                     return Ok(());
                 }
                 if check_local {
@@ -452,11 +460,20 @@ mod tests {
         .unwrap();
         let hash = storage::digest(b"foreign");
         let foreign = HashSet::from([hash.as_str()]);
-        assert!(repair_file(&home, &home, thread, &foreign).is_err());
+        assert!(!repair_file(&home, &home, thread, &foreign).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(!home.join("codex-history-backups").exists());
         drop(lock);
-        repair_file(&home, &home, thread, &foreign).unwrap();
+        let coordination = fs::File::open(locks.join(".coordination.lock")).unwrap();
+        coordination.lock().unwrap();
+        assert!(!repair_file(&home, &home, thread, &foreign).unwrap());
+        drop(coordination);
+        fs::remove_file(&path).unwrap();
+        assert!(!repair_file(&home, &home, thread, &foreign).unwrap());
+        assert!(!path.exists());
+        assert!(!home.join("codex-history-backups").exists());
+        fs::write(&path, &original).unwrap();
+        assert!(repair_file(&home, &home, thread, &foreign).unwrap());
         let updated = fs::read_to_string(&path).unwrap();
         assert!(!updated.contains("foreign"));
         assert!(updated.contains("readable") && updated.contains("keep"));

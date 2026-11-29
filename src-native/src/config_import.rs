@@ -168,6 +168,7 @@ fn entry(
     provider.display_name = name.clone();
     provider.codex_provider_id = "xwx_deck".into();
     provider.codex_api_format = provider.adapter.clone();
+    extension::normalize_provider(&mut provider);
     if provider.provider_preset.is_empty() || provider.provider_preset == "custom" {
         provider.provider_preset = match provider.base_url.as_str() {
             "https://coding.dashscope.aliyuncs.com/v1"
@@ -720,9 +721,11 @@ fn read_cc(path: &Path) -> Result<Vec<ImportItem>> {
 }
 fn read_deck(path: &Path) -> Result<Vec<ImportItem>> {
     let config = json_file(path)?;
+    let legacy_single = extension::legacy_import_connections(&config);
     let rows = config["providers"]["connections"]
         .as_array()
         .or_else(|| config["connections"].as_array())
+        .or(legacy_single.as_ref())
         .ok_or("没有找到 XwX Deck 模型服务配置")?;
     if rows.len() > 1000 {
         return Err("配置条目超过 1000 个上限".into());
@@ -841,7 +844,10 @@ fn detect_source(path: &Path) -> Result<&'static str> {
     if v["providers"].is_array() {
         return Ok("magpie");
     }
-    if v["connections"].is_array() || v["providers"]["connections"].is_array() {
+    if v["connections"].is_array()
+        || v["providers"]["connections"].is_array()
+        || extension::recognizes_legacy_import(&v)
+    {
         return Ok("xwx-deck");
     }
     if v.as_object()
@@ -1181,8 +1187,9 @@ impl Pilot {
                 parsed["connections"] = parsed["providers"]["connections"].clone();
                 parsed["selected"] = parsed["providers"]["selected"].clone();
             }
-            let target: Settings = serde_json::from_value(parsed)
+            let mut target: Settings = serde_json::from_value(parsed)
                 .map_err(|_| "配置文件已在外部变更，请重新打开应用；原文件已保留")?;
+            extension::normalize_settings(&mut target);
             let normalize = |s: &Settings| -> Result<Value> {
                 let mut v = serde_json::to_value(s).map_err(err)?;
                 if v.get("providers").is_some() {

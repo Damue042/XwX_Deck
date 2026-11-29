@@ -3,7 +3,7 @@ pub(crate) const DATA_DIRECTORY: &str = "xwx-deck";
 pub(crate) const CATALOG_FILE: &str = "xwx-deck-model-catalog.json";
 pub(crate) const IMAGE_JOURNAL: &str = "compatible-image-gen.json";
 pub(crate) const DESKTOP_LEGACY_IDS: [&str; 2] = ["xwx-deck", "xwx-deck-deepseek"];
-pub(crate) const PROVIDER_CLIENTS: &[&str] = &["codex", "claude"];
+pub(crate) const PROVIDER_CLIENTS: &[&str] = &["codex", "claude", "excel"];
 #[cfg(target_os = "macos")]
 pub(crate) const AUTOMATIC_MACOS_UPDATES: bool = true;
 pub(crate) const THEME_KEY: &str = "xwx-deck.theme";
@@ -13,11 +13,13 @@ pub(crate) const ONBOARDING_KEY: &str = "xwx-deck.onboardingSeen";
 pub(crate) fn metadata_events() -> String {
     String::new()
 }
-pub(crate) fn extra_preference_keys(_ids: impl Iterator<Item = String>) -> Vec<String> {
-    vec![]
+pub(crate) fn extra_preference_keys(ids: impl Iterator<Item = String>) -> Vec<String> {
+    ids.map(|id| format!("xwx.excelModel.{id}")).collect()
 }
-pub(crate) fn extra_preference_value(_key: &str, _value: Option<&str>) -> bool {
-    false
+pub(crate) fn extra_preference_value(key: &str, value: Option<&str>) -> bool {
+    key.strip_prefix("xwx.excelModel.")
+        .is_some_and(|id| !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
+        && value.is_none_or(|v| !v.chars().any(char::is_control))
 }
 
 pub(crate) fn allow_update_url(url: &reqwest::Url) -> bool {

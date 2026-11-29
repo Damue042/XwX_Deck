@@ -1,8 +1,9 @@
 //! Read-only installation discovery. Never launch a client or read its credentials.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 pub fn canonical_id(id: &str) -> &str {
@@ -42,6 +43,8 @@ pub struct Discovery {
     extensions: Vec<PathBuf>,
     packages: Vec<(String, PathBuf)>,
     manual_locations: BTreeMap<String, PathBuf>,
+    /// Lowercase entry names, read once per detection. `None` means unreadable.
+    listings: Mutex<HashMap<PathBuf, Option<HashSet<String>>>>,
 }
 
 // Installers may use any drive. Only inspect registered installation locations;
@@ -311,6 +314,16 @@ fn directories(path: &Path, limit: usize) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Children whose own contents are checked next; no directory check needed.
+fn entries(path: &Path, limit: usize) -> Vec<PathBuf> {
+    fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .take(limit)
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect()
+}
+
 fn executable(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -348,6 +361,27 @@ fn codex_bundle_identity(path: &Path) -> bool {
 }
 
 impl Discovery {
+    /// Returns false only when one listing of `dir` proves `name` is absent.
+    /// Candidates that may exist still go through the normal file checks.
+    fn may_contain(&self, dir: &Path, name: &str) -> bool {
+        let Ok(mut listings) = self.listings.lock() else {
+            return true;
+        };
+        let names = listings
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| match fs::read_dir(dir) {
+                Ok(rows) => Some(
+                    rows.filter_map(|entry| entry.ok())
+                        .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+                        .collect(),
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(HashSet::new()),
+                Err(_) => None,
+            });
+        names
+            .as_ref()
+            .is_none_or(|names| names.contains(&name.to_lowercase()))
+    }
     #[cfg(all(test, windows))]
     fn real_system_summary() -> serde_json::Value {
         let started = std::time::Instant::now();
@@ -374,6 +408,7 @@ impl Discovery {
             extensions: vec![],
             packages: vec![],
             manual_locations: BTreeMap::new(),
+            listings: Default::default(),
         };
         if !location.is_absolute() || !location.is_dir() {
             return discovery;
@@ -404,8 +439,14 @@ impl Discovery {
                 return true;
             }
             return self.extensions.iter().any(|dir| {
-                directories(dir, 512)
+                // Read only Cline's own folders, named as in `installed`.
+                entries(dir, 512)
                     .iter()
+                    .filter(|extension| {
+                        let name = extension.file_name().unwrap_or_default().to_string_lossy();
+                        name.starts_with("saoudrizwan.claude-dev-")
+                            || name.starts_with("cline.cline-")
+                    })
                     .chain(std::iter::once(dir))
                     .any(|extension| {
                         fs::read_to_string(extension.join("package.json"))
@@ -426,14 +467,23 @@ impl Discovery {
             return true;
         }
         self.apps.iter().any(|root| {
-            let mut bases = vec![root.clone(), root.join("Microsoft VS Code")];
+            let mut bases = vec![root.clone()];
+            if self.may_contain(root, "Microsoft VS Code") {
+                bases.push(root.join("Microsoft VS Code"));
+            }
             for base in bases.clone() {
-                bases.extend(directories(&base, 64).into_iter().filter(|dir| {
-                    dir.file_name().is_some_and(|name| {
-                        let name = name.to_string_lossy();
-                        name.len() >= 8 && name.chars().all(|c| c.is_ascii_hexdigit())
-                    })
-                }));
+                // Check the name before the directory to avoid a stat per entry.
+                bases.extend(
+                    entries(&base, 64)
+                        .into_iter()
+                        .filter(|dir| {
+                            dir.file_name().is_some_and(|name| {
+                                let name = name.to_string_lossy();
+                                name.len() >= 8 && name.chars().all(|c| c.is_ascii_hexdigit())
+                            })
+                        })
+                        .filter(|dir| dir.is_dir()),
+                );
             }
             let mut packages: Vec<_> = bases
                 .into_iter()
@@ -583,6 +633,7 @@ impl Discovery {
             apps,
             packages: vec![],
             manual_locations: BTreeMap::new(),
+            listings: Default::default(),
             extensions: [
                 ".vscode/extensions",
                 ".vscode-insiders/extensions",
@@ -697,11 +748,12 @@ impl Discovery {
         if self.bins.iter().any(|directory| {
             commands.iter().any(|command| {
                 if cfg!(windows) {
-                    [".exe", ".cmd", ".bat"]
-                        .iter()
-                        .any(|suffix| executable(&directory.join(format!("{command}{suffix}"))))
+                    [".exe", ".cmd", ".bat"].iter().any(|suffix| {
+                        let name = format!("{command}{suffix}");
+                        self.may_contain(directory, &name) && executable(&directory.join(name))
+                    })
                 } else {
-                    executable(&directory.join(command))
+                    self.may_contain(directory, command) && executable(&directory.join(command))
                 }
             })
         }) {
@@ -709,29 +761,35 @@ impl Discovery {
         }
         if self.apps.iter().any(|root| {
             // Registry roots already name the installation directory itself.
-            if apps
-                .iter()
-                .any(|name| executable(&root.join(format!("{name}.exe"))))
-            {
+            if apps.iter().any(|name| {
+                let file = format!("{name}.exe");
+                self.may_contain(root, &file) && executable(&root.join(file))
+            }) {
                 return true;
             }
             apps.iter().any(|name| {
-                let bundle = root.join(format!("{name}.app/Contents/MacOS"));
-                let supported_bundle = !(bundle.is_dir()
-                    && canonical_id(id) == "codex"
-                    && *name == "ChatGPT"
-                    && !codex_bundle_identity(&root.join("ChatGPT.app/Contents/Info.plist")));
-                // Only an actual macOS bundle has this identity contract.
-                // Keep Windows executable discovery until its own acceptance.
-                if supported_bundle
-                    && fs::read_dir(bundle)
-                        .into_iter()
-                        .flatten()
-                        .take(32)
-                        .filter_map(|entry| entry.ok())
-                        .any(|entry| executable(&entry.path()))
-                {
-                    return true;
+                if self.may_contain(root, &format!("{name}.app")) {
+                    let bundle = root.join(format!("{name}.app/Contents/MacOS"));
+                    let supported_bundle = !(bundle.is_dir()
+                        && canonical_id(id) == "codex"
+                        && *name == "ChatGPT"
+                        && !codex_bundle_identity(&root.join("ChatGPT.app/Contents/Info.plist")));
+                    // Only an actual macOS bundle has this identity contract.
+                    // Keep Windows executable discovery until its own acceptance.
+                    if supported_bundle
+                        && fs::read_dir(bundle)
+                            .into_iter()
+                            .flatten()
+                            .take(32)
+                            .filter_map(|entry| entry.ok())
+                            .any(|entry| executable(&entry.path()))
+                    {
+                        return true;
+                    }
+                }
+                // Every remaining candidate lives under root/name.
+                if !self.may_contain(root, name) {
+                    return false;
                 }
                 let directory = root.join(name);
                 if executable(&directory.join(format!("{name}.exe"))) {
@@ -762,7 +820,7 @@ impl Discovery {
         }
         id == "cline"
             && self.extensions.iter().any(|root| {
-                directories(root, 512)
+                entries(root, 512)
                     .iter()
                     .chain(std::iter::once(root))
                     .any(|directory| {
@@ -1032,6 +1090,7 @@ mod tests {
             extensions: vec![],
             packages: windows_packages().expect("read current-user package registration"),
             manual_locations: BTreeMap::new(),
+            listings: Default::default(),
         };
         assert!(
             discovery.installed(&expected),
@@ -1168,6 +1227,30 @@ mod tests {
             false,
         );
         assert!(discovery.installed("cline"));
+    }
+    #[test]
+    fn cline_extension_management_checks_only_cline_folders() {
+        let f = Fixture::new();
+        let package = |folder: &str, body: &str| {
+            let path =
+                f.0.join(".vscode/extensions")
+                    .join(folder)
+                    .join("package.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        package("other.tool-1.0", r#"{"name":"cline","version":"9.0.0"}"#);
+        assert!(!Discovery::in_home(&f.0).management_supported("cline"));
+        package(
+            "saoudrizwan.claude-dev-3.0",
+            r#"{"name":"claude-dev","version":"3.0.0"}"#,
+        );
+        assert!(!Discovery::in_home(&f.0).management_supported("cline"));
+        package(
+            "saoudrizwan.claude-dev-4.1",
+            r#"{"name":"claude-dev","version":"4.1.0"}"#,
+        );
+        assert!(Discovery::in_home(&f.0).management_supported("cline"));
     }
     #[test]
     #[cfg(unix)]

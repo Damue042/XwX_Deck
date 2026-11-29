@@ -713,25 +713,7 @@ fn vscode_model_group(
 }
 
 pub(super) fn vscode_direct_plans(pilot: &Pilot, provider: &Provider) -> Result<Vec<Value>> {
-    let mut entries = pilot.local_catalog(provider)?;
-    if let Some(entries) = entries.as_array_mut() {
-        entries.retain(|entry| {
-            !entry["protocols"].as_array().is_some_and(|protocols| {
-                !protocols.is_empty()
-                    && !protocols.iter().any(|protocol| {
-                        [
-                            "responses",
-                            "openai-responses",
-                            "anthropic-messages",
-                            "messages",
-                            "chat-completions",
-                        ]
-                        .iter()
-                        .any(|supported| protocol == supported)
-                    })
-            })
-        });
-    }
+    let entries = pilot.local_catalog(provider)?;
     let fallback = catalog::wire(&pilot.root, provider, None, "anthropic-messages");
     let mut group = vscode_model_group(&entries, "", "", &fallback)?;
     if !provider.subscription_account_id.is_empty() || provider.oauth {

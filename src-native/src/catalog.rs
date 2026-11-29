@@ -951,7 +951,6 @@ impl Catalog {
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .unwrap_or(Value::Null);
         let models=rows.iter().enumerate().filter(|(_,r)|!metadata::unavailable(r)&&!metadata::non_conversational(r)&&r["clients"].as_array().is_some_and(|clients| clients.iter().any(|client| client == "codex")))
-        .filter(|(_, r)| trace_enabled || matches!(model_wire(p, Some(r), "responses").as_str(), "responses" | "openai-responses"))
         .map(|(i,r)|{
             let exact=find_native_model(&native, text(r, "id"));
             let context=codex_window(r, exact);let vision=if r["capabilitySources"]["vision"]=="fallback"{exact.is_some_and(|e|e["supports_image_detail_original"]==true)}else{r["vision"]==true};
@@ -1617,7 +1616,7 @@ mod client_contract_tests {
             let value: Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             let models = value["models"].as_array().unwrap();
-            assert_eq!(models.len(), if trace { 2 } else { 1 });
+            assert_eq!(models.len(), 2);
             assert!(models
                 .iter()
                 .any(|row| row["slug"] == "native-responses-fixture"));

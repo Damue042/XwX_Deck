@@ -9,6 +9,8 @@ const HEIGHT: f64 = 100.0;
 static READY: AtomicBool = AtomicBool::new(false);
 static REQUESTED: AtomicBool = AtomicBool::new(false);
 static ARMED: AtomicBool = AtomicBool::new(false);
+/// Last state sent to the popup. Opening reads it without waiting for Pilot.
+static LAST: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
 
 pub fn snapshot(state: &Value, pending: bool) -> Value {
     json!({
@@ -20,7 +22,6 @@ pub fn snapshot(state: &Value, pending: bool) -> Value {
 }
 
 pub fn sync(app: &tauri::AppHandle, state: &Value, pending: bool) {
-    static LAST: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
     let next = snapshot(state, pending);
     if let Ok(mut last) = LAST.lock() {
         if last.as_ref() != Some(&next) {
@@ -28,6 +29,21 @@ pub fn sync(app: &tauri::AppHandle, state: &Value, pending: bool) {
             *last = Some(next);
         }
     }
+}
+
+/// Fresh state when Pilot is free; the last synced state while an operation
+/// holds it, so the menu never waits for that operation.
+pub(crate) async fn current(app: &tauri::AppHandle) -> Value {
+    let shared = app.state::<crate::Shared>().inner().clone();
+    let fresh = shared.try_lock().ok().map(|pilot| pilot.state());
+    if let Some(state) = fresh {
+        return snapshot(&state, false);
+    }
+    if let Some(last) = LAST.lock().ok().and_then(|last| last.clone()) {
+        return last;
+    }
+    let state = shared.lock().await.state();
+    snapshot(&state, false)
 }
 
 pub fn hide(app: &tauri::AppHandle) {
@@ -129,7 +145,7 @@ fn bounds(
 pub fn show(
     app: &tauri::AppHandle,
     point: PhysicalPosition<f64>,
-    state: &Value,
+    tray_state: &Value,
 ) -> Result<(), String> {
     ARMED.store(false, Ordering::Release);
     let monitor = app
@@ -148,50 +164,11 @@ pub fn show(
         ],
         monitor.scale_factor(),
     );
-    let window = if let Some(window) = app.get_webview_window(LABEL) {
-        window
-    } else {
-        let builder = tauri::WebviewWindowBuilder::new(
-            app,
-            LABEL,
-            tauri::WebviewUrl::App("tray.html".into()),
-        )
-        .title("XwX Deck 托盘菜单")
-        .inner_size(WIDTH, HEIGHT)
-        .decorations(false)
-        .resizable(false)
-        .maximizable(false)
-        .minimizable(false)
-        .closable(false)
-        .transparent(true)
-        .shadow(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .visible(false)
-        .focused(false)
-        .theme(crate::window_theme(
-            state["theme"].as_str().unwrap_or("day"),
-        ));
-        let builder = if let Some(root) = crate::argument("--pilot-root") {
-            builder
-                .incognito(true)
-                .data_directory(crate::isolated_webview::directory(
-                    std::path::Path::new(&root),
-                    "tray-webview",
-                )?)
-        } else {
-            builder
-        };
-        let builder = match main_environment(app) {
-            Some(environment) => builder.with_environment(environment),
-            None => builder,
-        };
-        builder.build().map_err(|e| e.to_string())?
-    };
+    let window = window(app, tray_state)?;
     window.set_position(position).map_err(|e| e.to_string())?;
     window.set_size(size).map_err(|e| e.to_string())?;
     window
-        .emit("pilot-tray-state", snapshot(state, false))
+        .emit("pilot-tray-state", tray_state)
         .map_err(|e| e.to_string())?;
     REQUESTED.store(true, Ordering::Release);
     if READY.load(Ordering::Acquire) {
@@ -201,11 +178,65 @@ pub fn show(
     Ok(())
 }
 
+/// Returns the hidden popup window, creating it on first use.
+fn window(app: &tauri::AppHandle, tray_state: &Value) -> Result<tauri::WebviewWindow, String> {
+    if let Some(window) = app.get_webview_window(LABEL) {
+        return Ok(window);
+    }
+    let builder =
+        tauri::WebviewWindowBuilder::new(app, LABEL, tauri::WebviewUrl::App("tray.html".into()))
+            .title("XwX Deck 托盘菜单")
+            .inner_size(WIDTH, HEIGHT)
+            .decorations(false)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
+            .closable(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .visible(false)
+            .focused(false)
+            .theme(crate::window_theme(
+                tray_state["theme"].as_str().unwrap_or("day"),
+            ));
+    let builder = if let Some(root) = crate::argument("--pilot-root") {
+        builder
+            .incognito(true)
+            .data_directory(crate::isolated_webview::directory(
+                std::path::Path::new(&root),
+                "tray-webview",
+            )?)
+    } else {
+        builder
+    };
+    let builder = match main_environment(app) {
+        Some(environment) => builder.with_environment(environment),
+        None => builder,
+    };
+    builder.build().map_err(|e| e.to_string())
+}
+
+/// Creating the WebView takes most of the first right-click. Do it in the
+/// background after the manager has loaded, keeping the window hidden.
+pub fn preload(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let state = current(&handle).await;
+        let target = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            // A failure here is retried by the next right-click, which reports it.
+            let _ = window(&target, &state);
+        });
+    });
+}
+
 pub fn open(app: &tauri::AppHandle, point: PhysicalPosition<f64>) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        // Do not block the native UI thread on a Pilot lock held by an RPC.
-        let state = handle.state::<crate::Shared>().lock().await.state();
+        let state = current(&handle).await;
         let target = handle.clone();
         let _ = handle.run_on_main_thread(move || {
             if let Err(error) = show(&target, point, &state) {

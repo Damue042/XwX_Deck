@@ -720,6 +720,7 @@ uninstaller_prepared:
   !if @@FAILURE_FIXTURE@@ == 2
     Goto install_failed
   !endif
+  @@OPTIONAL_WORKER@@
   StrCpy $Stage 9
   Delete "$INSTDIR\.xwx-deck-old.exe"
   Delete "$INSTDIR\.xwx-deck-old-uninstall.exe"

@@ -133,13 +133,11 @@
     for(const section of ['models','trace','application'])localStorage.removeItem(`xwx-deck:settings:${section}:expanded:v1`);
     const fresh = await window.xwxDeck.getProviders();
     check('empty new-install connections', fresh.connections.length === 0);
-    for (const page of ['models', 'settings', 'signal']) {
+    for (const page of ['models', 'settings', 'signal', 'sync', 'tools']) {
       document.querySelector(`.rail [data-page="${page}"]`).click();
       await delay(400);
       check(`navigate ${page}`, document.querySelector(`.rail [data-page="${page}"]`).getAttribute('aria-current') === 'page');
     }
-    check('configuration synchronization page removed', !document.querySelector('.rail [data-page=sync]') && !document.querySelector('#page-sync'));
-    check('tools page removed', !document.querySelector('.rail [data-page="tools"]') && !document.querySelector('#page-tools'));
     document.querySelector('.rail [data-page="models"]').click();
     await wait(() => document.querySelector('#page-models').classList.contains('current'), 'models page visible');
     document.querySelector('[data-client-tab="codex"]').click();

@@ -568,8 +568,8 @@ pub(super) fn save_stream(
     let name = storage::digest(id.as_bytes());
     let origin = owner(provider);
     let source=json!({"at":millis() as u64,"owner":origin,"model":body["model"],"complete":complete,"checkpoint":checkpoint,"instructions":instructions,"input":input}).to_string();
-    if source.len() > 16 * 1024 * 1024 {
-        return Err("续接上下文超过 16 MB 上限".into());
+    if source.len() > request_encoding::BODY_LIMIT {
+        return Err("续接上下文超过 64 MiB 上限".into());
     }
     write(&dir.join(format!("{name}.json")), &source)?;
     let mut ledger = load(&dir.join("owners.json"))?.unwrap_or_else(|| json!({"seals":{}}));
