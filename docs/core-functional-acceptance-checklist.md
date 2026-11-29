@@ -151,3 +151,11 @@
 | WE01 | 首屏价值与主下载入口清楚，详述/预览在下一屏，窄屏无横向溢出 | [脚本](https://github.com/Damue042/XwX_Deck/blob/main/tools/site/site-browser-test.mjs) | 在窄屏和桌面浏览器打开本地官网。操作各预览与下载入口，检查焦点、布局、控制台及实际下载反馈。 |
 | WE02 | 已配置下载指向对应平台真实制品；未配置如实反馈，不伪造已发布/可下载 | [脚本](https://github.com/Damue042/XwX_Deck/blob/main/tools/site/site-browser-test.mjs) | 在窄屏和桌面浏览器打开本地官网。操作各预览与下载入口，检查焦点、布局、控制台及实际下载反馈。 |
 | WE03 | 内嵌 Renderer 与当前共用源码一致，长账号/API 详情可滚动，合成预览不冒充真实授权 | [脚本](https://github.com/Damue042/XwX_Deck/blob/main/tools/site/site-browser-test.mjs) | 在窄屏和桌面浏览器打开本地官网。操作各预览与下载入口，检查焦点、布局、控制台及实际下载反馈。 |
+
+## 配置同步与工具
+
+| 编号 | 要求 | 验证入口 | 实际操作 |
+| --- | --- | --- | --- |
+| DW01 | 所选目录的新增、修改和删除同步到目标，备份可读，失败可以重试 | [验证入口](../tools/native/config-sync-test.mjs) | 用工作目录副本验收增删改和自动同步。 |
+| DW02 | 表格转换后可以预览 Markdown，并保留原始表格 | [验证入口](../tools/native/tools-renderer-lifecycle-test.mjs) | 转换实际 XLSX 和 CSV，分别核对源文件和输出。用所选服务验证图片识别。 |
+| DW03 | 工作台能显示已配对设备的画面 | [验证入口](../tools/native/edition/tools-view-smoke.js) | 在 Windows 和 Mac 上分别接入支持的真机并检查画面、输入和连接恢复。 |

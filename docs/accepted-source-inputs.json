@@ -8,6 +8,14 @@
     {
       "commit": "a8ef55a3cdfd9e5a661712137022a0dcd95d18a1",
       "feature": "Reconstructed verified public runtime, signed-update interface and complete regression source"
+    },
+    {
+      "commit": "63e829d2596ffce374b3dff65780eef56e3cd6cb",
+      "feature": "Reviewed shared runtime and regression updates"
+    },
+    {
+      "commit": "23f45f17cf0c9a44771f8a4be968d4bda55e3cff",
+      "feature": "Validated configuration sync, spreadsheet conversion and native device workbench"
     }
   ]
 }

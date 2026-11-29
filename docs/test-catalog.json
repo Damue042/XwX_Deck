@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedOn": "2026-11-01",
+  "updatedOn": "2026-11-29",
   "scope": "Test requirements and associated entry points only; no test result is inferred.",
   "modules": [
     {
@@ -158,6 +158,17 @@
       ],
       "automationScope": "HTML/内联脚本、下载配置分支与响应布局",
       "realOperationScope": "在窄屏和桌面浏览器打开本地官网。操作各预览与下载入口，检查焦点、布局、控制台及实际下载反馈。"
+    },
+    {
+      "id": "DW",
+      "name": "配置同步与工具",
+      "sourcePaths": [
+        "src-native/src/edition/tools/config_sync.rs",
+        "src-native/src/edition/tools/excel.rs",
+        "src/renderer/edition/tools/DeviceConsole.tsx"
+      ],
+      "automationScope": "同步的原生读写、转换交互、设备发现和画面。",
+      "realOperationScope": "使用真实表格、用户选择的目录和已配对设备验收。"
     }
   ],
   "cases": [
@@ -1889,6 +1900,63 @@
         "U"
       ],
       "realScenario": "正常安装中查看备份、打开位置、确认及取消恢复，再核对真实 Desktop 启停与外部修改保护"
+    },
+    {
+      "id": "DW01",
+      "priority": "P0",
+      "requirement": "所选目录的新增、修改和删除同步到目标，备份可读，失败可以重试",
+      "moduleId": "DW",
+      "automation": {
+        "scripts": [
+          "tools/native/config-sync-test.mjs"
+        ],
+        "mappingStatus": "entry-points-only",
+        "gap": "设备、上游服务和系统授权按平台单独核对。"
+      },
+      "requiredEvidence": [
+        "P",
+        "U"
+      ],
+      "realScenario": "用工作目录副本验收增删改和自动同步。",
+      "module": "配置同步与工具"
+    },
+    {
+      "id": "DW02",
+      "priority": "P0",
+      "requirement": "表格转换后可以预览 Markdown，并保留原始表格",
+      "moduleId": "DW",
+      "automation": {
+        "scripts": [
+          "tools/native/tools-renderer-lifecycle-test.mjs"
+        ],
+        "mappingStatus": "entry-points-only",
+        "gap": "设备、上游服务和系统授权按平台单独核对。"
+      },
+      "requiredEvidence": [
+        "P",
+        "U"
+      ],
+      "realScenario": "转换实际 XLSX 和 CSV，分别核对源文件和输出。用所选服务验证图片识别。",
+      "module": "配置同步与工具"
+    },
+    {
+      "id": "DW03",
+      "priority": "P0",
+      "requirement": "工作台能显示已配对设备的画面",
+      "moduleId": "DW",
+      "automation": {
+        "scripts": [
+          "tools/native/edition/tools-view-smoke.js"
+        ],
+        "mappingStatus": "entry-points-only",
+        "gap": "设备、上游服务和系统授权按平台单独核对。"
+      },
+      "requiredEvidence": [
+        "P",
+        "U"
+      ],
+      "realScenario": "在 Windows 和 Mac 上分别接入支持的真机并检查画面、输入和连接恢复。",
+      "module": "配置同步与工具"
     }
   ]
 }
