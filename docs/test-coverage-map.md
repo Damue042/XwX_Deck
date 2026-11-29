@@ -277,6 +277,16 @@
 | --- | --- | --- |
 | [site-browser-test.mjs](../tools/site/site-browser-test.mjs) | 独立专题入口 | WE01、WE02、WE03 |
 
+## DW 配置同步与工具
+
+功能编号：`DW01`、`DW02`、`DW03`。
+
+| 脚本 | 执行入口 | 关联编号 |
+| --- | --- | --- |
+| [config-sync-test.mjs](../tools/native/config-sync-test.mjs) | 后端默认入口 | DW01 |
+| [tools-view-smoke.js](../tools/native/edition/tools-view-smoke.js) | 独立专题入口 | DW03 |
+| [tools-renderer-lifecycle-test.mjs](../tools/native/tools-renderer-lifecycle-test.mjs) | 后端默认入口 | DW02 |
+
 ## 尚未关联稳定编号的门禁脚本
 
 这些脚本已列入命令，但功能目录未引用。
@@ -293,6 +303,7 @@
 | [public-binary-boundary-test.mjs](../tools/native/public-binary-boundary-test.mjs) | 后端默认入口 |
 | [reasoning-chat-providers-test.mjs](../tools/native/reasoning-chat-providers-test.mjs) | 后端默认入口 |
 | [reasoning-effort-test.mjs](../tools/native/reasoning-effort-test.mjs) | 后端默认入口 |
+| [sync-drafts-renderer-test.mjs](../tools/native/sync-drafts-renderer-test.mjs) | 后端默认入口 |
 | [trace-compaction-test.mjs](../tools/native/trace-compaction-test.mjs) | 后端默认入口 |
 | [trace-provider-warning-test.mjs](../tools/native/trace-provider-warning-test.mjs) | 后端默认入口 |
 | [static-downloads-test.mjs](../tools/release/static-downloads-test.mjs) | test:built 入口 |
