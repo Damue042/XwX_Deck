@@ -1,28 +1,42 @@
 [package]
 name = "xwx-device"
-version = "0.1.0"
+version = "1.0.1"
 edition = "2021"
 publish = false
 
 [dependencies]
-futures-util = "0.3"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+async-stream = "0.3"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+futures-util = "0.3"
 getrandom = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "pem"] }
+plist = "1"
+quick-xml = "0.41"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "system-proxy", "json", "stream"] }
+ring = "0.17.14"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time", "io-util", "io-std", "process"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util", "io-std", "process"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
 
 [profile.release]
 strip = true
+lto = "thin"
+codegen-units = 16
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+mdns-sd = { version = "0.22.0", default-features = false }
+qrcodegen = "1.8.0"
 
 [target.'cfg(windows)'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "core_device_proxy", "core_device", "rsd", "tunnel_tcp_stack", "rustcrypto", "display_stream", "cryptexd", "tss", "amfi", "pair"] }
+idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "core_device_proxy", "core_device", "rsd", "tunnel_tcp_stack", "rustcrypto", "display_stream", "cryptexd", "tss", "amfi", "pair", "remote_pairing", "pcapd", "mobile_image_mounter", "xctest", "wda", "house_arrest"] }
 flate2 = "1"
-plist = "1"
-uuid = { version = "1", features = ["v4"] }
-sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
@@ -30,8 +44,7 @@ libloading = "0.7"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-plist = "1"
-tempfile = "3"
-idevice = { version = "0.1.68", default-features = false, features = ["openssl", "heartbeat", "core_device_proxy", "tunnel_tcp_stack", "rsd", "core_device"] }
+nusb = { version = "0.2", features = ["tokio"] }
+idevice = { version = "0.1.68", default-features = false, features = ["openssl", "heartbeat", "usbmuxd", "core_device_proxy", "tunnel_tcp_stack", "rsd", "core_device", "mobile_image_mounter", "xctest", "wda", "house_arrest"] }
 openssl = { version = "0.10", features = ["vendored"] }
 tokio-openssl = "0.6"

@@ -88,11 +88,11 @@ try {
   await writeFile(clientArchive, '{}');
   assert.equal((await app.rpc('getBackupHistory')).find(row => row.path === clientArchive).restoreState, 'unsupported');
   await app.rpc('setTheme', 'day');
-  await assert.rejects(app.rpc('restoreBackup', saved), /已变化/);
-  await app.rpc('setTheme', 'night');
+  // Target drift does not veto an explicit restore; pre-restore backup preserves the newer target.
   let current = (await app.rpc('getBackupHistory')).find(row => row.id === saved.id);
   await writeFile(archive, JSON.stringify({ ...initial, theme: 'day', externalPreference: 'latest backup' }));
   await assert.rejects(app.rpc('restoreBackup', current), /已变化/);
+  await app.rpc('setTheme', 'night');
   current = (await app.rpc('getBackupHistory')).find(row => row.id === saved.id);
   const restore = await app.rpc('restoreBackup', current);
   assert.equal(restore.restored, true);
@@ -103,17 +103,21 @@ try {
   assert.equal(reverted.restored, true);
   assert.equal((await app.rpc('getState')).theme, 'night');
   assert.ok((await readdir(join(root, 'backups'))).some(name => name.startsWith('settings-before-restore-')));
-  // Restored settings have no connection. Configure an explicit route before
-  // checking that an active Trace prevents any backup restoration.
+  // Restoring a backup while Trace is active transparently pauses and resumes Trace
+  // without forcing the user to manually toggle Trace off first.
   await app.rpc('saveProvider', { id: 'backup-guard', displayName: 'Backup guard fixture', baseUrl: 'http://127.0.0.1:9/v1', bearerToken: 'synthetic-only', adapter: 'responses', codexModel: 'synthetic-model' });
   await app.rpc('switchClientProvider', { client: 'codex', providerId: 'backup-guard' });
   await app.rpc('toggleTracing', true);
   const runningHistory = await app.rpc('getBackupHistory');
-  assert.ok(runningHistory.every(row => !row.canRestore));
-  assert.equal(runningHistory.find(row => row.id === saved.id).restoreState, 'trace-active');
+  const liveCandidate = runningHistory.find(row => row.id === saved.id);
+  assert.equal(liveCandidate.canRestore, true);
+  assert.equal(liveCandidate.restoreState, 'ready');
   assert.equal(runningHistory.find(row => row.path === clientArchive).restoreState, 'unsupported');
   assert.equal(runningHistory.find(row => row.path === repair.backupPath).restoreState, 'invalid-backup');
-  await assert.rejects(app.rpc('restoreBackup', current), /先停止 Trace/);
+  const liveRestore = await app.rpc('restoreBackup', liveCandidate);
+  assert.equal(liveRestore.restored, true);
+  assert.equal((await app.rpc('getState')).theme, 'day');
+  assert.equal((await app.rpc('getState')).tracingEnabled, true);
   await app.rpc('toggleTracing', false);
   await assert.rejects(app.rpc('restoreBackup', { ...current, id: '../../settings.json' }), /已不存在/);
   const clientBefore = await readFile(client);
@@ -126,5 +130,5 @@ try {
     await assert.rejects(app.rpc('restoreBackup', linked), /链接/);
     assert.ok((await lstat(client)).isSymbolicLink(), 'a dangling link cannot be silently replaced during restore');
   } finally { await unlink(client).catch(() => undefined); await writeFile(client, clientBefore); }
-  console.log('PASS backup history, malformed archives, unified storage, pre-restore preservation, optimistic conflicts and Trace guard');
+  console.log('PASS backup history, malformed archives, unified storage, pre-restore preservation, live Trace restore and symlink guard');
 } finally { await app?.stop(); await rm(fixture, { recursive: true, force: true }); }

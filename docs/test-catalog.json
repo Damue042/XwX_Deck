@@ -1082,6 +1082,7 @@
           "tools/native/copilot-subscriptions-test.mjs",
           "tools/native/credential-validation-test.mjs",
           "tools/native/cursor-subscriptions-test.mjs",
+          "tools/native/kiro-subscriptions-test.mjs",
           "tools/native/grok-subscriptions-test.mjs",
           "tools/native/official-chatgpt-renderer-test.mjs",
           "tools/native/official-chatgpt-test.mjs",

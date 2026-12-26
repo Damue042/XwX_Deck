@@ -1383,8 +1383,12 @@ pub(super) fn chat_response(value: &Value, context: &ToolContext) -> Value {
         output.push(item);
     }
     let usage = converted_response_usage(value, "chat-completions");
-    let incomplete = value["choices"][0]["finish_reason"] == "length";
-    json!({"id":format!("resp_{}",text(value,"id")),"object":"response","created_at":(millis()/1000)as u64,"status":if incomplete{"incomplete"}else{"completed"},"model":value["model"],"output":output,"usage":usage,"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null}})
+    let incomplete_reason = match text(&value["choices"][0], "finish_reason") {
+        "length" => Some("max_output_tokens"),
+        "content_filter" => Some("content_filter"),
+        _ => None,
+    };
+    json!({"id":format!("resp_{}",text(value,"id")),"object":"response","created_at":(millis()/1000)as u64,"status":if incomplete_reason.is_some(){"incomplete"}else{"completed"},"model":value["model"],"output":output,"usage":usage,"error":null,"incomplete_details":incomplete_reason.map(|reason|json!({"reason":reason})).unwrap_or(Value::Null)})
 }
 
 pub(super) fn finish_converted_item(item: &mut Value, wire: &str) {
@@ -1426,7 +1430,12 @@ fn converted_response_usage(value: &Value, wire: &str) -> Value {
     // Codex requires reasoning_tokens when details are present. Defaults here
     // are consumer compatibility only; billing uses the preserved upstream raw.
     output_details["reasoning_tokens"] = json!(normalized["reasoningTokens"].as_u64().unwrap_or(0));
-    json!({"input_tokens":normalized["inputTotalTokens"].as_u64().unwrap_or(0),"output_tokens":normalized["outputTokens"].as_u64().unwrap_or(0),"total_tokens":normalized["totalTokens"],"input_tokens_details":input_details,"output_tokens_details":output_details})
+    let total_tokens = if raw["usage_unreported"] == true {
+        0
+    } else {
+        normalized["totalTokens"].as_u64().unwrap_or(0)
+    };
+    json!({"input_tokens":normalized["inputTotalTokens"].as_u64().unwrap_or(0),"output_tokens":normalized["outputTokens"].as_u64().unwrap_or(0),"total_tokens":total_tokens,"input_tokens_details":input_details,"output_tokens_details":output_details})
 }
 
 pub(super) fn messages_response(value: &Value, context: &ToolContext) -> Value {
@@ -1468,8 +1477,13 @@ pub(super) fn messages_response(value: &Value, context: &ToolContext) -> Value {
         }
     }
     let normalized_usage = converted_response_usage(value, "messages");
+    let finish_reason = match text(value, "stop_reason") {
+        "max_tokens" => "length",
+        "refusal" => "content_filter",
+        _ => "stop",
+    };
     let mut result = chat_response(
-        &json!({"id":value["id"],"model":value["model"],"choices":[{"message":{"content":content,"reasoning_content":reasoning,"tool_calls":calls},"finish_reason":if value["stop_reason"]=="max_tokens"{"length"}else{"stop"}}]}),
+        &json!({"id":value["id"],"model":value["model"],"choices":[{"message":{"content":content,"reasoning_content":reasoning,"tool_calls":calls},"finish_reason":finish_reason}]}),
         context,
     );
     result["usage"] = normalized_usage;
@@ -1509,7 +1523,20 @@ pub(super) fn responses_message(value: &Value) -> Value {
     }
     let normalized = super::trace_usage::normalize(value, "responses");
     let mut usage = if value["usage"].is_object() {
-        json!({"input_tokens":normalized["inputUncachedTokens"].as_u64().unwrap_or(0),"output_tokens":normalized["outputTokens"],"cache_read_input_tokens":normalized["cacheReadTokens"].as_u64().unwrap_or(0),"cache_creation_input_tokens":normalized["cacheCreationTokens"].as_u64().unwrap_or(0)})
+        let mut out = json!({
+            "input_tokens": normalized["inputUncachedTokens"]
+                .as_u64()
+                .or_else(|| normalized["inputTotalTokens"].as_u64())
+                .unwrap_or(0),
+            "output_tokens": normalized["outputTokens"].as_u64().unwrap_or(0)
+        });
+        if let Some(read) = normalized["cacheReadTokens"].as_u64() {
+            out["cache_read_input_tokens"] = json!(read);
+        }
+        if let Some(write) = normalized["cacheCreationTokens"].as_u64() {
+            out["cache_creation_input_tokens"] = json!(write);
+        }
+        out
     } else {
         Value::Null
     };
@@ -1695,9 +1722,11 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
     let mut result = json!({"id":format!("native_{}",millis()),"model":model});
     let mut content = String::new();
     let mut reasoning = String::new();
+    let mut refusal = String::new();
     let mut calls: BTreeMap<usize, Value> = BTreeMap::new();
     let mut blocks: BTreeMap<usize, Value> = BTreeMap::new();
     let mut finish = Value::Null;
+    let mut stop_details = Value::Null;
     let mut usage = Value::Null;
     let mut parsed = false;
     let mut ended = false;
@@ -1790,6 +1819,7 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
             let choice = &v["choices"][0];
             content.push_str(text(&choice["delta"], "content"));
             reasoning.push_str(text(&choice["delta"], "reasoning_content"));
+            refusal.push_str(text(&choice["delta"], "refusal"));
             if !choice["finish_reason"].is_null() {
                 finish = choice["finish_reason"].clone();
             }
@@ -1812,6 +1842,9 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
                 "message_start" => {
                     result = v["message"].clone();
                     usage = result["usage"].clone();
+                    if !result["stop_details"].is_null() {
+                        stop_details = result["stop_details"].clone();
+                    }
                 }
                 "content_block_start" => {
                     let index = v["index"].as_u64().unwrap_or(0) as usize;
@@ -1846,7 +1879,15 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
                     }
                 }
                 "message_delta" => {
-                    finish = v["delta"]["stop_reason"].clone();
+                    if !v["delta"]["stop_reason"].is_null() {
+                        finish = v["delta"]["stop_reason"].clone();
+                    }
+                    if !v["delta"]["stop_details"].is_null() {
+                        stop_details = v["delta"]["stop_details"].clone();
+                    }
+                    if !v["delta"]["stop_sequence"].is_null() {
+                        result["stop_sequence"] = v["delta"]["stop_sequence"].clone();
+                    }
                     if !usage.is_object() {
                         usage = json!({});
                     }
@@ -1888,7 +1929,11 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
                 }
             }
         }
-        result["choices"] = json!([{"message":{"role":"assistant","content":content,"reasoning_content":reasoning,"tool_calls":calls.values().collect::<Vec<_>>()},"finish_reason":finish}]);
+        let mut message = json!({"role":"assistant","content":content,"reasoning_content":reasoning,"tool_calls":calls.values().collect::<Vec<_>>()});
+        if !refusal.is_empty() {
+            message["refusal"] = json!(refusal);
+        }
+        result["choices"] = json!([{"message":message,"finish_reason":finish}]);
     } else {
         if !ended || finish.is_null() {
             return Err("上游 Messages 流未完成，未将残缺回复标记为成功".into());
@@ -1909,9 +1954,52 @@ pub(super) fn collapse_sse(raw: &str, wire: &str, model: &str) -> Result<Value> 
         }
         result["content"] = json!(values);
         result["stop_reason"] = finish;
+        if !stop_details.is_null() {
+            result["stop_details"] = stop_details;
+        }
     }
     result["usage"] = usage;
     Ok(result)
+}
+
+fn has_visible_output(value: &Value, wire: &str) -> bool {
+    if wire == "anthropic-messages" {
+        items(&value["content"]).iter().any(|part| {
+            (part["type"] == "text" && !text(part, "text").trim().is_empty())
+                || part["type"] == "tool_use"
+        })
+    } else if wire == "chat-completions" {
+        let message = &value["choices"][0]["message"];
+        !text(message, "content").trim().is_empty() || !items(&message["tool_calls"]).is_empty()
+    } else {
+        false
+    }
+}
+
+pub(super) fn refusal_trace_error(value: &Value, wire: &str) -> Option<String> {
+    if wire == "anthropic-messages" && text(value, "stop_reason") == "refusal" {
+        let details = &value["stop_details"];
+        let category = text(details, "category").trim();
+        let explanation = text(details, "explanation").trim();
+        let message = match (category.is_empty(), explanation.is_empty()) {
+            (false, false) => format!("上游拒绝响应（refusal: {category}）：{explanation}"),
+            (true, false) => format!("上游拒绝响应（refusal）：{explanation}"),
+            (false, true) => format!("上游拒绝响应（refusal: {category}）"),
+            (true, true) => "上游拒绝响应（stop_reason: refusal）".to_string(),
+        };
+        return Some(message);
+    }
+    if wire == "chat-completions" && text(&value["choices"][0], "finish_reason") == "content_filter"
+    {
+        let refusal = text(&value["choices"][0]["message"], "refusal").trim();
+        let message = if refusal.is_empty() {
+            "上游响应被内容过滤拦截（finish_reason: content_filter）".to_string()
+        } else {
+            format!("上游内容过滤拦截（content_filter）：{refusal}")
+        };
+        return Some(message);
+    }
+    None
 }
 
 pub(super) fn validate_response(value: &Value, wire: &str) -> Result<()> {
@@ -1923,6 +2011,7 @@ pub(super) fn validate_response(value: &Value, wire: &str) -> Result<()> {
     }
     if wire == "chat-completions" {
         let choice = &value["choices"][0];
+        let finish_reason = text(choice, "finish_reason");
         if ![
             "stop",
             "tool_calls",
@@ -1930,12 +2019,19 @@ pub(super) fn validate_response(value: &Value, wire: &str) -> Result<()> {
             "content_filter",
             "function_call",
         ]
-        .contains(&text(choice, "finish_reason"))
+        .contains(&finish_reason)
         {
             return Err("上游回复未完成".into());
         }
+        if finish_reason == "content_filter" && !has_visible_output(value, "chat-completions") {
+            return Err(
+                refusal_trace_error(value, "chat-completions").unwrap_or_else(|| {
+                    "上游响应被内容过滤拦截（finish_reason: content_filter）".into()
+                }),
+            );
+        }
         for call in items(&choice["message"]["tool_calls"]) {
-            if choice["finish_reason"] == "length"
+            if matches!(finish_reason, "length" | "content_filter")
                 || text(&call, "id").is_empty()
                 || text(&call["function"], "name").is_empty()
                 || !serde_json::from_str::<Value>(text(&call["function"], "arguments"))
@@ -1948,9 +2044,14 @@ pub(super) fn validate_response(value: &Value, wire: &str) -> Result<()> {
         if value["stop_reason"].is_null() {
             return Err("上游回复未完成".into());
         }
+        let stop_reason = text(value, "stop_reason");
+        if stop_reason == "refusal" && !has_visible_output(value, "anthropic-messages") {
+            return Err(refusal_trace_error(value, "anthropic-messages")
+                .unwrap_or_else(|| "上游拒绝响应（stop_reason: refusal）".into()));
+        }
         for part in items(&value["content"]) {
             if part["type"] == "tool_use"
-                && (value["stop_reason"] == "max_tokens"
+                && (matches!(stop_reason, "max_tokens" | "refusal")
                     || text(&part, "id").is_empty()
                     || text(&part, "name").is_empty()
                     || !part["input"].is_object())
@@ -2506,5 +2607,102 @@ mod usage_tests {
             1
         );
         assert_eq!(converted["usage"]["total_tokens"], 14);
+        let partial_responses = json!({"id":"resp_1","model":"fixture","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":120,"output_tokens":8,"total_tokens":128}});
+        let msg = responses_message(&partial_responses);
+        assert_eq!(msg["usage"]["input_tokens"], 120);
+        assert_eq!(msg["usage"]["output_tokens"], 8);
+        assert!(msg["usage"].get("cache_read_input_tokens").is_none());
+        assert!(msg["usage"].get("cache_creation_input_tokens").is_none());
+        for usage in [
+            json!({"input_tokens":0,"output_tokens":0,"credit":0.29,"usage_unreported":true}),
+            json!({"input_tokens":0,"output_tokens":0,"credit":0.29,"usage_unreported":true,"context_usage_percentage":2.2463,"context_window":1000000}),
+        ] {
+            let unreported_kiro = json!({"id":"msg_1","model":"claude-opus-5.5","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":usage});
+            let kiro_converted = messages_response(&unreported_kiro, &context);
+            assert_eq!(kiro_converted["usage"]["input_tokens"], 0);
+            assert_eq!(kiro_converted["usage"]["output_tokens"], 0);
+            assert_eq!(kiro_converted["usage"]["total_tokens"], 0);
+            assert_eq!(
+                kiro_converted["usage"]["input_tokens_details"]["cached_tokens"],
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_refusal_sse_preserves_stop_details_and_fails_validation() {
+        let raw = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_refusal_demo\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"stop_details\":null,\"usage\":{\"input_tokens\":100,\"output_tokens\":0}}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_sequence\":null,\"stop_details\":{\"type\":\"refusal\",\"category\":\"reasoning_extraction\",\"explanation\":\"This request was blocked as it seems to violate Anthropic's Terms of Service.\"}},\"usage\":{\"output_tokens\":0}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let collapsed = collapse_sse(raw, "anthropic-messages", "claude-opus-5-5").unwrap();
+        assert_eq!(collapsed["stop_reason"], "refusal");
+        assert_eq!(
+            collapsed["stop_details"]["category"],
+            "reasoning_extraction"
+        );
+        assert_eq!(
+            collapsed["stop_details"]["explanation"],
+            "This request was blocked as it seems to violate Anthropic's Terms of Service."
+        );
+        let error = validate_response(&collapsed, "anthropic-messages").unwrap_err();
+        assert!(error.contains("reasoning_extraction"), "error={error}");
+        assert!(error.contains("Terms of Service"), "error={error}");
+
+        // Refusal without stop_details must still fail instead of becoming completed.
+        let bare = json!({"id":"msg_bare","model":"claude-opus-5-5","content":[],"stop_reason":"refusal","usage":{"input_tokens":10,"output_tokens":0}});
+        let bare_err = validate_response(&bare, "anthropic-messages").unwrap_err();
+        assert!(bare_err.contains("refusal"), "bare_err={bare_err}");
+    }
+
+    #[test]
+    fn anthropic_refusal_with_partial_text_marks_response_incomplete_content_filter() {
+        let partial = json!({
+            "id": "msg_partial_refusal",
+            "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "Partial answer before filter"}],
+            "stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": "safety", "explanation": "Blocked mid-stream"},
+            "usage": {"input_tokens": 50, "output_tokens": 8}
+        });
+        assert!(validate_response(&partial, "anthropic-messages").is_ok());
+        let converted = messages_response(&partial, &ToolContext::default());
+        assert_eq!(converted["status"], "incomplete");
+        assert_eq!(converted["incomplete_details"]["reason"], "content_filter");
+        let trace_err = refusal_trace_error(&partial, "anthropic-messages").unwrap();
+        assert!(trace_err.contains("safety"));
+        assert!(trace_err.contains("Blocked mid-stream"));
+    }
+
+    #[test]
+    fn chat_completions_content_filter_empty_fails_and_partial_marks_incomplete() {
+        let empty_filtered = json!({
+            "id": "chatcmpl_filter",
+            "model": "gpt-5",
+            "choices": [{
+                "message": {"role": "assistant", "content": "", "refusal": "Policy violation"},
+                "finish_reason": "content_filter"
+            }]
+        });
+        let err = validate_response(&empty_filtered, "chat-completions").unwrap_err();
+        assert!(err.contains("content_filter"), "err={err}");
+        assert!(err.contains("Policy violation"), "err={err}");
+
+        let partial_filtered = json!({
+            "id": "chatcmpl_partial",
+            "model": "gpt-5",
+            "choices": [{
+                "message": {"role": "assistant", "content": "Hello"},
+                "finish_reason": "content_filter"
+            }]
+        });
+        assert!(validate_response(&partial_filtered, "chat-completions").is_ok());
+        let converted = chat_response(&partial_filtered, &ToolContext::default());
+        assert_eq!(converted["status"], "incomplete");
+        assert_eq!(converted["incomplete_details"]["reason"], "content_filter");
     }
 }

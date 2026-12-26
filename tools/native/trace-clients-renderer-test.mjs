@@ -24,7 +24,7 @@ const bundle = await esbuild.build({ stdin: { contents: "export { SignalPage } f
   build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents:
     args.path.endsWith('store') ? 'export const useBridge=()=>globalThis.__traceClientsFixture;' :
     args.path.endsWith('i18n') ? 'export const t=s=>s;export const useLanguage=()=>{};export const getLanguage=()=>"zh-CN";' :
-    args.path.endsWith('toast') ? 'export const TRACE_ACTION_EVENT="trace-action";export const clearLifecycleNotice=()=>{};export const showLifecycleNotice=()=>{};export const showToast=(title,type,key,options)=>globalThis.__traceClientsFixture.toasts.push({title,type,key,options});export const setLifecycleActionsBusy=()=>{};export const closeToast=()=>{};export const openBackups=()=>{};' :
+    args.path.endsWith('toast') ? 'export const TRACE_ACTION_EVENT="trace-action";export const clearLifecycleNotice=()=>{};export const showLifecycleNotice=()=>{};export const showToast=(title,type,key,options)=>globalThis.__traceClientsFixture.toasts.push({title,type,key,options});export const setLifecycleActionsBusy=()=>{};export const closeToast=()=>{};export const openBackups=()=>{};export const openConfiguration=(trigger,tab)=>globalThis.__traceClientsFixture.toasts.push({openConfiguration:tab});' :
     args.path.endsWith('confirm-dialog') ? 'export const useConfirm=()=>async()=>false;' :
     args.path.endsWith('ParticleField') ? 'export const ParticleField=()=>null;export const emitFieldRipple=()=>{globalThis.__traceClientsFixture.ripples++;};' :
     args.path.endsWith('AppearanceDrawer') ? 'import React from "react";export const AppearanceButton=({id,onClick})=>React.createElement("button",{id,onClick});export const AppearanceDrawer=()=>null;export const customBackgroundStyle=()=>({});' :
@@ -40,13 +40,17 @@ try {
   bridge.api.onClientRouteDisabled = listener => { rejectedListener = listener; return () => { rejectedListener = undefined; }; };
   await render(true);
   assert.deepEqual(sources('live'), ['claude-live', 'codex-live']);
+  assert.equal(document.querySelector('[data-client="claude-live"]').title, '关闭后恢复 {0} 的原配置');
+  assert.equal(document.querySelector('#stopCaptureBtn').title, '关闭 Trace 后，客户端恢复原配置');
   bridge.runtime = { ...bridge.runtime, clients: bridge.runtime.clients.map(client => client.id === 'codex-cli' ? { ...client, enabled: false, status: 'idle' } : client) };
   await render(true);
+  assert.equal(document.querySelector('[data-client="codex-live"]').title, '开启后 {0} 由 Deck 在 Trace 期间接管');
   await act(async () => rejectedListener({ client: 'codex', label: 'ChatGPT', atMs: 1 }));
   const rejected = bridge.toasts.at(-1);
   assert.equal(rejected.title, '{0} 请求未接入 Trace');
   assert.match(rejected.options.description, /开关已关闭/);
   assert.equal(document.querySelector('[data-client="codex-live"]').dataset.requested, 'true');
+  assert.equal(document.querySelector('[data-client="codex-live"]').title, '{0} 仍在请求 Deck，点击接入');
   let toggled = '';
   bridge.api.toggleClient = async id => { toggled = id; return { ...bridge.runtime, clients: bridge.runtime.clients.map(client => client.id === id ? { ...client, enabled: true, status: 'taken' } : client) }; };
   bridge.patch = ({ runtime }) => { bridge.runtime = runtime; return true; };
@@ -63,8 +67,21 @@ try {
   assert.deepEqual(sources('live'), ['codex-live']);
   bridge.modelClients = ['claude-code', 'codex-cli', 'pi']; await render(true);
   assert.deepEqual(sources('live'), ['claude-live', 'codex-live', 'pi-live']);
+  bridge.modelClients = ['pi', 'antigravity-cli'];
+  bridge.runtime = { ...bridge.runtime, clients: [...bridge.runtime.clients, { id: 'antigravity-cli', label: 'Antigravity', enabled: true, status: 'taken', statusText: '追踪中', detail: '' }] };
+  await render(true);
+  bridge.toasts.length = 0;
+  bridge.api.toggleGatewayClient = async id => ({ ...bridge.runtime, clients: bridge.runtime.clients.map(client => client.id === id ? { ...client, enabled: false, status: 'idle' } : client) });
+  await act(async () => document.querySelector('[data-client="antigravity-cli-live"]').click());
+  assert.equal(bridge.toasts.at(-1).title, '{0} 已恢复原配置，重新打开后生效');
+  assert.equal(bridge.toasts.at(-1).type, 'success');
+  await act(async () => document.querySelector('[data-client="pi-live"]').click());
+  assert.equal(bridge.toasts.at(-1).title, '{0} 已恢复原配置');
   bridge.modelClients = []; await render(true);
   assert.deepEqual(sources('idle'), []); assert.deepEqual(sources('live'), []);
+  assert.ok(document.querySelector('.live-layout .src-add-empty'));
+  await act(async () => document.querySelector('.live-layout .src-add-empty').click());
+  assert.equal(bridge.toasts.at(-1).openConfiguration, 'clients');
   bridge.traceStats={total:{tokens:165,costUsd:.003,costComplete:false,knownCostRequests:1},today:{tokens:0,costUsd:0,costComplete:false,knownCostRequests:1},week:{tokens:0,costUsd:0,costComplete:false,knownCostRequests:0},series:[]};
   await render(true);
   const readout=()=>document.querySelector('#readoutValue .sr-only').textContent;
@@ -145,6 +162,70 @@ try {
   bridge.runtime = { ...bridge.runtime, traceTransition: undefined }; await render(true);
   await act(async () => new Promise(resolve => setTimeout(resolve, 3100)));
   assert.equal(document.querySelector('[role="status"]'), null, 'completed transitions cancel their delayed message');
+  // Client-scoped trace-action requests enable disabled clients together with or independently of Trace.
+  const actionLog = [];
+  bridge.modelClients = ['codex', 'pi', 'vscode'];
+  bridge.runtime = {
+    tracingEnabled: false,
+    clients: [
+      { id: 'claude-cli', label: 'Claude', enabled: true, status: 'idle', statusText: '待命', detail: '' },
+      { id: 'codex-cli', label: 'ChatGPT', enabled: false, status: 'off', statusText: '已暂停', detail: '' },
+      { id: 'pi', label: 'Pi', enabled: false, status: 'off', statusText: '已暂停', detail: '' },
+      { id: 'vscode', label: 'VS Code Copilot', enabled: false, status: 'off', statusText: '已暂停', detail: '' }
+    ]
+  };
+  bridge.api.toggleClient = async id => {
+    actionLog.push(['toggleClient', id]);
+    return { ...bridge.runtime, clients: bridge.runtime.clients.map(c => c.id === id ? { ...c, enabled: !c.enabled, status: !c.enabled ? (bridge.runtime.tracingEnabled ? 'taken' : 'idle') : 'off' } : c) };
+  };
+  bridge.api.toggleGatewayClient = async id => {
+    actionLog.push(['toggleGatewayClient', id]);
+    return { ...bridge.runtime, clients: bridge.runtime.clients.map(c => c.id === id ? { ...c, enabled: !c.enabled, status: !c.enabled ? (bridge.runtime.tracingEnabled ? 'taken' : 'idle') : 'off' } : c) };
+  };
+  bridge.api.toggleTracing = async enabled => {
+    actionLog.push(['toggleTracing', enabled]);
+    return { ...bridge.runtime, tracingEnabled: enabled, clients: bridge.runtime.clients.map(c => ({ ...c, status: enabled && c.enabled ? 'taken' : c.enabled ? 'idle' : 'off' })) };
+  };
+  await render(true);
+  await act(async () => window.dispatchEvent(new CustomEvent('trace-action', { detail: { enabled: true, clientId: 'codex-cli' } })));
+  await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+  assert.deepEqual(actionLog, [['toggleClient', 'codex-cli'], ['toggleTracing', true]]);
+  assert.equal(bridge.runtime.tracingEnabled, true);
+  assert.equal(bridge.runtime.clients.find(c => c.id === 'codex-cli').enabled, true);
+  actionLog.length = 0;
+  bridge.toasts.length = 0;
+  await act(async () => window.dispatchEvent(new CustomEvent('trace-action', { detail: { enabled: true, clientId: 'pi' } })));
+  await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+  assert.deepEqual(actionLog, [['toggleGatewayClient', 'pi']]);
+  assert.equal(bridge.runtime.clients.find(c => c.id === 'pi').enabled, true);
+  assert.equal(bridge.toasts.at(-1).title, '已在 Trace 中开启 {0}');
+  actionLog.length = 0;
+  bridge.runtime = { ...bridge.runtime, tracingEnabled: false };
+  await render(true);
+  await act(async () => window.dispatchEvent(new CustomEvent('trace-action', { detail: { clientId: 'vscode' } })));
+  await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+  assert.deepEqual(actionLog, [['toggleGatewayClient', 'vscode']]);
+  assert.equal(bridge.runtime.tracingEnabled, false);
+  assert.equal(bridge.runtime.clients.find(c => c.id === 'vscode').enabled, true);
+  // A stale renderer snapshot showing a client disabled must not toggle an already-enabled backend client off.
+  actionLog.length = 0;
+  bridge.runtime = {
+    ...bridge.runtime,
+    tracingEnabled: false,
+    clients: bridge.runtime.clients.map(c => c.id === 'codex-cli' ? { ...c, enabled: false, status: 'off' } : c)
+  };
+  const backendFresh = {
+    ...bridge.runtime,
+    clients: bridge.runtime.clients.map(c => c.id === 'codex-cli' ? { ...c, enabled: true, status: 'idle' } : c)
+  };
+  bridge.api.getState = async () => backendFresh;
+  await render(true);
+  await act(async () => window.dispatchEvent(new CustomEvent('trace-action', { detail: { enabled: true, clientId: 'codex-cli' } })));
+  await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+  assert.deepEqual(actionLog, [['toggleTracing', true]]);
+  assert.equal(bridge.runtime.tracingEnabled, true);
+  assert.equal(bridge.runtime.clients.find(c => c.id === 'codex-cli').enabled, true);
+  console.log('PASS TraceRecoveryActions enables disabled clients together with starting Trace or standalone without restarting active Trace');
   rail.remove();
   console.log('PASS Trace ripples: start and stop emit once; page, sidebar, statistics and appearance emit none');
   console.log('PASS delayed Trace operations reuse the original clickable switch without extra status labels or buttons');

@@ -50,6 +50,7 @@ export function clientCatalogLabel(client: typeof CLIENT_DOWNLOADS[number]): str
 /** Short product names in Trace navigation; configuration pages keep full names. */
 export function traceClientLabel(id: string, fallback: string): string {
   if (id === 'deepseek-harness') return 'DeepSeek';
+  if (id === 'vscode') return 'Copilot';
   if (['codex', 'codex-cli', 'codex-vscode'].includes(id)) return 'ChatGPT';
   if (['claude', 'claude-code', 'claude-cli', 'claude-vscode'].includes(id)) return 'Claude';
   return CLIENT_DOWNLOADS.find(client => client.id === id)?.label ?? fallback;
@@ -69,13 +70,19 @@ export function canonicalModelClient(id: DownloadClientId): DownloadClientId {
 }
 
 /** Clients with reversible configuration adapters, rather than download-only entries. */
-const MANAGED_MODEL_CLIENTS: readonly DownloadClientId[] = ['claude', 'codex', 'opencode', 'gemini-cli', 'qwen-code', 'pi', 'mimo-code', 'crush', 'droid', 'codebuddy-code', 'workbuddy', 'deepseek-harness', 'cline', 'vscode', 'kimi-code', 'grok-build'];
+const MANAGED_MODEL_CLIENTS: readonly DownloadClientId[] = ['claude', 'codex', 'opencode', 'gemini-cli', 'qwen-code', 'pi', 'mimo-code', 'crush', 'droid', 'codebuddy-code', 'workbuddy', 'deepseek-harness', 'cline', 'vscode', 'kimi-code', 'grok-build', 'antigravity-cli', 'minimax-code', 'zcode', 'openchamber'];
 export function supportsManagedModels(client: DownloadClientId): boolean {
   return MANAGED_MODEL_CLIENTS.includes(canonicalModelClient(client));
 }
 
+/** These clients read their connection settings only at launch. */
+const RESTART_CLIENTS: readonly string[] = ['antigravity-cli', 'minimax-code', 'openchamber'];
+export function clientRestartRequired(id: string): boolean {
+  return RESTART_CLIENTS.includes(canonicalModelClient(id as DownloadClientId));
+}
+
 /** Reviewed standalone clients with documented manual Gateway configuration. */
-const MANUAL_MODEL_CLIENTS: readonly DownloadClientId[] = ['copilot-cli', 'oh-my-pi', 'hermes-agent', 'qoder', 'zed', 'goose'];
+const MANUAL_MODEL_CLIENTS: readonly DownloadClientId[] = ['copilot-cli', 'oh-my-pi', 'hermes-agent', 'qoder', 'zed', 'goose', 'cherry-studio'];
 export function supportsModelManagement(client: DownloadClientId): boolean {
   const product = canonicalModelClient(client);
   return supportsManagedModels(product) || MANUAL_MODEL_CLIENTS.includes(product);

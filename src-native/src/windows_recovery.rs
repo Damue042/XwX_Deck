@@ -60,7 +60,7 @@ pub fn show(message: &str) {
         Ok(scratch.as_ref().unwrap().clone())
     };
     let Ok(directory) = directory else { return };
-    let mut context = tauri::generate_context!();
+    let mut context = crate::app_context();
     for window in &mut context.config_mut().app.windows {
         window.create = false;
     }
@@ -91,7 +91,9 @@ pub fn show(message: &str) {
             if payload.event() == tauri::webview::PageLoadEvent::Finished
                 && std::env::args().any(|arg| arg == "--smoke-recovery")
             {
-                let _ = window.eval(include_str!("../../tools/native/startup-recovery-smoke.js"));
+                let _ = window.eval(crate::embedded_assets::smoke_script(
+                    "startup-recovery-smoke.js",
+                ));
             }
         })
         .build(context);

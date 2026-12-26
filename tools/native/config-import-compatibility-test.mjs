@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import { mkdtemp, realpath, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, dirname, resolve } from 'node:path';
+import { join, dirname, normalize } from 'node:path';
 import { nativeTestBinary } from './test-support.mjs';
 
 const root = await mkdtemp(join(await realpath(tmpdir()), 'xwx-import-contract-'));
@@ -71,7 +71,7 @@ try {
   let preview=await rpc('previewConfigurationImport');
   check('moved CC Switch database is discovered through its actual Tauri app_paths store',preview.sources.find(s=>s.source==='cc-switch').path===join(cc,'cc-switch.db'));
   check('Claude active legacy filename and CC Switch client-directory overrides are both discovered',preview.sources.some(s=>s.path===legacy&&s.items[0].status==='new')&&preview.sources.some(s=>s.path===alternate&&s.items[0].status==='new'));
-  check('model setup and import share OpenCode JSONC and managed-client paths',preview.sources.some(s=>resolve(s.path)===resolve(open)&&!s.error)&&['pi','droid','workbuddy','qwen-code'].every(id=>preview.sources.some(s=>s.source===id&&s.found&&!s.error)));
+  check('model setup and import share OpenCode JSONC and managed-client paths',preview.sources.some(s=>normalize(s.path)===open&&!s.error)&&['pi','droid','workbuddy','qwen-code'].every(id=>preview.sources.some(s=>s.source===id&&s.found&&!s.error)));
   const mag=preview.sources.find(s=>s.source==='magpie').items;
   check('Magpie key protocol and paused spare key preserve their endpoints',mag.filter(i=>i.status==='new'&&i.name.startsWith('Magpie Relay')).length===1&&mag.filter(i=>i.status==='paused').length===1&&mag.some(i=>i.adapter==='responses')&&mag.some(i=>i.adapter==='anthropic-messages'));
   check('Magpie body overrides and its configured local proxy are explicit skips',mag.filter(i=>i.status==='unsupported').length===2);
@@ -86,10 +86,10 @@ try {
   const selected=preview.sources.flatMap(s=>s.items).filter(i=>i.status==='new').map(i=>i.fingerprint);
   const args=()=>({sources:preview.sources.map(({source,path})=>({source,path})),targetDigest:preview.targetDigest,fingerprints:selected});
   await file(droid,{customModels:[{model:'changed-model',baseUrl:'https://droid.example/v1',apiKey:'fixture-droid',provider:'generic-chat-completion-api'}]});
-  check('changes in any merged model invalidate the selected import before writing',!(await call('importConfigurations',args())).ok);
-  await file(droid,{customModels:['droid-one','droid-two'].map(model=>({id:model,model,displayName:model,baseUrl:'https://droid.example/v1',apiKey:'fixture-droid',provider:'generic-chat-completion-api'}))});
   const originalSelection=(await rpc('getProviders')).selected;
   const imported=await rpc('importConfigurations',args());
+  check('detected model configurations import even after their source is rewritten',imported.added.length>=8);
+  await file(droid,{customModels:['droid-one','droid-two'].map(model=>({id:model,model,displayName:model,baseUrl:'https://droid.example/v1',apiKey:'fixture-droid',provider:'generic-chat-completion-api'}))});
   const disk=JSON.parse(await readFile(join(root,'settings.json'),'utf8'));
   const provider=imported.providers.connections.find(p=>p.baseUrl==='https://droid.example/v1');
   check('deduplicated connections keep all Droid models rather than dropping later entries',JSON.stringify(disk.importedProviderModels[provider.id])===JSON.stringify(['droid-one','droid-two']));

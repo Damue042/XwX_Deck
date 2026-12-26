@@ -301,6 +301,16 @@ impl Pilot {
                 )
                 .map_err(err)?;
                 db.busy_timeout(Duration::from_millis(750)).map_err(err)?;
+                let has_threads: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(err)?;
+                if !has_threads {
+                    return Ok((0, None));
+                }
                 let rows = {
                     let mut statement = db
                         .prepare("SELECT id,model_provider FROM threads")

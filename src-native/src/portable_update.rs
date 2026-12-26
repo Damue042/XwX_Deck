@@ -188,7 +188,7 @@ mod windows {
         }
     }
 
-    pub fn spawn(source: &Path) -> Result<(), String> {
+    pub fn spawn(source: &Path, launch_hidden: bool) -> Result<(), String> {
         regular(source)?;
         let target = std::env::current_exe().map_err(|e| e.to_string())?;
         regular(&target)?;
@@ -210,6 +210,9 @@ mod windows {
             .arg(hash(source)?)
             .arg("--parent-pid")
             .arg(std::process::id().to_string());
+        if launch_hidden {
+            command.arg("--launch-hidden");
+        }
         let args: Vec<_> = std::env::args().collect();
         for flag in ["--pilot-root", "--data-root"] {
             if let Some(value) = args.windows(2).find(|pair| pair[0] == flag) {
@@ -223,11 +226,11 @@ mod windows {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
-    pub fn nightly_window(hour: u32, idle_ms: u64) -> bool {
-        (2..5).contains(&hour) && idle_ms >= 900_000
+    pub const AUTOMATIC_INSTALL_IDLE_MS: u64 = 900_000;
+    pub fn idle_ready(idle_ms: u64) -> bool {
+        idle_ms >= AUTOMATIC_INSTALL_IDLE_MS
     }
-    pub fn idle_for_nightly() -> bool {
-        use chrono::Timelike;
+    pub fn idle_for_automatic_install() -> bool {
         #[repr(C)]
         struct LastInput {
             size: u32,
@@ -245,11 +248,83 @@ mod windows {
             size: std::mem::size_of::<LastInput>() as u32,
             time: 0,
         };
-        let hour = chrono::Local::now().hour();
         unsafe {
             GetLastInputInfo(&mut input) != 0
-                && nightly_window(hour, u64::from(GetTickCount().wrapping_sub(input.time)))
+                && idle_ready(u64::from(GetTickCount().wrapping_sub(input.time)))
         }
+    }
+    fn relaunch_unchanged(target: &Path, args: &[String]) {
+        let mut command = Command::new(target);
+        if let Some(parent) = target.parent() {
+            command.current_dir(parent);
+        }
+        if args.iter().any(|arg| arg == "--launch-hidden") {
+            command.arg("--launch-hidden");
+        }
+        for flag in ["--pilot-root", "--data-root"] {
+            if let Some(value) = args.windows(2).find(|pair| pair[0] == flag) {
+                if let Ok(root) = fs::canonicalize(&value[1]) {
+                    if flag != "--pilot-root"
+                        || fs::read_to_string(root.join(".xwx-rust-pilot"))
+                            .ok()
+                            .as_deref()
+                            == Some("isolated-rust-pilot-v1\n")
+                    {
+                        command.arg(flag).arg(root);
+                    }
+                }
+            }
+        }
+        let _ = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn();
+    }
+    fn save_result(status: &str, error: Option<&str>) {
+        if let Ok(path) = std::env::current_exe() {
+            let mut value = serde_json::json!({ "status": status });
+            if let Some(error) = error {
+                value["error"] = serde_json::json!(error);
+            }
+            let _ = fs::write(path.with_extension("result.json"), value.to_string());
+        }
+    }
+    pub fn previous_error(root: &Path) -> Option<String> {
+        let mut files = fs::read_dir(root.join("updates"))
+            .ok()?
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                if !name.starts_with("xwx-native-update-") {
+                    return None;
+                }
+                let is_result = name.ends_with(".result.json");
+                let is_error = name.ends_with(".error.txt");
+                if !is_result && !is_error {
+                    return None;
+                }
+                let modified = entry.metadata().ok()?.modified().ok()?;
+                // Prefer structured .result.json over legacy .error.txt on identical timestamps.
+                Some((modified, is_result, entry.path()))
+            })
+            .collect::<Vec<_>>();
+        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let (_, is_result, latest) = files.last()?;
+        if *is_result {
+            let value: serde_json::Value = serde_json::from_slice(&fs::read(latest).ok()?).ok()?;
+            return (value["status"] == "error").then(|| {
+                value["error"]
+                    .as_str()
+                    .unwrap_or("便携版更新失败，原程序与数据保留")
+                    .into()
+            });
+        }
+        let text = fs::read_to_string(latest).ok()?;
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
     pub fn worker() -> Option<i32> {
         let args: Vec<_> = std::env::args().collect();
@@ -262,6 +337,9 @@ mod windows {
                 .map(|a| a[1].clone())
                 .ok_or_else(|| format!("Missing {name}"))
         };
+        let mut parent_exited = false;
+        let mut replaced_target = false;
+        let mut original_target: Option<(PathBuf, String)> = None;
         let result = (|| -> Result<(), String> {
             let source = PathBuf::from(argument("--install-update")?);
             let target = PathBuf::from(argument("--replace-executable")?);
@@ -284,34 +362,34 @@ mod windows {
             {
                 return Err("更新路径或 SHA-256 不匹配".into());
             }
-            let mut gone = false;
-            for _ in 0..120 {
-                let output = Command::new("tasklist.exe")
-                    .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-                    .creation_flags(0x08000000)
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                if !output.status.success() {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+                fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+                fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+                fn GetLastError() -> u32;
+            }
+            // SYNCHRONIZE (0x00100000) lets WaitForSingleObject wake immediately upon exit.
+            let handle = unsafe { OpenProcess(0x00100000, 0, pid) };
+            if handle.is_null() {
+                if unsafe { GetLastError() } != 87 {
                     return Err("无法确认旧程序已退出".into());
                 }
-                let alive = String::from_utf8_lossy(&output.stdout).lines().any(|l| {
-                    l.split(',')
-                        .nth(1)
-                        .is_some_and(|v| v.trim_matches('"') == pid.to_string())
-                });
-                if !alive {
-                    gone = true;
-                    break;
+            } else {
+                let waited = unsafe { WaitForSingleObject(handle, 60_000) };
+                unsafe {
+                    CloseHandle(handle);
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                if waited != 0 {
+                    return Err("旧程序仍运行，未替换".into());
+                }
             }
-            if !gone {
-                return Err("旧程序仍运行，未替换".into());
-            }
+            parent_exited = true;
+            let target_hash = hash(&target)?;
+            original_target = Some((target.clone(), target_hash.clone()));
             if hash(&source)? != expected {
                 return Err("安装包已被修改".into());
             }
-            let target_hash = hash(&target)?;
             let backup = target.with_extension(format!("exe.previous-{}", &target_hash[..16]));
             if backup.exists() {
                 if fs::symlink_metadata(&backup)
@@ -344,8 +422,12 @@ mod windows {
                 fs::rename(&backup, &target).map_err(|e| e.to_string())?;
                 return Err(e);
             }
+            replaced_target = true;
             let mut command = Command::new(&target);
             command.current_dir(target.parent().unwrap());
+            if args.iter().any(|arg| arg == "--launch-hidden") {
+                command.arg("--launch-hidden");
+            }
             for flag in ["--pilot-root", "--data-root"] {
                 if let Some(value) = args.windows(2).find(|pair| pair[0] == flag) {
                     let root = fs::canonicalize(&value[1]).map_err(|e| e.to_string())?;
@@ -366,15 +448,64 @@ mod windows {
         })();
         if let Err(error) = result {
             if let Ok(path) = std::env::current_exe() {
-                let _ = fs::write(path.with_extension("error.txt"), error);
+                let _ = fs::write(path.with_extension("error.txt"), &error);
+            }
+            save_result("error", Some(&error));
+            // Only reopen the original executable when the parent already exited
+            // and replacement never committed (exact pre-swap bytes still on disk).
+            if parent_exited && !replaced_target {
+                if let Some((target, expected_old)) = original_target {
+                    if regular(&target).is_ok()
+                        && hash(&target).as_deref() == Ok(expected_old.as_str())
+                    {
+                        relaunch_unchanged(&target, &args);
+                    }
+                }
             }
             Some(1)
         } else {
+            save_result("ok", None);
             Some(0)
         }
     }
 }
 #[cfg(target_os = "windows")]
 pub use windows::{
-    acknowledge_startup, idle_for_nightly, launch_and_confirm, nightly_window, spawn, worker,
+    acknowledge_startup, idle_for_automatic_install, idle_ready, launch_and_confirm,
+    previous_error, spawn, worker,
 };
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::windows::{idle_ready, previous_error, AUTOMATIC_INSTALL_IDLE_MS};
+
+    #[test]
+    fn unattended_update_requires_fifteen_idle_minutes_without_clock_window() {
+        assert!(!idle_ready(0));
+        assert!(!idle_ready(AUTOMATIC_INSTALL_IDLE_MS - 1));
+        assert!(idle_ready(AUTOMATIC_INSTALL_IDLE_MS));
+        assert!(idle_ready(AUTOMATIC_INSTALL_IDLE_MS + 60_000));
+    }
+
+    #[test]
+    fn successful_portable_result_clears_older_error_artifact() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("xwx-portable-err-{}-{nonce}", std::process::id()));
+        let updates = root.join("updates");
+        std::fs::create_dir_all(&updates).unwrap();
+        std::fs::write(updates.join("xwx-native-update-1.error.txt"), "旧失败原因").unwrap();
+        assert_eq!(previous_error(&root).as_deref(), Some("旧失败原因"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            updates.join("xwx-native-update-2.result.json"),
+            r#"{"status":"ok"}"#,
+        )
+        .unwrap();
+        assert_eq!(previous_error(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -73,6 +73,10 @@ impl CopilotAccounts {
         }
         let response = request.send().await.map_err(|_| "读取 Copilot 额度失败")?;
         if !response.status().is_success() {
+            if response.status().as_u16() == 401 {
+                self.mark_needs_login(id).await;
+                return Err("Copilot 账号登录已失效，请重新登录".into());
+            }
             return Err(format!(
                 "读取 Copilot 额度失败（HTTP {}）",
                 response.status().as_u16()
@@ -82,6 +86,18 @@ impl CopilotAccounts {
             .json()
             .await
             .map_err(|_| "Copilot 额度格式无法识别".into())
+    }
+    async fn mark_needs_login(&self, id: &str) {
+        let mut accounts = self.accounts.lock().await;
+        let mut next = accounts.clone();
+        if let Some(account) = next.iter_mut().find(|a| a.id == id) {
+            if !account.needs_login {
+                account.needs_login = true;
+                if self.save(&next).is_ok() {
+                    *accounts = next;
+                }
+            }
+        }
     }
     pub fn open(root: &Path, test: bool, base: &str) -> Result<Self> {
         let path = root.join("copilot-accounts.json");
@@ -170,7 +186,7 @@ impl CopilotAccounts {
             .header("copilot-integration-id", "vscode-chat")
             .header("user-agent", "GitHubCopilotChat/0.68.0")
     }
-    async fn session(&self, github: &str) -> Result<Value> {
+    async fn session(&self, github: &str) -> std::result::Result<Value, (u16, String)> {
         let response = self
             .headers_request(
                 self.client
@@ -180,8 +196,9 @@ impl CopilotAccounts {
             .header("accept", "application/json")
             .send()
             .await
-            .map_err(|_| "Copilot 套餐授权服务连接失败")?;
-        self.json(response).await
+            .map_err(|_| (0, "Copilot 套餐授权服务连接失败".to_string()))?;
+        let status = response.status().as_u16();
+        self.json(response).await.map_err(|error| (status, error))
     }
     fn endpoint(&self, session: &Value) -> Result<String> {
         let raw = session["endpoints"]["api"].as_str().unwrap_or(&self.api);
@@ -290,7 +307,7 @@ impl CopilotAccounts {
     let user=engine.json(engine.client.get(format!("{}/user",engine.github)).bearer_auth(&github).header("user-agent","XwX Deck").send().await.map_err(|_|"GitHub 账号身份读取失败")?).await?;
     let subject=user["id"].to_string();let login=text(&user,"login");if subject=="null"||login.is_empty(){return Err("GitHub 没有返回账号身份".into());}
  if old.as_ref().is_some_and(|a|a.subject!=subject){return Err("登录的账号与原账号不一致，原登录已保留".into());}
-    let session=engine.session(&github).await?;let access=text(&session,"token");if access.is_empty(){return Err("此 GitHub 账号没有可用的 Copilot 套餐授权".into());}
+    let session=engine.session(&github).await.map_err(|(_,e)|e)?;let access=text(&session,"token");if access.is_empty(){return Err("此 GitHub 账号没有可用的 Copilot 套餐授权".into());}
     return Ok(Account{id:old.as_ref().map(|a|a.id.clone()).unwrap_or(format!("copilot-{}",random_id()?)),label:old.as_ref().map(|a|a.label.clone()).unwrap_or(format!("Copilot-{login}")),subject,login:login.into(),github,access:access.into(),expires:session["expires_at"].as_u64().unwrap_or(now()+1200),api:engine.endpoint(&session)?,needs_login:false});
    }}.await;
             let mut accounts = engine.accounts.lock().await;
@@ -302,8 +319,14 @@ impl CopilotAccounts {
                 return;
             };
             match outcome {
-                Ok(account) => {
+                Ok(mut account) => {
                     let mut next = accounts.clone();
+                    if old.is_none() {
+                        if let Some(existing) = next.iter().find(|a| a.subject == account.subject) {
+                            account.id = existing.id.clone();
+                            account.label = existing.label.clone();
+                        }
+                    }
                     next.retain(|a| a.id != account.id);
                     next.push(account.clone());
                     match engine.save(&next) {
@@ -337,7 +360,19 @@ impl CopilotAccounts {
             return Err("Copilot 账号需要重新登录".into());
         }
         if account.expires <= now() + 120 {
-            let session = self.session(&account.github).await?;
+            let session = match self.session(&account.github).await {
+                Ok(session) => session,
+                Err((status, error)) => {
+                    if status == 401 {
+                        let mut next = accounts.clone();
+                        next[index].needs_login = true;
+                        let _ = self.save(&next);
+                        *accounts = next;
+                        return Err("Copilot 账号登录已失效，请重新登录".into());
+                    }
+                    return Err(error);
+                }
+            };
             account.access = text(&session, "token").into();
             if account.access.is_empty() {
                 return Err("Copilot 没有返回套餐授权".into());

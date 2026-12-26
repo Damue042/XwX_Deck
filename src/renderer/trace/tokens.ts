@@ -2,7 +2,7 @@ export const WEBVIEW_TOKEN_CSS = `:root {
   --paper: #FCFCFB;
   --ink: #17181A;
   --graphite: #5A5C5F;
-  --quiet: #8B8D90;
+  --quiet: #6E7074;
   --faint: #C3C4C6;
   --hairline: #E6E6E4;
   --hairline-faint: #F0F0EE;
@@ -15,25 +15,32 @@ export const WEBVIEW_TOKEN_CSS = `:root {
   --pressed: #EBEBE8;
   --focus-ring: rgba(58,81,105,.18);
   --control-border: #D8D8D5;
-  --control-height: 36px;
-  --radius: 9px;
-  --radius-sm: 5px;
+  --control-height: 32px;
+  --radius: 10px;
+  --radius-sm: 6px;
   --radius-lg: 12px;
-  --shadow-soft: 0 1px 2px rgba(40,47,54,.05), 0 6px 18px rgba(40,47,54,.045);
-  --shadow-raise: 0 1px 2px rgba(40,47,54,.06), 0 12px 30px rgba(40,47,54,.09);
-  --shadow-key: 0 1px 2px rgba(23,24,26,.10), 0 14px 34px rgba(23,24,26,.14);
-  --sans: "Urbanist","Noto Sans SC",system-ui,sans-serif;
-  --mono: "Cascadia Mono","SFMono-Regular",Consolas,"Microsoft YaHei UI",monospace;
-  --ease: cubic-bezier(.22,1,.36,1);
+  --shadow-rgb: 40 38 34;
+  --shadow-control: 0 1px 1px rgb(var(--shadow-rgb) / .04), 0 2px 5px -1px rgb(var(--shadow-rgb) / .055);
+  --shadow-soft: 0 1px 2px rgb(var(--shadow-rgb) / .04), 0 4px 10px -2px rgb(var(--shadow-rgb) / .045), 0 12px 24px -6px rgb(var(--shadow-rgb) / .06);
+  --shadow-raise: 0 1px 2px rgb(var(--shadow-rgb) / .05), 0 6px 16px -3px rgb(var(--shadow-rgb) / .065), 0 16px 34px -8px rgb(var(--shadow-rgb) / .085);
+  --shadow-key: 0 1px 2px rgb(var(--shadow-rgb) / .06), 0 10px 24px -5px rgb(var(--shadow-rgb) / .09), 0 26px 56px -14px rgb(var(--shadow-rgb) / .13);
+  --tab-active-shadow: 0 0 0 1px rgb(var(--shadow-rgb) / .045), 0 1px 2px rgb(var(--shadow-rgb) / .06), 0 2px 5px -1px rgb(var(--shadow-rgb) / .05);
+  --sans: "Katagami Round","Noto Sans SC",system-ui,sans-serif;
+  --mono: "Paper Mono","Cascadia Mono","SFMono-Regular",Consolas,"Microsoft YaHei UI",monospace;
+  --ease: cubic-bezier(.32, .72, 0, 1);
+  --dur-micro: 120ms;
+  --dur-state: 180ms;
+  --dur-panel: 220ms;
+  --dur-reduced: 150ms;
   --z-menu: 30;
   --z-toast: 40;
-  --accent-green: #5A7D5C;
+  --accent-green: #4D704F;
   --accent-green-soft: #E9F0E8;
-  --accent-cyan: #3F7D86;
+  --accent-cyan: #356D76;
   --accent-cyan-soft: #E7F1F1;
-  --accent-amber: #94762F;
+  --accent-amber: #83651E;
   --accent-amber-soft: #F2ECDA;
-  --accent-red: #A8564C;
+  --accent-red: #A65349;
   --accent-red-soft: #F2E3E0;
   --accent-violet: #7A5EA8;
   --accent-violet-soft: #EFE9F5;
@@ -46,6 +53,7 @@ export const WEBVIEW_NIGHT_TOKEN_CSS = `html[data-theme="night"] {
   --quiet: #96989B;
   --faint: #4A4C50;
   --hairline: #2A2C2F;
+  --hairline-faint: #222427;
   --slate: #8FA9C4;
   --slate-soft: rgba(143,169,196,.14);
   --danger: #E0685C;
@@ -55,9 +63,11 @@ export const WEBVIEW_NIGHT_TOKEN_CSS = `html[data-theme="night"] {
   --pressed: #2A2D30;
   --focus-ring: rgba(143,169,196,.28);
   --control-border: #34373B;
-  --shadow-soft: 0 1px 2px rgba(0,0,0,.28), 0 6px 18px rgba(0,0,0,.32);
-  --shadow-raise: 0 1px 2px rgba(0,0,0,.32), 0 12px 30px rgba(0,0,0,.44);
-  --shadow-key: 0 1px 2px rgba(0,0,0,.4), 0 14px 34px rgba(0,0,0,.5);
+  --shadow-rgb: 0 0 0;
+  --shadow-control: 0 1px 2px rgb(0 0 0 / .28), 0 2px 6px -1px rgb(0 0 0 / .22), inset 0 1px 0 rgb(255 255 255 / .05);
+  --shadow-soft: 0 1px 2px rgb(0 0 0 / .24), 0 4px 12px -2px rgb(0 0 0 / .26), 0 12px 24px -6px rgb(0 0 0 / .30), inset 0 1px 0 rgb(255 255 255 / .05);
+  --shadow-raise: 0 1px 2px rgb(0 0 0 / .30), 0 8px 18px -3px rgb(0 0 0 / .34), 0 18px 36px -8px rgb(0 0 0 / .38), inset 0 1px 0 rgb(255 255 255 / .06);
+  --shadow-key: 0 1px 3px rgb(0 0 0 / .36), 0 12px 28px -5px rgb(0 0 0 / .40), 0 28px 60px -14px rgb(0 0 0 / .48), inset 0 1px 0 rgb(255 255 255 / .07);
   --accent-green: #7FA981;
   --accent-green-soft: #223026;
   --accent-cyan: #6FAAB2;
@@ -70,7 +80,7 @@ export const WEBVIEW_NIGHT_TOKEN_CSS = `html[data-theme="night"] {
   --accent-violet-soft: #2A2336;
   --fade-edge: rgba(19,20,22,.74);
   --tab-active: #2A2D30;
-  --tab-active-shadow: 0 1px 3px rgba(0,0,0,.42), 0 0 0 1px rgba(255,255,255,.08), inset 0 1px rgba(255,255,255,.025);
+  --tab-active-shadow: 0 1px 2px rgb(0 0 0 / .36), 0 2px 6px -1px rgb(0 0 0 / .24), 0 0 0 1px rgb(255 255 255 / .075), inset 0 1px 0 rgb(255 255 255 / .045);
   /* Switch: keep the thumb bright in both states (matching day's white thumb)
      so its size reads consistently; the track color signals on/off. */
   --switch-track: #3A3D42;
@@ -83,11 +93,15 @@ export const VIEWER_TOKEN_ALIASES = `:root {
   --bg: var(--paper); --panel: var(--surface); --soft: var(--sunk); --line: var(--hairline); --line2: var(--hairline);
   --line-faint: var(--hairline-faint);
   --rail-bg: var(--sunk); --rail-hover: var(--hover); --rail-line: var(--hairline); --rail-line2: var(--hairline);
-  --focus-line: var(--slate-soft); --spine-mark: var(--quiet); --spine-line: var(--faint);
+  --focus-line: var(--slate-soft); --spine-mark: var(--quiet); --spine-line: var(--hairline);
+  --faint: #727478;
   --text: var(--ink); --muted: var(--graphite); --blue: var(--slate); --blue-bg: var(--slate-soft);
   --green: var(--accent-green); --green-bg: var(--accent-green-soft);
   --cyan: var(--accent-cyan); --cyan-bg: var(--accent-cyan-soft);
   --amber: var(--accent-amber); --amber-bg: var(--accent-amber-soft);
   --red: var(--accent-red); --red-bg: var(--accent-red-soft);
   --violet: var(--accent-violet); --violet-bg: var(--accent-violet-soft);
+}
+html[data-theme="night"] {
+  --faint: #8D9096;
 }`;

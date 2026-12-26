@@ -1,13 +1,13 @@
 import { Button } from '@/components/ui/button';
 import { RefreshButton } from '@/components/ui/refresh-button';
 import { DialogCloseButton } from '@/components/ui/dialog-close-button';
-import { SearchInput } from '@/components/ui/search-input';
 import { t, useLanguage } from '@/lib/i18n';
 import * as React from 'react';
 import { Dialog } from '@base-ui/react/dialog';
-import { Menu } from '@base-ui/react/menu';
-import { ArrowLeft, Ellipsis, FileUp, Plug, Plus, SlidersHorizontal } from 'lucide-react';
+import { ArrowLeft, FileUp, Plug, Plus, SlidersHorizontal } from 'lucide-react';
 import { useBridge } from '@/bridge/store';
+import { animateFlipRect, animateSurfaceEnter, captureRect, prefersReducedMotion, useSlidingIndicator, useStableOrder, type RectSnapshot } from '@/lib/motion';
+import { useScrollFade } from '@/lib/usePageScroll';
 import { groupSubscriptionConnections, subscriptionPlatformForAccount, subscriptionServiceIcon, subscriptionServiceNames } from '@/lib/subscriptionServices';
 import { showErrorToast, showToast } from '@/lib/toast';
 import { OFFICIAL_PROVIDERS, LISTED_OFFICIAL_PROVIDERS, officialProviderForUrl, type OfficialProviderId } from '../../../shared/officialProviders';
@@ -26,8 +26,9 @@ type Service = OfficialProviderId | 'custom';
 const TABS = ['services', 'accounts', 'saved', 'clients'] as const;
 export type ConfigurationTab = typeof TABS[number];
 
-export function AddConfigurationDialog({ open, busy: providerBusy, selected, onOpenChange, onSelect, onBack, editor, finalFocus, initialTab = 'services', initialSubscriptionPlatform = null, clientsOnly = false, manageClients = false, onOpenClient, savedConnections: knownConnections, selectedConnectionId, onEditConnection, managementOpen = false, onStartAdding, activeTab, onTabChange, directImport = false, onImported, editorNavigation, draftName, connectionNames = {}, subscriptionEditor }: {
+export function AddConfigurationDialog({ open, busy: providerBusy, selected, onOpenChange, onSelect, onBack, editor, editorActions, finalFocus, initialTab = 'services', initialSubscriptionPlatform = null, clientsOnly = false, manageClients = false, onOpenClient, savedConnections: knownConnections, selectedConnectionId, onEditConnection, managementOpen = false, onStartAdding, activeTab, onTabChange, directImport = false, onImported, editorNavigation, draftName, connectionNames = {}, subscriptionEditor }: {
   subscriptionEditor?: React.ReactNode;
+  editorActions?: React.ReactNode;
   managementOpen?: boolean;
   onStartAdding?: () => void;
   activeTab?: ConfigurationTab;
@@ -44,7 +45,7 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
   manageClients?: boolean;
   onOpenClient?: (client: DownloadClientId) => void;
   initialTab?: ConfigurationTab;
-  initialSubscriptionPlatform?: 'chatgpt' | 'grok' | 'copilot' | 'claude' | 'cursor' | null;
+  initialSubscriptionPlatform?: import('../../../shared/subscriptionAccounts').SubscriptionPlatform | null;
   open: boolean;
   busy: boolean;
   selected: Service | null;
@@ -62,9 +63,19 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
   const dialogActions = React.useRef<Dialog.Root.Actions | null>(null);
   const previouslyOpen = React.useRef(open);
   React.useEffect(() => {
-    // Release the modal on close even when WebKit delays animation callbacks.
-    if (previouslyOpen.current && !open) dialogActions.current?.unmount();
+    // Keep a short fallback unmount so inactive WebKit windows still release the
+    // modal if transitionend never fires, while letting normal closes fade out.
+    if (previouslyOpen.current && !open) {
+      if (prefersReducedMotion()) {
+        dialogActions.current?.unmount();
+      } else {
+        const timer = window.setTimeout(() => dialogActions.current?.unmount(), 240);
+        previouslyOpen.current = open;
+        return () => window.clearTimeout(timer);
+      }
+    }
     previouslyOpen.current = open;
+    return undefined;
   }, [open]);
   const { api, modelClients, patch } = useBridge();
   const [enhancementsOpen, setEnhancementsOpen] = React.useState(true);
@@ -80,9 +91,12 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
   const importing = (importOpen || directImport) && (tab === 'services' || tab === 'saved') && !clientsOnly;
   const setTab = (next: ConfigurationTab) => { if (onTabChange) onTabChange(next); else setCatalogTab(next); };
   const [client, setClient] = React.useState<DownloadClientId | null>(null);
-  const [clientQuery, setClientQuery] = React.useState('');
   const [manualLocations, setManualLocations] = React.useState<Partial<Record<DownloadClientId, string | null>>>({});
-  const installation = useClientInstallations(open && (clientsOnly || tab === 'clients' || importing));
+  const installation = useClientInstallations(open);
+  React.useEffect(() => {
+    if (!open || !api.getProviders) return;
+    void api.getProviders().then(providers => patch({ providers })).catch(() => undefined);
+  }, [open, api, patch]);
   const managedClients = normalizeModelClients(modelClients);
   const clientAdded = client !== null && managedClients.includes(canonicalModelClient(client));
   const manualLocation = client ? manualLocations[client] : undefined;
@@ -92,10 +106,63 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
   const clientInstalled = !!manualLocation || installation.snapshot?.clients.some(item => item.id === (client && (canonicalModelClient(client))) && item.installed) === true;
   const wasOpen = React.useRef(false);
   const initialTabButton = React.useRef<HTMLButtonElement | null>(null);
+  const tabsRef = React.useRef<HTMLDivElement | null>(null);
+  const tabPillRef = React.useRef<HTMLSpanElement | null>(null);
   const serviceList = React.useRef<HTMLDivElement | null>(null);
   const detailPane = React.useRef<HTMLDivElement | null>(null);
+  const clientDetailPane = React.useRef<HTMLDivElement | null>(null);
+  const clientDetailBody = React.useRef<HTMLDivElement | null>(null);
+  const serviceFlipRects = React.useRef<Map<string, RectSnapshot>>(new Map());
+  const clientFlipRects = React.useRef<Map<string, RectSnapshot>>(new Map());
+  const lastServiceRef = React.useRef<Service | null>(null);
+  const lastClientRef = React.useRef<DownloadClientId | null>(null);
   const returnScroll = React.useRef({ list: 0, detail: 0 });
   const wasManaging = React.useRef(false);
+
+  useSlidingIndicator(tabsRef, tabPillRef, 'button[aria-selected="true"]', tab, {
+    axis: 'x',
+    deps: [open, clientsOnly, importing],
+  });
+
+  const snapshotChoices = (container: HTMLElement | null, attr: string): Map<string, RectSnapshot> => {
+    const map = new Map<string, RectSnapshot>();
+    if (!container) return map;
+    for (const node of container.querySelectorAll<HTMLElement>(`[${attr}]`)) {
+      const key = node.getAttribute(attr);
+      const r = key ? captureRect(node) : null;
+      if (key && r) map.set(key, r);
+    }
+    return map;
+  };
+  const animateChoicesFlip = (container: HTMLElement | null, attr: string, before: Map<string, RectSnapshot>, activeKey: string | null) => {
+    if (!container || before.size === 0) return;
+    for (const node of container.querySelectorAll<HTMLElement>(`[${attr}]`)) {
+      const key = node.getAttribute(attr);
+      const from = key ? before.get(key) : undefined;
+      if (from) animateFlipRect(node, from, { duration: 220, elevateZ: key === activeKey ? '2' : undefined });
+    }
+    before.clear();
+  };
+
+  const selectService = (id: Service) => {
+    serviceFlipRects.current = snapshotChoices(serviceList.current, 'data-service');
+    lastServiceRef.current = id;
+    setEnhancementsOpen(false);
+    onSelect(id);
+  };
+  const backToServices = () => {
+    serviceFlipRects.current = snapshotChoices(serviceList.current, 'data-service');
+    onBack();
+  };
+  const selectClient = (id: DownloadClientId) => {
+    clientFlipRects.current = snapshotChoices(clientList.current, 'data-client-download');
+    lastClientRef.current = id;
+    setClient(id);
+  };
+  const backToClients = () => {
+    clientFlipRects.current = snapshotChoices(clientList.current, 'data-client-download');
+    setClient(null);
+  };
   const startAdding = () => {
     setEnhancementsOpen(false);
     returnScroll.current = { list: serviceList.current?.scrollTop ?? 0, detail: detailPane.current?.scrollTop ?? 0 };
@@ -123,38 +190,78 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
     if (open && client !== null) clientList.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: 'nearest' });
   }, [open, client]);
   React.useEffect(() => {
-    if (open && !wasOpen.current) { setCatalogTab(initialTab); setClient(null); setClientQuery(''); setManualLocations({}); setImportOpen(false); setEnhancementsOpen(initialTab === 'saved' && !selectedConnectionId && selected === null); }
+    if (open && !wasOpen.current) { setCatalogTab(initialTab); setClient(null); setManualLocations({}); setImportOpen(false); setEnhancementsOpen(initialTab === 'saved' && !selectedConnectionId && selected === null); }
     wasOpen.current = open;
   }, [open, initialTab, selectedConnectionId, selected]);
   const preset = OFFICIAL_PROVIDERS.find(item => item.id === selected);
   const saved = savedConnections.find(item => item.id === selectedConnectionId);
   const maintenance = managementOpen && tab === 'saved';
+  useScrollFade(serviceList, { axis: 'y', deps: [open, tab, selected, maintenance, savedConnections.length] });
+  useScrollFade(clientList, { axis: 'y', deps: [open, tab, client, managedClients.length, installation.snapshot] });
+  useScrollFade(clientDetailBody, { axis: 'y', deps: [open, tab, client, installation.error] });
   const savedList = maintenance ? groupSubscriptionConnections(savedConnections, selectedConnectionId) : [];
   const savedChoices = savedList.map(item => <button key={item.id} type="button" className="configuration-choice" data-saved-provider={item.id} aria-pressed={!enhancementsOpen && selectedConnectionId === item.id} disabled={busy} onClick={() => { setEnhancementsOpen(false); onEditConnection?.(item); }}><ProviderIcon kind={item.subscriptionAccountId ? subscriptionServiceIcon(item.subscriptionAccountId) : providerIconKind(item.baseUrl)} /><span>{item.subscriptionAccountId ? t(subscriptionServiceNames[subscriptionPlatformForAccount(item.subscriptionAccountId)]) : connectionNames[item.id]?.trim() || item.displayName}</span></button>);
+  const prevServiceSplit = React.useRef(false);
+  React.useLayoutEffect(() => {
+    const isSplit = selected !== null && !maintenance;
+    if (serviceFlipRects.current.size > 0) {
+      animateChoicesFlip(serviceList.current, 'data-service', serviceFlipRects.current, selected);
+      if (!isSplit && prevServiceSplit.current && lastServiceRef.current) {
+        serviceList.current?.querySelector<HTMLButtonElement>(`[data-service="${lastServiceRef.current}"]`)?.focus();
+      }
+    }
+    if (isSplit && detailPane.current) {
+      animateSurfaceEnter(detailPane.current, { x: prevServiceSplit.current ? 6 : 10, delay: prevServiceSplit.current ? 0 : 55, duration: 180 });
+    }
+    prevServiceSplit.current = isSplit;
+  }, [selected, maintenance]);
+
+  const prevClientSplit = React.useRef(false);
+  React.useLayoutEffect(() => {
+    const isSplit = client !== null;
+    if (clientFlipRects.current.size > 0) {
+      animateChoicesFlip(clientList.current, 'data-client-download', clientFlipRects.current, client);
+      if (!isSplit && prevClientSplit.current && lastClientRef.current) {
+        clientList.current?.querySelector<HTMLButtonElement>(`[data-client-download="${lastClientRef.current}"]`)?.focus();
+      }
+    }
+    if (isSplit && clientDetailPane.current) {
+      animateSurfaceEnter(clientDetailPane.current, { x: prevClientSplit.current ? 6 : 10, delay: prevClientSplit.current ? 0 : 55, duration: 180 });
+    }
+    prevClientSplit.current = isSplit;
+  }, [client]);
+
+  const serviceOrder = useStableOrder(
+    LISTED_OFFICIAL_PROVIDERS.map(item => item.id),
+    id => Number(!configuredServices.has(id)),
+    open && !clientsOnly && !importing && tab === 'services',
+  );
+  const orderedOfficialProviders = serviceOrder.map(id => LISTED_OFFICIAL_PROVIDERS.find(item => item.id === id)!);
   const services = <>
-    {LISTED_OFFICIAL_PROVIDERS.map(item => <button key={item.id} type="button" className="configuration-choice" data-service={item.id} data-unconfigured={knownConnections !== undefined && !configuredServices.has(item.id) || undefined} aria-pressed={selected === item.id} disabled={busy} onClick={() => { setEnhancementsOpen(false); onSelect(item.id); }}>
+    {orderedOfficialProviders.map(item => <button key={item.id} type="button" className="configuration-choice" data-service={item.id} data-unconfigured={knownConnections !== undefined && !configuredServices.has(item.id) || undefined} aria-pressed={selected === item.id} disabled={busy} onClick={() => selectService(item.id)}>
       <ProviderIcon kind={item.id} /><span>{t(item.label)}</span>
     </button>)}
-    <button type="button" className="configuration-choice" data-service="custom" aria-pressed={selected === 'custom'} disabled={busy} onClick={() => { setEnhancementsOpen(false); onSelect('custom'); }}><Plug className="provider-brand-icon" aria-hidden="true" /><span>{t("自定义")}</span></button>
+    <button type="button" className="configuration-choice" data-service="custom" aria-pressed={selected === 'custom'} disabled={busy} onClick={() => selectService('custom')}><Plug className="provider-brand-icon" aria-hidden="true" /><span>{t("自定义")}</span></button>
     {api.previewConfigurationImport && <button ref={importEntry} type="button" className="configuration-choice configuration-import-entry" disabled={busy} onClick={() => setImportOpen(true)}><FileUp className="provider-brand-icon" aria-hidden="true" /><span>{t('导入配置')}</span></button>}
   </>;
   const clientInfo = CLIENT_DOWNLOADS.find(item => item.id === client);
   const canManage = (id: DownloadClientId) => supportsModelManagement(id) && (!!manualLocations[id] || installation.snapshot?.clients.find(row => row.id === id)?.modelManagement !== false);
   const manageable = (id: DownloadClientId) => canManage(id) || managedClients.includes(canonicalModelClient(id));
-  const normalizedClientQuery = clientQuery.trim().toLowerCase();
-  const catalogClients = CLIENT_DOWNLOADS
-    .filter(item => !['codex-cli', 'claude-code', 'cursor-cli'].includes(item.id))
-    .filter(item => {
-      if (!normalizedClientQuery) return true;
-      const downloadName = 'downloadLabel' in item ? item.downloadLabel : '';
-      return clientCatalogLabel(item).toLowerCase().includes(normalizedClientQuery)
-        || downloadName.toLowerCase().includes(normalizedClientQuery)
-        || item.id.toLowerCase().includes(normalizedClientQuery);
-    })
-    .sort((a, b) => Number(!managedClients.includes(canonicalModelClient(a.id))) - Number(!managedClients.includes(canonicalModelClient(b.id))));
-  const clients = catalogClients.map(item => {
+  const clientRank = (id: DownloadClientId): number => {
+    const canonical = canonicalModelClient(id);
+    if (managedClients.includes(canonical)) return 0;
+    if (manualLocations[id] || installation.snapshot?.clients.some(row => row.id === canonical && row.installed)) return 1;
+    return 2;
+  };
+  const clientOrder = useStableOrder(
+    CLIENT_DOWNLOADS.filter(item => !['codex-cli', 'claude-code', 'cursor-cli'].includes(item.id)).map(item => item.id),
+    clientRank,
+    open && (clientsOnly || tab === 'clients'),
+  );
+  const clients = clientOrder.map(id => {
+    const item = CLIENT_DOWNLOADS.find(client => client.id === id)!;
     const managed = managedClients.includes(canonicalModelClient(item.id));
-    return <ClientChoice key={item.id} client={item} configured={managed} selected={client === item.id} data-client-download={item.id} disabled={addingClient} onClick={() => setClient(item.id)} />;
+    return <ClientChoice key={item.id} client={item} configured={managed} selected={client === item.id} data-client-download={item.id} disabled={addingClient} onClick={() => selectClient(item.id)} />;
   });
   const detail = tab === 'services' || tab === 'saved' ? selected !== null || maintenance : client !== null;
   async function changeClient(remove: boolean) {
@@ -200,17 +307,18 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
         <header className={`configuration-header${clientsOnly || importing ? '' : ' configuration-header-tabs'}`}>
           <Dialog.Title className={clientsOnly || importing ? undefined : 'sr-only'}>{importing ? t('导入配置') : maintenance ? t('我的配置') : clientsOnly ? manageClients ? t('管理客户端') : t('添加客户端') : t('添加配置')}</Dialog.Title>
           <Dialog.Description className="sr-only">{importing ? t('选择要导入的配置') : clientsOnly ? t('选择客户端、打开官方下载页面或管理模型页的客户端标签。移除保留模型配置。') : t('添加 API 服务、订阅账号或下载客户端。')}</Dialog.Description>
-          {!clientsOnly && !importing && <div className="configuration-tabs" role="tablist" aria-label={t("添加配置类型")} onKeyDown={event => {
+          {!clientsOnly && !importing && <div ref={tabsRef} className="configuration-tabs" role="tablist" aria-label={t("添加配置类型")} onKeyDown={event => {
             if (busy || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault();
             const next = event.key === 'Home' ? TABS[0] : event.key === 'End' ? TABS[TABS.length - 1] : TABS[(TABS.indexOf(tab) + (event.key === 'ArrowRight' ? 1 : TABS.length - 1)) % TABS.length];
             setTab(next);
             document.getElementById(`configuration-${next}-tab`)?.focus();
           }}>
-            <button ref={tab === 'services' ? initialTabButton : undefined} type="button" role="tab" tabIndex={tab === 'services' ? 0 : -1} id="configuration-services-tab" aria-controls="configuration-services" aria-selected={tab === 'services'} onClick={() => setTab('services')} disabled={busy}>{t("API 服务")}</button>
-            <button ref={tab === 'accounts' ? initialTabButton : undefined} type="button" role="tab" tabIndex={tab === 'accounts' ? 0 : -1} id="configuration-accounts-tab" aria-controls="configuration-accounts" aria-selected={tab === 'accounts'} onClick={() => setTab('accounts')} disabled={busy}>{t("订阅账号")}</button>
-            <button ref={tab === 'saved' ? initialTabButton : undefined} type="button" role="tab" tabIndex={tab === 'saved' ? 0 : -1} id="configuration-saved-tab" aria-controls="configuration-saved" aria-selected={tab === 'saved'} onClick={() => setTab('saved')} disabled={busy}>{t('我的配置')}</button>
-            <button ref={tab === 'clients' ? initialTabButton : undefined} type="button" role="tab" tabIndex={tab === 'clients' ? 0 : -1} id="configuration-clients-tab" aria-controls="configuration-clients" aria-selected={tab === 'clients'} onClick={() => setTab('clients')} disabled={busy}>{t("客户端管理")}</button>
+            <span ref={tabPillRef} className="sliding-pill" aria-hidden="true" />
+            <button ref={tab === 'services' ? initialTabButton : undefined} type="button" role="tab" tabIndex={tab === 'services' ? 0 : -1} id="configuration-services-tab" data-label={t("API 服务")} aria-controls="configuration-services" aria-selected={tab === 'services'} onClick={() => setTab('services')} disabled={busy}>{t("API 服务")}</button>
+            <button ref={tab === 'accounts' ? initialTabButton : undefined} type="button" role="tab" tabIndex={tab === 'accounts' ? 0 : -1} id="configuration-accounts-tab" data-label={t("订阅账号")} aria-controls="configuration-accounts" aria-selected={tab === 'accounts'} onClick={() => setTab('accounts')} disabled={busy}>{t("订阅账号")}</button>
+            <button ref={tab === 'saved' ? initialTabButton : undefined} type="button" role="tab" tabIndex={tab === 'saved' ? 0 : -1} id="configuration-saved-tab" data-label={t('我的配置')} aria-controls="configuration-saved" aria-selected={tab === 'saved'} onClick={() => setTab('saved')} disabled={busy}>{t('我的配置')}</button>
+            <button ref={tab === 'clients' ? initialTabButton : undefined} type="button" role="tab" tabIndex={tab === 'clients' ? 0 : -1} id="configuration-clients-tab" data-label={t("客户端管理")} aria-controls="configuration-clients" aria-selected={tab === 'clients'} onClick={() => setTab('clients')} disabled={busy}>{t("客户端管理")}</button>
           </div>}
           <div className="configuration-header-actions">
             {manageClients && (clientsOnly || tab === 'clients') && <RefreshButton busy={installation.checking} label={installation.checking ? t('正在检测客户端') : t('重新检测')} size={16} disabled={addingClient} onClick={() => void refreshClients()} />}
@@ -221,7 +329,7 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
         <div id={tab === 'saved' ? 'configuration-saved' : 'configuration-services'} role={importing ? undefined : "tabpanel"} aria-labelledby={importing ? undefined : tab === 'saved' ? "configuration-saved-tab" : "configuration-services-tab"} hidden={clientsOnly || (tab !== 'services' && tab !== 'saved')} >
           {importing ? <ImportConfigurations visible={open} clientDetection={installation} onBack={closeImport} onBusyChange={setImportBusy} onImported={result => { closeImport(); onImported?.(result.providers, result.added); }} /> : <div className={`configuration-content${detail && (tab === 'services' || tab === 'saved') ? ' has-detail' : ''}${maintenance ? ' configuration-maintenance' : ''}`}>
             <div className="configuration-directory">
-              {selected !== null && !maintenance && <Button variant="ghost" size="sm" type="button" className="provider-text-action configuration-back" onClick={onBack} disabled={busy}><ArrowLeft size={15} aria-hidden="true" />{t("全部服务商")}</Button>}
+              {selected !== null && !maintenance && <Button variant="ghost" size="sm" type="button" className="provider-text-action configuration-back" onClick={backToServices} disabled={busy}><ArrowLeft size={15} aria-hidden="true" />{t("全部服务商")}</Button>}
               <div ref={serviceList} className={selected === null && !maintenance ? 'configuration-grid' : 'configuration-list'} aria-label={t(maintenance ? '已保存的配置' : '服务商')}>
                 {maintenance ? <><button type="button" className="configuration-choice" aria-pressed={enhancementsOpen} onClick={() => setEnhancementsOpen(true)}><SlidersHorizontal className="provider-brand-icon" aria-hidden="true" /><span>{t("增强功能")}</span></button>{savedChoices}{selected !== null && !selectedConnectionId && <button type="button" className="configuration-choice" aria-pressed="true" disabled={busy} onClick={() => onSelect(selected)}><ProviderIcon kind={selected === 'custom' ? undefined : selected} /><span>{draftName?.trim() || t('名称')}</span></button>}</> : services}
               </div>
@@ -233,6 +341,7 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
             {maintenance && enhancementsOpen ? <EnhancementsPanel /> : subscriptionEditor ? subscriptionEditor : selected !== null && <div ref={detailPane} className="configuration-detail">
               <div className="configuration-detail-heading">
                 <h3><ProviderIcon kind={saved ? providerIconKind(saved.baseUrl) ?? preset?.id : preset?.id} />{draftName?.trim() || saved?.displayName || (preset ? t(preset.label) : t('自定义'))}</h3>
+                {editorActions}
               </div>
               {editorNavigation}
               {editor}
@@ -244,34 +353,25 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
         <div id="configuration-clients" role={clientsOnly ? undefined : 'tabpanel'} aria-label={clientsOnly ? t('客户端') : undefined} aria-labelledby={clientsOnly ? undefined : 'configuration-clients-tab'} hidden={!clientsOnly && tab !== 'clients'}>
           <div className={`configuration-content${client !== null ? ' has-detail' : ''}`}>
             <div className="configuration-directory">
-              {client !== null && <Button variant="ghost" size="sm" type="button" className="provider-text-action configuration-back" disabled={addingClient} onClick={() => { setClient(null); setClientQuery(''); }}><ArrowLeft size={15} aria-hidden="true" />{t("全部客户端")}</Button>}
-              {client !== null && <SearchInput className="configuration-client-search" label={t('搜索客户端')} placeholder={t('搜索客户端')} value={clientQuery} onChange={event => setClientQuery(event.target.value)} />}
+              {client !== null && <Button variant="ghost" size="sm" type="button" className="provider-text-action configuration-back" disabled={addingClient} onClick={backToClients}><ArrowLeft size={15} aria-hidden="true" />{t("全部客户端")}</Button>}
               {client === null && installation.error && <p className="configuration-client-error" role="status">{installation.error}</p>}
-              {clients.length > 0 ? (
-                <div ref={clientList} className={client === null ? 'configuration-grid' : 'configuration-list'} aria-label={t("客户端")}>{clients}</div>
-              ) : (
-                <p className="configuration-client-empty" role="status">{t('没有匹配的客户端')}</p>
-              )}
+              <div ref={clientList} className={client === null ? 'configuration-grid' : 'configuration-list'} aria-label={t("客户端")}>{clients}</div>
             </div>
-            {client !== null && <div className="configuration-detail">
-              <div className="configuration-detail-heading"><h3><ProviderIcon kind={clientInfo?.icon} />{clientInfo && clientCatalogLabel(clientInfo)}</h3>
-                {supportsModelManagement(client) && api.inspectClientInstallation && (clientInstalled || clientAdded) && <Menu.Root>
-                  <Menu.Trigger type="button" className="provider-menu-trigger" aria-label={t('{0} 的更多操作', clientInfo ? clientCatalogLabel(clientInfo) : '')} disabled={addingClient || busy}><Ellipsis size={16} aria-hidden="true" /></Menu.Trigger>
-                  <Menu.Portal><Menu.Positioner className="conversation-header-menu-positioner" side="bottom" align="end" sideOffset={4}><Menu.Popup className="conversation-header-menu provider-menu">
-                    <Menu.Item className="conversation-header-menu-item" onClick={() => void chooseInstallation()}>{t('更换安装路径')}</Menu.Item>
-                    {hasManualLocation && <Menu.Item className="conversation-header-menu-item" onClick={() => setManualLocations(current => ({ ...current, [client]: null }))}>{t('恢复自动检测')}</Menu.Item>}
-                  </Menu.Popup></Menu.Positioner></Menu.Portal>
-                </Menu.Root>}
-              </div>
-              <div className="configuration-detail-body">
-              <ClientDownloads key={client} client={client} acquisitionAction={supportsModelManagement(client) && api.inspectClientInstallation && !clientInstalled && !clientAdded ? <Button variant="ghost" size="sm" type="button" className="provider-text-action configuration-client-location" disabled={addingClient || busy} onClick={() => void chooseInstallation()}>{t('手动选择安装路径')}</Button> : undefined} />
+            {client !== null && <div ref={clientDetailPane} className="configuration-detail">
+              <div className="configuration-detail-heading"><h3><ProviderIcon kind={clientInfo?.icon} />{clientInfo && clientCatalogLabel(clientInfo)}</h3></div>
+              <div ref={clientDetailBody} className="configuration-detail-body">
+              <ClientDownloads key={client} client={client} acquisitionAction={supportsModelManagement(client) && api.inspectClientInstallation && !clientInstalled && !clientAdded ? <Button variant="ghost" size="sm" type="button" className="provider-text-action configuration-client-location" disabled={addingClient || busy} onClick={() => void chooseInstallation()}>{t('定位已装目录')}</Button> : undefined} />
+              {supportsModelManagement(client) && api.inspectClientInstallation && (clientInstalled || clientAdded) && <div className="configuration-client-location-actions">
+                <Button variant="ghost" size="sm" type="button" className="provider-text-action configuration-client-location" disabled={addingClient || busy} onClick={() => void chooseInstallation()}>{t('重新定位目录')}</Button>
+                {hasManualLocation && <Button variant="ghost" size="sm" type="button" className="provider-text-action configuration-client-location" disabled={addingClient || busy} onClick={() => setManualLocations(current => ({ ...current, [client]: null }))}>{t('恢复自动检测')}</Button>}
+              </div>}
               {!canManage(client) && <p className="configuration-import-status" role="status">{t('暂不支持模型配置')}</p>}
               {installation.error && <p className="configuration-client-error" role="status">{installation.error}</p>}
               </div>
               {manageable(client) && <div className="configuration-client-actions prov-save-bar">
                 {manageClients && clientAdded && <ConfigurationDeleteAction label={t('移除客户端')} busyLabel={t('移除中…')} disabled={addingClient || !api.removeModelClient}
                   confirmation={{ title: t('移除客户端「{0}」？', clientInfo && clientCatalogLabel(clientInfo)), body: t('从模型页和 Trace 客户端列表中移除，并停止此客户端的追踪。保留客户端安装和已保存的模型配置。'), confirmText: t('移除') }} onDelete={() => changeClient(true)} />}
-                {!manageClients && !clientAdded && <Button variant="ghost" size="sm" type="button" disabled={installation.checking || addingClient} onClick={() => void refreshClients()}>{installation.checking ? t('正在检测…') : t('重新检测')}</Button>}
+                {!manageClients && !clientAdded && <Button variant="outline" type="button" reserveLabel={t('正在检测…')} disabled={installation.checking || addingClient} onClick={() => void refreshClients()}>{installation.checking ? t('正在检测…') : t('重新检测')}</Button>}
                 {(canManage(client) || clientAdded && locationChanged) && <Button variant="default" type="button" disabled={addingClient || (!clientAdded && (!api.addModelClient || !clientInstalled || (!manualLocation && installation.checking)))} onClick={() => {
                   if (clientOperation.current) return;
                   if (clientAdded && !locationChanged) {
@@ -279,7 +379,7 @@ export function AddConfigurationDialog({ open, busy: providerBusy, selected, onO
                     onOpenChange(false);
                     window.dispatchEvent(new CustomEvent(MODEL_CLIENT_ADDED_EVENT, { detail: client }));
                   } else void changeClient(false);
-                }}>{clientAdded ? locationChanged ? t('保存安装位置') : t('打开模型页') : t('添加到模型页')}</Button>}
+                }}>{clientAdded ? locationChanged ? t('保存目录') : t('打开模型页') : t('添加到模型页')}</Button>}
               </div>}
             </div>}
           </div>

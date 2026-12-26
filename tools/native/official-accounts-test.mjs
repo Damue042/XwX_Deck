@@ -23,7 +23,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const q=JSON.pa
   setTimeout(()=>{const auth=(${auth.toString()})(id);fs.writeFileSync(path.join(home,'auth.json'),JSON.stringify(auth));send({method:'account/login/completed',params:{loginId,success:true}})},40);return;
  }
  if(q.method==='account/read'){reply({account:{type:'chatgpt',email:'fixture@example.test'},requiresOpenaiAuth:true});return}
- if(q.method==='account/rateLimits/read'){reply({rateLimitsByLimitId:{codex:{limitId:'codex',primary:{usedPercent:25,windowDurationMins:300,resetsAt:2000000000},secondary:{usedPercent:60,windowDurationMins:10080,resetsAt:2000001000}}},rateLimitResetCredits:{availableCount:1,credits:[{id:'opaque-credit',status:'available',expiresAt:2000003000,title:'额度重置卡'}]}});return}
+ if(q.method==='account/rateLimits/read'){if(fs.existsSync(path.join(root,'rate-limits-401'))){send({id:q.id,error:{code:-32603,message:'HTTP 401 Unauthorized: token expired'}});return}reply({rateLimitsByLimitId:{codex:{limitId:'codex',primary:{usedPercent:25,windowDurationMins:300,resetsAt:2000000000},secondary:{usedPercent:60,windowDurationMins:10080,resetsAt:2000001000}}},rateLimitResetCredits:{availableCount:1,credits:[{id:'opaque-credit',status:'available',expiresAt:2000003000,title:'额度重置卡'}]}});return}
  if(q.method==='account/rateLimitResetCredit/consume'){reply({outcome:q.params.idempotencyKey==='11111111-1111-4111-8111-111111111111'?'alreadyRedeemed':'reset'});return}
  send({id:q.id,error:{code:-32601}});
 });
@@ -40,7 +40,7 @@ let child,seq=0;const pending=new Map();
 function start(){child=spawn(nativeTestBinary,['--rpc','--pilot-root',root,'--subscription-test-endpoint',base,'--official-chatgpt-test-cli',fixture],{stdio:['pipe','pipe','inherit'],env:{...process.env,XWX_DECK_TEST_SECURE_STORE:'1'}});createInterface({input:child.stdout}).on('line',line=>{const v=JSON.parse(line);pending.get(v.requestId)?.(v);pending.delete(v.requestId)})}
 const rpc=(method,...args)=>new Promise((resolve,reject)=>{const requestId=++seq;const timer=setTimeout(()=>reject(Error('timeout '+method)),30000);pending.set(requestId,v=>{clearTimeout(timer);v.ok?resolve(v.result):reject(Error(v.error))});child.stdin.write(JSON.stringify({requestId,method,args})+'\n')});
 async function stop(){const done=once(child,'exit');child.stdin.end();assert.equal((await done)[0],0)}
-async function login(id){await writeFile(join(fixtureRoot,'login-id'),id);await rpc('beginSubscriptionSignIn',{platform:'chatgpt-official'});for(let i=0;i<100;i++){const snapshot=await rpc('getSubscriptionAccounts');if(snapshot.flow.status==='complete')return snapshot.flow.accountId;if(snapshot.flow.status==='failed')throw Error(snapshot.flow.error);await new Promise(r=>setTimeout(r,20))}throw Error('login failed')}
+async function login(id,accountId=''){await writeFile(join(fixtureRoot,'login-id'),id);await rpc('beginSubscriptionSignIn',{platform:'chatgpt-official',...(accountId?{accountId}:{})});for(let i=0;i<100;i++){const snapshot=await rpc('getSubscriptionAccounts');if(snapshot.flow.status==='complete')return snapshot.flow.accountId;if(snapshot.flow.status==='failed')throw Error(snapshot.flow.error);await new Promise(r=>setTimeout(r,20))}throw Error('login failed')}
 const checks=[];const pass=s=>{checks.push(s);console.log('PASS '+s)};
 try{
  start();await clearFreshCompatibleFixture(rpc);await stop();await mkdir(join(root,'codex'),{recursive:true});const original=JSON.stringify({...auth('local'),OPENAI_API_KEY:'separate-api-key',extension:{keep:true}});await writeFile(join(root,'codex/auth.json'),original);await writeFile(join(root,'codex/config.toml'),'model_provider="openai"\nmodel="model-a"\n');
@@ -62,8 +62,19 @@ try{
  const local=(await rpc('getSubscriptionAccounts')).accounts.find(a=>a.id==='official-chatgpt');await assert.rejects(rpc('signOutSubscriptionAccount',{accountId:local.id,accountKey:'wrong'}),/重新确认/);assert.equal(await readFile(join(root,'codex/auth.json'),'utf8'),original);
  const changed={...JSON.parse(original),tokens:{...JSON.parse(original).tokens,id_token:jwt('other-user@example.test')}};await writeFile(join(root,'codex/auth.json'),JSON.stringify(changed));await assert.rejects(rpc('signOutSubscriptionAccount',{accountId:local.id,accountKey:local.accountKey}),/重新确认/);assert.deepEqual(JSON.parse(await readFile(join(root,'codex/auth.json'),'utf8')),changed);await writeFile(join(root,'codex/auth.json'),original);
  const selected=await rpc('getProviders');assert.equal(selected.connections.find(provider=>provider.subscriptionAccountId===local.id).codexNativeOfficial,true);
+ const settingsBeforeSharedSignOut = await readFile(join(root,'settings.json'));
  const result=await rpc('signOutSubscriptionAccount',{accountId:local.id,accountKey:local.accountKey});assert.equal(result.localCredentialsCleared,true);assert.equal(result.revoked,false);assert.deepEqual(JSON.parse(await readFile(join(root,'codex/auth.json'),'utf8')),{OPENAI_API_KEY:'separate-api-key',extension:{keep:true}});
- const afterSignOut=await rpc('getProviders');assert.deepEqual(afterSignOut,{...selected,connections:selected.connections.map(provider=>provider.subscriptionAccountId===local.id?{...provider,codexNativeOfficial:false,clientRoutes:{...provider.clientRoutes,codex:{...provider.clientRoutes.codex,directSupported:false,reason:'subscription-authentication',traceRequired:true}}}:provider)});
- assert.ok((await rpc('getSubscriptionAccounts')).accounts.some(a=>a.id===first));assert.ok(!(await rpc('getSubscriptionAccounts')).accounts.some(a=>a.id===local.id));pass('restart/order/private credential cleanup; explicit shared-login sign-out preserves other accounts, API key and selections, rejects changed identity and removes native direct capability');
+ const afterSignOut=await rpc('getProviders');assert.deepEqual(afterSignOut,{...selected,connections:selected.connections.filter(provider=>provider.subscriptionAccountId!==local.id)});
+ assert.deepEqual(await readFile(join(root,'settings.json')),settingsBeforeSharedSignOut);
+ assert.ok((await rpc('getSubscriptionAccounts')).accounts.some(a=>a.id===first));assert.ok(!(await rpc('getSubscriptionAccounts')).accounts.some(a=>a.id===local.id));pass('explicit shared-login sign-out preserves settings and other accounts, rejects changed identity and removes the signed-out connection from the menu');
+ await writeFile(join(fixtureRoot,'rate-limits-401'),'1');
+ await assert.rejects(rpc('refreshSubscriptionUsage',{platform:'chatgpt-official'}),/登录已失效/);
+ assert.equal((await rpc('getSubscriptionAccounts')).accounts.find(a=>a.id===first).status,'signed-out');
+ await stop();start();
+ assert.equal((await rpc('getSubscriptionAccounts')).accounts.find(a=>a.id===first).status,'signed-out');
+ await rm(join(fixtureRoot,'rate-limits-401'),{force:true});
+ assert.equal(await login('first',first),first);
+ assert.equal((await rpc('getSubscriptionAccounts')).accounts.find(a=>a.id===first).status,'connected');
+ pass('Deck-managed official account flips to persistent signed-out on auth expiry and recovers via in-place re-login');
  await stop();console.log(JSON.stringify({passed:true,checks,scope:'real native RPC/app-server transport/Gateway, synthetic accounts and upstream only; no real login or reset consumed'}));
 }finally{if(child?.exitCode===null)child.kill();server.close();await rm(root,{recursive:true,force:true});await rm(fixtureRoot,{recursive:true,force:true})}

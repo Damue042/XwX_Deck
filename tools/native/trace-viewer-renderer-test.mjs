@@ -64,7 +64,7 @@ try {
   dom.window.renderDashboard();
   for(const [i,[source,label]] of sourceCases.entries()) {
     assert.equal(dom.window.document.querySelector(`[data-sid="source-${i}"] .src-tag`).textContent,label);
-    assert.equal(dom.window.document.querySelector(`[data-sfilter="${source}"]`).textContent,source==='deepseek-harness'?'DeepSeek':label);
+    assert.equal(dom.window.document.querySelector(`[data-sfilter="${source}"]`).textContent,source==='deepseek-harness'?'DeepSeek':source==='vscode'?'Copilot':label);
     assert.equal(dom.window.sourceLabel(source),label);
   }
   assert.equal(dom.window.document.querySelector('[data-sid="missing-source"] .src-tag').textContent,'未知');
@@ -356,6 +356,7 @@ try {
   pass('dashboard keeps known, zero and unknown amounts without fallback badges or stars; model aliases remain available on hover');
 
 
+  dom.window.localStorage.setItem('xwxTraceLang','zh');
   dom.window.applyViewerPreferences({language:'en'});
   assert.equal(dom.window.document.documentElement.lang,'en');
   assert.equal(dom.window.document.querySelector('th[data-col="cost"]').textContent,'Est. Cost');
@@ -367,7 +368,7 @@ try {
   dom.window.applyViewerPreferences({language:'ja'});
   assert.equal(dom.window.requestLabel(42),'リクエスト 42');
   dom.window.applyViewerPreferences({language:'zh-CN'});
-  pass('Viewer follows application language and has no independent language switch');
+  pass('Viewer follows application language, ignores its old independent choice, and removes the language switch');
   const defaults = dom.window.readDashColWidths();
   assert.equal(defaults.started,166);
   assert.equal(defaults.model,120);
@@ -462,7 +463,7 @@ try {
     assert.deepEqual(result[0].content[0].rawBlock, input[0]);
     assert.equal(JSON.stringify(body), before);
   }
-  pass('native compact summaries decode UTF8 without changing captured items');
+  pass('native and legacy compact summaries decode UTF8 without changing captured items');
   for (const type of ['compaction', 'compaction_summary', 'context_compaction']) {
     const body = { input: [{ type, encrypted_content: 'opaque-provider-payload' }] };
     const result = messages(body);
@@ -672,6 +673,62 @@ try {
   assert.equal(rich.querySelectorAll('pre').length,1);
   assert.equal(rich.querySelectorAll('ol').length,1);
   assert.equal(rich.querySelectorAll('.xml-fold').length,1);
+  const foldSample = dom.window.document.createElement('div');
+  foldSample.innerHTML = dom.window.renderTextRich(
+    '<recommended_plugins>\n- Dropbox\n- Linear\n</recommended_plugins>\n'
+    + '<permissions instructions>\nFilesystem sandboxing applies.\nApproval policy applies.\n</permissions instructions>\n'
+    + '<codex_apps_client_time_context>\n<timezone>Asia/Shanghai</timezone>\n<current_date>2026-12-08</current_date>\n</codex_apps_client_time_context>\n'
+    + '<note>\nShort note\n</note>'
+  );
+  const folds = Array.from(foldSample.querySelectorAll('.xml-fold'));
+  assert.equal(folds.length, 4);
+  assert.equal(folds[0].hasAttribute('open'), false, 'boilerplate XML blocks collapse by default');
+  assert.equal(folds[1].hasAttribute('open'), false, 'space-separated <permissions instructions> parses and collapses');
+  assert.equal(folds[1].querySelector('.xml-tag').textContent, '<permissions instructions>');
+  assert.equal(folds[2].hasAttribute('open'), false, 'time context collapses by default');
+  assert.equal(folds[2].querySelectorAll('.xml-fold').length, 0, 'single-line child tags do not nest fold blocks');
+  assert.equal(folds[2].querySelectorAll('.xml-kv').length, 2, 'single-line child tags render as compact key-value rows');
+  assert.equal(folds[3].hasAttribute('open'), true, 'short custom XML blocks stay open');
+  const groupedSystem = dom.window.document.createElement('div');
+  groupedSystem.innerHTML = dom.window.renderSystem(trace({
+    instructions: 'Top instructions',
+    input: [
+      { role: 'developer', content: [{ type: 'input_text', text: 'Developer preamble.' }] },
+      { role: 'developer', content: [
+        { type: 'input_text', text: '<skills_instructions>\nSkill list\n</skills_instructions>' },
+        { type: 'input_text', text: '<permissions instructions>\nSandbox rules\n</permissions instructions>' }
+      ] }
+    ]
+  }));
+  assert.equal(groupedSystem.querySelectorAll('.sysblk').length, 2, 'consecutive INPUT.DEVELOPER entries share one heading');
+  assert.equal(groupedSystem.querySelectorAll('.sysblk')[1].querySelectorAll('.xml-fold').length, 2);
+  assert.equal(groupedSystem.querySelectorAll('.xml-meta').length, 0, 'XML folds omit right-side line/char counts');
+  const readClean = dom.window.document.createElement('div');
+  readClean.innerHTML = dom.window.renderReadView({
+    ...trace({ instructions: 'Inst', tools: [{ type: 'function', name: 'lookup', parameters: { type: 'object' } }], input: [{ role: 'user', content: 'hello' }] }),
+    response: { statusCode: 200, body: { status: 'completed', output: [{ role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }] } },
+    sse: { events: [{ event: 'response.completed', data: '{}' }] }
+  });
+  assert.equal(readClean.querySelectorAll('.sec-h .cnt').length, 0, 'normal sections omit right-side count/tool/segment labels');
+  const timingHtml = dom.window.timingDetail({
+    durationMs: 2400,
+    timings: {},
+    sse: {
+      events: [
+        { event: 'message_start', timestampMs: 300, json: { type: 'message_start' } },
+        { event: 'content_block_delta', timestampMs: 850, json: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'plan' } } },
+        { event: 'content_block_delta', timestampMs: 1450, json: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'ok' } } }
+      ]
+    }
+  });
+  assert.match(timingHtml, /首字.*850ms/);
+  assert.match(timingHtml, /思考.*600ms/);
+  assert.match(timingHtml, /生成.*950ms/);
+  assert.equal(dom.window.responseBadge({ response: { statusCode: 200, body: { status: 'completed', output: [{ role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }] } } }), '');
+  assert.equal(dom.window.responseBadge({ response: { statusCode: 200, body: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }] } } }), '');
+  assert.equal(dom.window.responseBadge({ response: { statusCode: 200, body: { stop_reason: 'max_tokens', content: [{ type: 'text', text: 'cut off' }] } } }), 'max_tokens');
+  assert.equal(dom.window.responseBadge({ response: { statusCode: 502, body: { error: { message: 'boom' } } } }), '502');
+  pass('XML folds parse multi-word tags, render single-line leaves flat, group consecutive System blocks, and Response hides routine completed badges');
   for(const prose of ['Synthetic performance response. '.repeat(35000),'汉字😀'.repeat(35000)]){
     const parts = Array.from(dom.window.richTextScrollChunks(prose));
     assert.ok(parts.length > 1);
@@ -692,6 +749,94 @@ try {
   rich.innerHTML=toolHtml;
   assert.equal(rich.querySelectorAll('.tool-block:not(.open),.cw[aria-hidden="true"],details:not([open])').length,0);
   pass('long plaintext streams without an inner disclosure, preserving every line, Markdown fence, XML card and list; tool contents start open');
+  // Search regressions: static mode merges restoredDetailTrace + system + response + upstream + provider;
+  // live mode queries /api/session/:id/search across unloaded summaryOnly turns and jumps cleanly on click.
+  const summaryStub = { id: 'search-t1', sessionId: 'search-s', turn: 1, startedAt: '2026-12-08T10:00:00Z', summaryOnly: true, request: { model: 'claude-opus-4-6' }, response: { statusCode: 200 } };
+  const fullRestored = {
+    id: 'search-t1', sessionId: 'search-s', turn: 1, startedAt: '2026-12-08T10:00:00Z', provider: 'kiro',
+    request: { method: 'POST', path: '/v1/responses', model: 'claude-opus-4-6', body: { instructions: 'SystemKiroToken', input: [{ role: 'user', content: 'hi' }] } },
+    response: { statusCode: 200, body: { output: [{ role: 'assistant', content: [{ type: 'output_text', text: 'ReplyFromKiro' }] }] } },
+    upstream: { transport: 'kiro-create-response' }
+  };
+  dom.window.applyState({ sessions: [{ id: 'search-s', source: 'codex-cli', traceCount: 1, startedAt: '2026-12-08T10:00:00Z' }], sessionTraces: { 'search-s': [summaryStub] }, traces: [] });
+  dom.window.gotoSession('search-s');
+  dom.window.eval('restoredDetailTrace = ' + JSON.stringify(fullRestored));
+  dom.window.openSearch();
+  dom.window.document.querySelector('#globalSearch').value = 'ReplyFromKiro';
+  dom.window.renderGlobalSearch();
+  assert.match(dom.window.document.querySelector('#searchBody').textContent, /ReplyFromKiro/);
+  dom.window.document.querySelector('#globalSearch').value = 'SystemKiroToken';
+  dom.window.renderGlobalSearch();
+  assert.match(dom.window.document.querySelector('#searchBody').textContent, /system/i);
+  dom.window.document.querySelector('#globalSearch').value = 'kiro-create-response';
+  dom.window.renderGlobalSearch();
+  assert.match(dom.window.document.querySelector('#searchBody').textContent, /upstream/i);
+  dom.window.closeSearch();
+  // Live mode full-session search API & cross-window jump
+  const liveSearchRequests = [];
+  const liveSessionState = {
+    sessions: [{ id: 'live-search', source: 'codex-cli', traceCount: 250, startedAt: '2026-12-08T10:00:00Z' }],
+    traces: []
+  };
+  const liveSearchDom = new JSDOM(renderTapViewerHtml({ mode: 'live', state: liveSessionState }), {
+    url: 'http://127.0.0.1/', runScripts: 'dangerously', pretendToBeVisual: true, virtualConsole,
+    beforeParse(window) {
+      window.TextDecoder = TextDecoder;
+      window.CSS = { escape: value => String(value) };
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      window.EventSource = class { addEventListener() {} close() {} };
+      window.fetch = async url => {
+        const u = String(url);
+        liveSearchRequests.push(u);
+        if (u.startsWith('api/session/live-search/search?')) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              id: 'live-search', query: 'kiro', truncated: false, total: 250,
+              hits: [{ id: 'turn-12', turn: 12, mainOrdinal: 12, section: 'upstream', snippet: 'transport: kiro-create-response' }]
+            })
+          };
+        }
+        if (u.startsWith('api/session/live-search?') && u.includes('requestId=turn-12')) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              id: 'live-search', offset: 11, limit: 1, total: 250, hasMoreBefore: true, hasMoreAfter: true,
+              traces: [{ id: 'turn-12', sessionId: 'live-search', turn: 12, mainOrdinal: 12, startedAt: '2026-12-08T10:01:00Z', request: { model: 'claude-opus-4-6', body: { input: 'old turn' } }, response: { statusCode: 200, body: { output: [{ role: 'assistant', content: [{ type: 'output_text', text: 'found old turn' }] }] } } }]
+            })
+          };
+        }
+        if (u.startsWith('api/session/live-search?')) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              id: 'live-search', offset: 249, limit: 200, total: 250, hasMoreBefore: true, hasMoreAfter: false,
+              traces: [{ id: 'turn-250', sessionId: 'live-search', turn: 250, mainOrdinal: 250, summaryOnly: true, startedAt: '2026-12-08T10:10:00Z', request: { model: 'claude-opus-4-6' }, response: { statusCode: 200 } }]
+            })
+          };
+        }
+        if (u === 'api/prices') return { ok: true, status: 200, json: async () => ({ rules: [] }) };
+        return { ok: true, status: 200, json: async () => (u === 'api/theme' ? {} : liveSessionState) };
+      };
+    }
+  });
+  try {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    liveSearchDom.window.gotoSession('live-search');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    liveSearchDom.window.openSearch();
+    liveSearchDom.window.document.querySelector('#globalSearch').value = 'kiro';
+    liveSearchDom.window.renderGlobalSearch();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(liveSearchRequests.some(u => u.includes('api/session/live-search/search?q=kiro')), 'live search queries backend full-session search API');
+    const hitNode = liveSearchDom.window.document.querySelector('#searchBody .search-result[data-id="turn-12"]');
+    assert.ok(hitNode, 'backend hit renders inside search modal');
+    assert.match(hitNode.textContent, /upstream/);
+    hitNode.click();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(liveSearchDom.window.currentTrace().id, 'turn-12', 'clicking a hit outside the loaded rail window fetches and selects that request');
+  } finally { liveSearchDom.window.__xwxTraceDispose?.(); liveSearchDom.window.close(); }
+  pass('Trace search includes restoredDetailTrace, system, response, upstream, and queries full-session backend search with cross-window jump in live mode');
   assert.equal(errors.length, 0, errors.join('\n'));
   console.log(JSON.stringify({ passed: true, checks }));
 } finally { dom.window.close(); }

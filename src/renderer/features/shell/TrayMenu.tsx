@@ -53,7 +53,7 @@ export function TrayMenu(): React.ReactElement {
       <button className="tray-menu-item" role="menuitem" disabled={disabled} onClick={() => { void choose('trace'); }}>
         {state?.enabled ? <Square size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}<span>{t(state?.enabled ? '关闭 Trace' : '开启 Trace')}</span>
       </button>
-      <button className="tray-menu-item" role="menuitem" onClick={() => { void choose('exit'); }}><LogOut size={14} aria-hidden="true" /><span>{t('退出')}</span></button>
+      <button className="tray-menu-item" role="menuitem" data-danger="true" onClick={() => { void choose('exit'); }}><LogOut size={14} aria-hidden="true" /><span>{t('退出')}</span></button>
     </div>
   </div>;
 }

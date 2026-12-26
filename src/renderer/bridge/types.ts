@@ -48,6 +48,7 @@ export interface TraceAppearanceSnapshot {
   readonly showThroughput: boolean;
   readonly customImageFile: string;
   readonly customImageUrl?: string;
+  readonly customImageUnchanged?: boolean;
   readonly customImageFit: TraceBackgroundFit;
   readonly customImageOverlay: number;
 }
@@ -306,10 +307,14 @@ export interface TraceRetentionRepairResult {
 export interface BackupRecord {
   readonly id: string;
   readonly title: string;
+  readonly reason?: string;
+  readonly summary?: string;
+  readonly details?: readonly string[];
+  readonly isCurrent?: boolean;
   readonly path: string;
   readonly createdAt: number;
   readonly canRestore: boolean;
-  readonly restoreState?: 'ready' | 'trace-active' | 'unsupported' | 'invalid-backup' | 'unsafe-target';
+  readonly restoreState?: 'ready' | 'unsupported' | 'invalid-backup' | 'unsafe-target';
   readonly sourceDigest: string | null;
   readonly targetDigest: string | null;
 }
@@ -365,7 +370,7 @@ export interface XwXDeckApi extends EditionApi {
   }>;
   getBackupHistory(): Promise<readonly BackupRecord[]>;
   openBackupFolder(id?: string): Promise<{ selected: boolean } | void>;
-  restoreBackup(input: Pick<BackupRecord, 'id' | 'sourceDigest' | 'targetDigest'>): Promise<{ restored: boolean; backupPath?: string | null }>;
+  restoreBackup(input: Pick<BackupRecord, 'id' | 'sourceDigest' | 'targetDigest'>): Promise<{ restored: boolean; backupPath?: string | null; warning?: string }>;
   repairUnreadableSettings(): Promise<{ backupPath: string; lostProviderSettings: boolean }>;
   repairInvalidCodexConfiguration(): Promise<{
     backupPath: string;
@@ -417,17 +422,17 @@ export interface XwXDeckApi extends EditionApi {
   minimizeWindow(): Promise<void>;
   toggleFullscreen(): Promise<{ fullscreen: boolean }>;
   toggleMaximize(): Promise<{ maximized: boolean; fullscreen: boolean }>;
-  setManagerView(view: 'home' | 'settings'): Promise<boolean>;
+  setManagerView?(view: 'home' | 'settings'): Promise<boolean>;
   closeWindow(): Promise<void>;
   confirmApplicationExit(): Promise<void>;
   getApplicationResetResult(): Promise<{ atMs: number; noticeSeen?: boolean; backupPath?: string; status: string; reason?: string; skippedClientFiles?: unknown[] } | null>;
   acknowledgeApplicationResetResult(atMs: number, openBackup: boolean): Promise<void>;
   moveWindowStart(payload: { screenX: number; screenY: number }): void;
-  moveWindow(payload: { screenX: number; screenY: number }): void;
-  moveWindowEnd(): void;
+  moveWindow?(payload: { screenX: number; screenY: number }): void;
+  moveWindowEnd?(): void;
   resizeWindowStart(payload: { edge: string; screenX: number; screenY: number }): void;
-  resizeWindowMove(payload: { screenX: number; screenY: number }): void;
-  resizeWindowEnd(): void;
+  resizeWindowMove?(payload: { screenX: number; screenY: number }): void;
+  resizeWindowEnd?(): void;
 
   // Event subscriptions (return unsubscribe function)
   onState(listener: (state: XwXDeckRuntimeState) => void): () => void;
@@ -436,6 +441,9 @@ export interface XwXDeckApi extends EditionApi {
   onShowUpdateDetails(listener: () => void): () => void;
   onNotice(listener: (notice: AppNotice) => void): () => void;
   onClientRouteDisabled?(listener: (event: { client: string; label: string; atMs: number }) => void): () => void;
+  onOfficialQuotaReminder?(listener: (reminder: OfficialQuotaReminderPayload) => void): () => void;
+  onOfficialQuotaReminderClear?(listener: () => void): () => void;
+  onOfficialQuotaReminderResolved?(listener: (event: OfficialQuotaReminderResolved) => void): () => void;
 
 getClientRoute?(client: string): Promise<GatewayClientRoute>;
 setClientRoute?(input: { client: string; providerId: string; model: string; configDigest: string; takeoverConfirmed?: boolean }): Promise<GatewayClientRoute>;
@@ -450,18 +458,37 @@ addModelClient?(id: import('../../shared/clientDownloads').DownloadClientId, ins
 removeModelClient?(id: import('../../shared/clientDownloads').DownloadClientId): Promise<readonly import('../../shared/clientDownloads').DownloadClientId[]>;
 setSubscriptionRouting?(input: { platform: import('../../shared/subscriptionAccounts').SubscriptionRoutingGroup; policy: import('../../shared/subscriptionAccounts').SubscriptionRoutingPolicy }): Promise<import('../../shared/subscriptionAccounts').SubscriptionAccountsSnapshot>;
 getOfficialChatgptAccount?(input?: { refresh?: boolean }): Promise<import('../../shared/subscriptionAccounts').SubscriptionAccount>;
+checkOfficialQuotaReminder?(input?: { refresh?: boolean; recordReminded?: boolean; forceIncludeReminded?: boolean }): Promise<OfficialQuotaReminderCheck>;
+dismissOfficialQuotaReminder?(input: { accountKey: string; resetAt?: number | null }): Promise<{ ok: boolean }>;
 getOfficialChatgptResetCredits?(accountId: string): Promise<import('../../shared/subscriptionAccounts').SubscriptionAccount>;
 consumeOfficialChatgptResetCredit?(input: { accountId: string; accountKey: string; creditId: string; idempotencyKey: string }): Promise<{ outcome: string }>;
 refreshSubscriptionUsage?(input: { platform: import('../../shared/subscriptionAccounts').SubscriptionRoutingGroup }): Promise<import('../../shared/subscriptionAccounts').SubscriptionAccountsSnapshot>;
 getSubscriptionAccounts?(): Promise<import('../../shared/subscriptionAccounts').SubscriptionAccountsSnapshot>;
-beginSubscriptionSignIn?(input: { accountId?: string; platform?: import('../../shared/subscriptionAccounts').SubscriptionRoutingGroup }): Promise<import('../../shared/subscriptionAccounts').SubscriptionAccountsSnapshot>;
+beginSubscriptionSignIn?(input: { accountId?: string; platform?: import('../../shared/subscriptionAccounts').SubscriptionRoutingGroup; loginMethod?: 'enterprise' | 'builderid' | 'portal'; startUrl?: string; region?: string }): Promise<import('../../shared/subscriptionAccounts').SubscriptionAccountsSnapshot>;
+reopenSubscriptionSignInBrowser?(): Promise<import('../../shared/subscriptionAccounts').SubscriptionAccountsSnapshot>;
+copySubscriptionSignInUrl?(): Promise<{ copied: boolean }>;
+chooseOfficialCodexLocation?(input?: { mode?: 'file' | 'folder' }): Promise<{ location: string | null; snapshot?: import('../../shared/subscriptionAccounts').SubscriptionAccountsSnapshot } | null>;
+setOfficialCodexLocation?(input: { location: string | null }): Promise<{ location: string | null; snapshot?: import('../../shared/subscriptionAccounts').SubscriptionAccountsSnapshot }>;
+getDiagnosticPreview?(context?: Record<string, unknown>): Promise<Record<string, unknown>>;
+saveDiagnosticBundle?(input?: { note?: string; reporter?: string; context?: Record<string, unknown> }): Promise<{ saved: boolean; path?: string }>;
+recordFrontendDiagnostic?(input: { category?: string; event?: string; level?: 'info' | 'warning' | 'error'; summary: string; detail?: unknown }): Promise<{ eventId: string }>;
+submitDiagnosticReport?(input: { note?: string; reporter?: string; context?: Record<string, unknown> }): Promise<{ reportId: string; status: string; feishuNotified: boolean; receivedAt?: string }>;
+listMyDiagnosticReports?(input?: { limit?: number }): Promise<{ readonly deviceId: string; readonly reports: readonly DiagnosticReportItem[]; readonly opsConfigured?: boolean }>;
+confirmDiagnosticReport?(input: { reportId: string; action: 'resolve' | 'reopen'; note?: string }): Promise<{ readonly ok: boolean; readonly report: DiagnosticReportItem }>;
+getOpsStatus?(): Promise<{ deviceId: string; channel: 'stable' | 'canary'; opsUrl: string | null; reachable: boolean }>;
+setUpdateChannel?(channel: 'stable' | 'canary'): Promise<{ channel: 'stable' | 'canary' }>;
+toolsRuntime?(action: string, data?: Record<string, unknown>): Promise<Record<string, unknown>>;
+onToolRuntimeProgress?(listener: (event: { toolId?: string; part?: string; percent?: number }) => void): () => void;
+runDoctorCheck?(): Promise<{ checkedAt: string; overall: 'ok' | 'warn' | 'error'; checks: readonly { id: string; label: string; status: 'ok' | 'warn' | 'error'; detail: string }[] }>;
 renameSubscriptionAccount?(input: { accountId: string; label: string }): Promise<ProviderSnapshot>;
 cancelSubscriptionSignIn?(): Promise<import('../../shared/subscriptionAccounts').SubscriptionAccountsSnapshot>;
 connectSubscriptionAccount?(id: string): Promise<ProviderSnapshot>;
 signOutSubscriptionAccount?(id: string | { accountId: string; accountKey: string }): Promise<{ revoked: boolean; localCredentialsCleared?: boolean; warning?: string }>;
-openSubscriptionUsage?(platform?: 'chatgpt' | 'grok' | 'copilot' | 'claude' | 'cursor'): Promise<void>;
+openSubscriptionUsage?(platform?: import('../../shared/subscriptionAccounts').SubscriptionPlatform): Promise<void>;
 readonly setupWebsites: SetupWebsites;
 openSetupWebsite(site: SetupWebsite): Promise<void>;
+/** Opens a client's own add-provider confirmation (Cherry Studio). */
+openClientImport?(client: 'cherry-studio'): Promise<void>;
 setAutomaticUpdates?(enabled: boolean): Promise<XwXDeckRuntimeState>;
 setLanguage?(language: import('@/lib/i18n').Language): Promise<XwXDeckRuntimeState>;
 validateProvider(input: { providerId: string; model?: string }): Promise<ProviderValidationResult>;
@@ -469,6 +496,26 @@ getCompatibleServiceConfig(): Promise<CompatibleServiceConfigSnapshot>;
 updateCompatibleServiceConfig(payload: Record<string, unknown>): Promise<CompatibleServiceConfigSnapshot>;
 inspectTraceIndexRepair(): Promise<TraceIndexRepairPlan>;
 applyTraceIndexRepair(expectedIndexSha256?: string): Promise<AppliedTraceIndexRepair>;
+}
+
+export interface DiagnosticReportItem {
+  readonly reportId: string;
+  readonly status: 'open' | 'investigating' | 'fix-pushed' | 'verified' | 'resolved' | 'closed' | string;
+  readonly origin?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly appVersion: string;
+  readonly errorCode?: string;
+  readonly errorSummary: string;
+  readonly note?: string;
+  readonly fixedInVersion?: string;
+  readonly fixedInModules?: Readonly<Record<string, string | number>>;
+  readonly verifiedVersion?: string;
+  readonly verifiedAt?: string;
+  readonly resolvedAt?: string;
+  readonly resolutionType?: string;
+  readonly resolutionNote?: string;
+  readonly reopenedCount?: number;
 }
 
 export interface TraceIndexRepairCandidate {
@@ -517,4 +564,29 @@ export interface GatewayClientRoute {
   readonly requiresTakeover: boolean;
   readonly configPaths: readonly string[];
   readonly compatibilityNotice?: string | null;
+}
+
+export interface OfficialQuotaReminderPayload {
+  readonly accountKey: string;
+  readonly resetAt?: number | null;
+  readonly providerName: string;
+  readonly title?: string;
+  readonly body?: string;
+  readonly primaryAction?: string;
+  readonly openAction?: string;
+  readonly openModels?: boolean;
+}
+
+export interface OfficialQuotaReminderCheck {
+  readonly eligible: boolean;
+  readonly exhausted: boolean;
+  readonly shouldRemind: boolean;
+  readonly alreadyReminded: boolean;
+  readonly reminder: OfficialQuotaReminderPayload | null;
+}
+
+export interface OfficialQuotaReminderResolved {
+  readonly ok: boolean;
+  readonly enhancements?: CodexEnhancementsSnapshot;
+  readonly error?: string;
 }

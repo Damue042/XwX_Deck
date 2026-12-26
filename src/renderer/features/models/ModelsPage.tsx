@@ -1,11 +1,12 @@
 import { ProviderExtras } from '@/edition';
 import { GatewayClientModels } from './GatewayClientModels';
 import { t, getLanguage, useLanguage } from '@/lib/i18n';
-import { ProviderPicker } from './ProviderPicker';
+import { ProviderPicker, providerLabel } from './ProviderPicker';
 import { OfficialChatgptAccount } from './OfficialChatgptAccount';
-import { LayoutGrid, SlidersHorizontal } from 'lucide-react';
-import { ProviderIcon } from '../settings/ProviderIcon';
-import { ClientDownloads } from '../settings/ProviderSetupShortcuts';
+import { KeyRound, Plus, SlidersHorizontal } from 'lucide-react';
+import { HoverTip } from '@/components/ui/help-label';
+import type { ChoiceFooterAction } from '@/components/ui/choice-select';
+import { isLocalProvider } from '../../../shared/officialProviders';
 import { CLIENT_DOWNLOADS, MODEL_CLIENT_ADDED_EVENT, canonicalModelClient, modelClientRoute, normalizeModelClients, supportsModelManagement, type DownloadClientId } from '../../../shared/clientDownloads';
 import { Tabs, TabsPanel } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
@@ -32,7 +33,10 @@ import { CodexEnhancements } from './CodexEnhancements';
 import { ClaudeEnhancements } from './ClaudeEnhancements';
 import { isKnownNonConversationalModel, isOfficialCodexModelId, providerRequiresTrace, resolveClaudeModelProtocol, routeTraceNotice, snapshotRouteRequirement } from '../../../shared/codex-protocol-policy';
 import {
+  CODEX_EXTENDED_CONTEXT_WINDOW,
+  CODEX_STANDARD_LONG_CONTEXT_WINDOW,
   codexContextVariants,
+  codexDefaultContextWindow,
   formatContextWindow,
   type CodexContextVariant
 } from '../../../shared/codexContextVariants';
@@ -65,7 +69,7 @@ const EXTERNAL_CODEX_CATALOG_DESCRIPTION = '检测到外部连接配置';
 
 function providerFailureAction(error: unknown, providerId: string | null, retryLabel: string, retry: () => void): React.ComponentPropsWithoutRef<'button'> {
   if (providerId && normalizeErrorMessage(error).includes(t('请先保存服务地址和密钥'))) {
-    return { type: 'button', children: t('去配置'), onClick: () => openProviderSettings(providerId) };
+    return { type: 'button', children: t('去配置'), onClick: () => openProviderSettings(providerId, { stayOnPage: true }) };
   }
   return { type: 'button', children: retryLabel, onClick: retry };
 }
@@ -90,14 +94,18 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     if (!shownClients.includes(selectedClient) && shownClients.length) setSelectedClient(shownClients[0]);
   }, [bridge.modelClients, selectedClient]);
   React.useEffect(() => {
-    const added = (event: Event) => {
+    const selectClient = (event: Event) => {
       const id = (event as CustomEvent<DownloadClientId>).detail;
       if (!CLIENT_DOWNLOADS.some(client => client.id === id)) return;
       setSelectedClient(canonicalModelClient(id));
       window.dispatchEvent(new CustomEvent('xwxdeck:navigate', { detail: 'models' }));
     };
-    window.addEventListener(MODEL_CLIENT_ADDED_EVENT, added);
-    return () => window.removeEventListener(MODEL_CLIENT_ADDED_EVENT, added);
+    window.addEventListener(MODEL_CLIENT_ADDED_EVENT, selectClient);
+    window.addEventListener('xwxdeck:select-model-client', selectClient);
+    return () => {
+      window.removeEventListener(MODEL_CLIENT_ADDED_EVENT, selectClient);
+      window.removeEventListener('xwxdeck:select-model-client', selectClient);
+    };
   }, []);
   const [claudeModels, setClaudeModels] = React.useState<ClaudeModelSettings | null>(bridge.claudeModels);
   const [codexConfig, setCodexConfig] = React.useState<CodexConfigSnapshot | null>(bridge.codexConfig);
@@ -109,6 +117,8 @@ export function ModelsPage({ active }: Props): React.ReactElement {
   const codexCatalogRef = React.useRef(catalog);
   codexCatalogRef.current = catalog;
   const [claudeProviderCatalog, setClaudeProviderCatalog] = React.useState<readonly ModelCatalogEntry[]>([]);
+  const [refreshingCodexCatalog, setRefreshingCodexCatalog] = React.useState(false);
+  const [refreshingClaudeCatalog, setRefreshingClaudeCatalog] = React.useState(false);
   const claudeOperationRef = React.useRef(false);
   const [busyClaude, setBusyClaude] = React.useState(false);
   const [busyCodex, setBusyCodex] = React.useState(false);
@@ -255,15 +265,14 @@ export function ModelsPage({ active }: Props): React.ReactElement {
       const backupPath = result.backupPath;
       const backupAction = { children: t('查看备份'), onClick: () => openBackups(backupPath) };
       if (!isCurrent()) return;
-      const [config, providers, services, runtime] = await Promise.all([
+      const [config, providers, runtime] = await Promise.all([
         bridge.api.getCodexConfig(),
         bridge.api.getProviders(),
-        bridge.api.getModelServices(),
         bridge.api.getState()
       ]);
       if (!isCurrent()) return;
       setCodexConfig(config);
-      bridge.patch({ codexConfig: config, providers, modelServices: services, runtime });
+      bridge.patch({ codexConfig: config, providers, runtime });
       clearLifecycleNotice();
       if (result.conflicts.length) {
         showToast('ChatGPT 配置已修复，部分选择未恢复', 'warning', undefined, {
@@ -305,6 +314,8 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     const request = ++codexCatalogRequest.current;
     const generation = providerSwitchGeneration.current.codex;
     const isCurrent = () => generation === providerSwitchGeneration.current.codex && request === codexCatalogRequest.current && currentProviderIds.current.codex === providerId;
+    setRefreshingCodexCatalog(true);
+    const finishRefresh = () => { if (isCurrent()) setRefreshingCodexCatalog(false); };
     const publish = (list: readonly ModelCatalogEntry[]) => {
       if (!isCurrent()) return false;
       codexCatalogRef.current = list;
@@ -331,22 +342,26 @@ export function ModelsPage({ active }: Props): React.ReactElement {
       }
     };
     const promise = (async (): Promise<ModelReadOutcome> => {
+      let backgroundStarted = false;
       try {
         const list = await bridge.api.fetchModels({ source: 'active', refresh, expectedProviderId: providerId });
         if (!publish(list)) return 'superseded';
         if (!refresh && providerId && backgroundRefresh) {
+          backgroundStarted = true;
           // Capability enrichment is background work, outside the loading deadline.
           void bridge.api.fetchModels({ source: 'active', refresh: true, expectedProviderId: providerId })
             .then(publish).catch(error => {
               // Let the switch-completed notice finish before reporting a fast failure.
               setTimeout(() => reportFailure(error, true), 0);
-            });
+            }).finally(finishRefresh);
         }
         return 'ready';
       } catch (error) {
         if (!isCurrent()) return 'superseded';
         failure = error; reportFailure(error);
         return 'failed';
+      } finally {
+        if (!backgroundStarted) finishRefresh();
       }
     })();
     latestCatalogRead.current.codex = { providerId, generation, promise, reportFailure: () => reportFailure(failure, false, true) };
@@ -357,6 +372,7 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     const request = ++claudeCatalogRequest.current;
     const generation = providerSwitchGeneration.current.claude;
     const isCurrent = () => generation === providerSwitchGeneration.current.claude && request === claudeCatalogRequest.current && currentProviderIds.current.claude === providerId;
+    const finishRefresh = () => { if (isCurrent()) setRefreshingClaudeCatalog(false); };
     const publish = (list: readonly ModelCatalogEntry[]) => {
       if (!isCurrent()) return false;
       setClaudeProviderCatalog(list);
@@ -380,28 +396,49 @@ export function ModelsPage({ active }: Props): React.ReactElement {
         );
       }
     };
+    if (!providerId) {
+      setClaudeProviderCatalog([]);
+      setRefreshingClaudeCatalog(false);
+      const ready = Promise.resolve<ModelReadOutcome>('ready');
+      latestCatalogRead.current.claude = { providerId, generation, promise: ready };
+      return ready;
+    }
+    setRefreshingClaudeCatalog(true);
     const promise = (async (): Promise<ModelReadOutcome> => {
+      let backgroundStarted = false;
       try {
-        if (!providerId) { setClaudeProviderCatalog([]); return 'ready'; }
         const list = await bridge.api.fetchProviderModels({ providerId, refresh });
         if (!publish(list)) return 'superseded';
         if (!refresh && backgroundRefresh) {
+          backgroundStarted = true;
           // Show the cache immediately, then discover newly published models.
           void bridge.api.fetchProviderModels({ providerId, refresh: true })
             .then(publish).catch(error => {
               setTimeout(() => reportFailure(error, true), 0);
-            });
+            }).finally(finishRefresh);
         }
         return 'ready';
       } catch (error) {
         if (!isCurrent()) return 'superseded';
         failure = error; reportFailure(error);
         return 'failed';
+      } finally {
+        if (!backgroundStarted) finishRefresh();
       }
     })();
     latestCatalogRead.current.claude = { providerId, generation, promise, reportFailure: () => reportFailure(failure, false, true) };
     return promise;
   }, [bridge.api]);
+
+  const handleRefreshCodexCatalog = React.useCallback(() => {
+    void loadCodexCatalog(true, true, currentProviderIds.current.codex, false);
+  }, [loadCodexCatalog]);
+
+  const handleRefreshClaudeCatalog = React.useCallback(() => {
+    const providerId = currentProviderIds.current.claude;
+    if (!providerId) return;
+    void loadClaudeCatalog(providerId, true, true, false);
+  }, [loadClaudeCatalog]);
 
   // A tab change does not change the target service. Keep its pending request
   // alive; otherwise returning during a switch can leave the list empty.
@@ -458,12 +495,30 @@ export function ModelsPage({ active }: Props): React.ReactElement {
       : codexCatalog.filter(model => isOfficialCodexModelId(model.id))
   ), [codexCatalog, codexProviderId]);
   const codexChoices = React.useMemo(() => {
-    const choices = activeCodexCatalog.flatMap(model => (
-      codexContextVariants(model).map(variant => ({
-        variant,
-        catalogEntry: { ...model, id: variant.label }
-      }))
-    ));
+    const choices = activeCodexCatalog.flatMap(model => {
+      const variants = codexContextVariants(model);
+      const multiVariant = variants.length > 1;
+      const defaultWindow = codexDefaultContextWindow(model);
+      return variants.map(variant => {
+        const effectiveWindow = variant.contextWindow
+          ?? defaultWindow
+          ?? (multiVariant && variant.label === model.id ? undefined : CODEX_STANDARD_LONG_CONTEXT_WINDOW);
+        const variantContextRole: ModelCatalogEntry['variantContextRole'] = !multiVariant
+          ? undefined
+          : variant.contextWindow === CODEX_EXTENDED_CONTEXT_WINDOW
+            ? 'extended'
+            : 'recommended';
+        return {
+          variant,
+          catalogEntry: {
+            ...model,
+            id: variant.label,
+            ...(multiVariant && effectiveWindow ? { variantContextWindow: effectiveWindow } : {}),
+            ...(variantContextRole ? { variantContextRole } : {}),
+          },
+        };
+      });
+    });
     const currentModelId = codexConfig
       ? codexProviderId ? codexConfig.compatible.model : codexConfig.officialModel
       : '';
@@ -484,7 +539,12 @@ export function ModelsPage({ active }: Props): React.ReactElement {
           label: `${currentModelId}[${formatContextWindow(currentWindow!)}]`,
           contextWindow: currentWindow!
         },
-        catalogEntry: { ...currentModel, id: `${currentModelId}[${formatContextWindow(currentWindow!)}]` }
+        catalogEntry: {
+          ...currentModel,
+          id: `${currentModelId}[${formatContextWindow(currentWindow!)}]`,
+          variantContextWindow: currentWindow!,
+          variantContextRole: 'custom',
+        }
       });
     }
     return choices;
@@ -501,6 +561,12 @@ export function ModelsPage({ active }: Props): React.ReactElement {
   const claudeTraceEnabled = bridge.runtime?.tracingEnabled === true;
   const traceEnabledRef = React.useRef(claudeTraceEnabled);
   traceEnabledRef.current = claudeTraceEnabled;
+  const runtimeRef = React.useRef(bridge.runtime);
+  runtimeRef.current = bridge.runtime;
+  const isClientTraceDisabled = React.useCallback((client: ClientTab): boolean => {
+    const id = client === 'codex' ? 'codex-cli' : 'claude-cli';
+    return runtimeRef.current?.clients?.some(row => row.id === id && !row.enabled) === true;
+  }, []);
   const handleClaudeModelChange = React.useCallback(async (role: ClaudeRole, modelId: string) => {
     // Always accept the latest choice; the backend applies calls in order.
     const generation = ++providerSwitchGeneration.current.claude;
@@ -513,16 +579,38 @@ export function ModelsPage({ active }: Props): React.ReactElement {
       delete unsavedClaudeModels.current[role];
       setClaudeModels({ ...updated, ...unsavedClaudeModels.current });
       bridge.patch({ claudeModels: updated });
-      if (!traceEnabledRef.current && claudeBridgedIds.has(modelId)) {
-        showToast(t('Claude 模型已保存'), 'info', CLAUDE_DESKTOP_TRACE_TOAST_ID, {
-          description: t('此模型需要协议转换，开启 Trace 后 Claude CLI 和 Claude Desktop 才能使用。'),
-          actionProps: { type: 'button', children: t('开启 Trace'), onClick: () => runNoticeAction('start-trace') }
+      const traceOn = traceEnabledRef.current;
+      const clientDisabled = isClientTraceDisabled('claude');
+      const traceBlocked = !traceOn || clientDisabled;
+      const actionLabel = !traceOn && clientDisabled ? t('开启并接入') : traceOn && clientDisabled ? t('开启 {0}', 'Claude') : t('开启 Trace');
+      const subscriptionAuth = Boolean(selectedClaudeProvider?.subscriptionAccountId);
+      if (traceBlocked && (claudeBridgedIds.has(modelId) || subscriptionAuth)) {
+        const title = !traceOn && clientDisabled
+          ? t('模型已保存，开启 Trace 并接入 {0} 后可用', 'Claude')
+          : traceOn && clientDisabled
+            ? t('模型已保存，在 Trace 中开启 {0} 后可用', 'Claude')
+            : t('Claude 模型已保存');
+        const description = claudeBridgedIds.has(modelId)
+          ? t(traceOn && clientDisabled
+            ? '此模型需要协议转换，在 Trace 中开启 Claude 后 Claude CLI 和 Claude Desktop 才能使用。'
+            : '此模型需要协议转换，开启 Trace 后 Claude CLI 和 Claude Desktop 才能使用。')
+          : t(traceOn && clientDisabled
+            ? '此连接需要 Deck 提供认证，请在 Trace 中开启此客户端后使用。'
+            : '此连接需要 Deck 提供认证，请开启 Trace 后使用。');
+        showToast(title, 'info', CLAUDE_DESKTOP_TRACE_TOAST_ID, {
+          description,
+          actionProps: { type: 'button', children: actionLabel, onClick: () => runNoticeAction('start-trace', 'claude-cli') }
         });
-      } else if (claudeDesktopSyncEnabled && !traceEnabledRef.current && !isClaudeDesktopCompatibleModelId(modelId)) {
+      } else if (claudeDesktopSyncEnabled && traceBlocked && !isClaudeDesktopCompatibleModelId(modelId)) {
         // CLI uses the saved model now; Desktop lists it only while Trace forwards.
+        const description = !traceOn && clientDisabled
+          ? t('Claude CLI 立即生效；开启 Trace 并接入 Claude 后，Claude Desktop 才会显示此模型。')
+          : traceOn && clientDisabled
+            ? t('Claude CLI 立即生效；在 Trace 中开启 Claude 后，Claude Desktop 才会显示此模型。')
+            : t('Claude CLI 立即生效；Claude Desktop 在 Trace 开启后才会显示此模型。');
         showToast(t('Claude 模型已保存'), 'info', CLAUDE_DESKTOP_TRACE_TOAST_ID, {
-          description: t('Claude CLI 立即生效；Claude Desktop 在 Trace 开启后才会显示此模型。'),
-          actionProps: { type: 'button', children: t('开启 Trace'), onClick: () => runNoticeAction('start-trace') }
+          description,
+          actionProps: { type: 'button', children: actionLabel, onClick: () => runNoticeAction('start-trace', 'claude-cli') }
         });
       } else {
         closeToast(CLAUDE_DESKTOP_TRACE_TOAST_ID);
@@ -537,7 +625,7 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     } finally {
       if (generation === providerSwitchGeneration.current.claude) { claudeOperationRef.current = false; setBusyClaude(false); }
     }
-  }, [bridge.api, bridge.patch, claudeProviderId, claudeDesktopSyncEnabled, claudeTraceEnabled, claudeBridgedIds]);
+  }, [bridge.api, bridge.patch, claudeProviderId, claudeDesktopSyncEnabled, claudeTraceEnabled, claudeBridgedIds, isClientTraceDisabled, selectedClaudeProvider]);
   const claudeModelNote = React.useCallback((modelId: string): ModelPickerNote | undefined => (
     selectedClaudeProvider?.subscriptionAccountId
       ? { label: t('需 Trace'), hint: claudeTraceEnabled ? t('此连接由 Deck 提供认证，授权凭证保留在本机。') : t('此连接需要 Deck 提供认证，请开启 Trace 后使用。') }
@@ -563,10 +651,12 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     if (client === 'codex') {
       unsavedCodexChoice.current = null;
       codexCatalogRequest.current += 1;
+      setRefreshingCodexCatalog(false);
       setCatalog([]);
       setCodexConfig(null);
     } else {
       claudeCatalogRequest.current += 1;
+      setRefreshingClaudeCatalog(false);
       setClaudeProviderCatalog([]);
       unsavedClaudeModels.current = {};
       setClaudeModels(bridge.providers?.connections.find(provider => provider.id === providerId)?.claudeModels ?? null);
@@ -665,29 +755,53 @@ export function ModelsPage({ active }: Props): React.ReactElement {
         reportPendingRoute();
         return;
       }
+      const traceOn = traceEnabledRef.current;
+      const clientDisabled = isClientTraceDisabled(client);
+      const clientLabel = client === 'codex' ? 'ChatGPT' : 'Claude';
+      const runtimeClientId = client === 'codex' ? 'codex-cli' : 'claude-cli';
       const needsTrace = route ? route.traceRequired : client === 'codex' && selectedProvider && catalogResult === 'ready'
         ? !!selectedProvider.codexModel && providerRequiresTrace(selectedProvider, selectedProvider.codexModel, codexCatalogRef.current)
         : providers.traceRequired === true;
-      const pendingTrace = needsTrace && !traceEnabledRef.current;
-      const notice = routeTraceNotice(route, traceEnabledRef.current);
+      const pendingTrace = needsTrace && (!traceOn || clientDisabled);
+      const notice = routeTraceNotice(route, traceOn, !clientDisabled);
       const traceRequired = pendingTrace && (notice?.startTrace ?? true);
       const routingWarning = notice ? t(notice.description) : pendingTrace
-        ? providers.warning ?? t(selectedProvider?.subscriptionAccountId ? '此连接需要 Deck 提供认证，请开启 Trace 后使用。' : '此模型与 ChatGPT 使用的协议不同，需要开启 Trace 在本地转换请求。') : undefined;
+        ? (traceOn
+          ? t(selectedProvider?.subscriptionAccountId
+            ? '此连接需要 Deck 提供认证，请在 Trace 中开启此客户端后使用。'
+            : '此模型与客户端使用的协议不同，请在 Trace 中开启此客户端以在本地转换请求。')
+          : providers.warning ?? t(selectedProvider?.subscriptionAccountId ? '此连接需要 Deck 提供认证，请开启 Trace 后使用。' : '此模型与 ChatGPT 使用的协议不同，需要开启 Trace 在本地转换请求。')) : undefined;
       const freshWarning = routeProviders.tracePrerequisiteWarning === true
         || (routeProviders.traceRequired && routeProviders.tracePrerequisiteWarning === undefined) ? undefined : routeProviders.warning;
       const warning = [...new Set([retainedCommitWarning, freshWarning, routingWarning].filter(Boolean))].join('\n') || undefined;
       const traceToastId = client === 'claude' ? CLAUDE_DESKTOP_TRACE_TOAST_ID : MODEL_TRACE_TOAST_ID;
       if (!traceRequired) closeToast(traceToastId);
-      showToast(traceRequired ? t('服务已保存，开启 Trace 后可用') : providerId === null ? t('已恢复客户端连接') : t('模型服务已切换'), warning || catalogResult !== 'ready' ? 'info' : 'success', traceRequired ? traceToastId : undefined, {
-        description: warning ?? (catalogResult === 'timeout'
-          ? t('列表仍在加载，服务配置已保存，可继续操作。')
-          : catalogResult === 'failed' ? t('模型列表暂未加载，可稍后重试。')
-            : client === 'codex' && selectedProvider && !selectedProvider.subscriptionAccountId ? t(CODEX_CATALOG_RESTART_NOTE)
-              : bridge.runtime?.tracingEnabled ? t('新请求使用所选服务，正在进行的回答继续完成。') : undefined),
-        actionProps: traceRequired ? {
-          type: 'button', children: t('开启 Trace'), onClick: () => runNoticeAction('start-trace')
-        } : undefined
-      });
+      const traceTitle = !traceOn && clientDisabled
+        ? t('服务已保存，开启 Trace 并接入 {0} 后可用', clientLabel)
+        : traceOn && clientDisabled
+          ? t('服务已保存，在 Trace 中开启 {0} 后可用', clientLabel)
+          : t('服务已保存，开启 Trace 后可用');
+      const traceActionLabel = !traceOn && clientDisabled
+        ? t('开启并接入')
+        : traceOn && clientDisabled
+          ? t('开启 {0}', clientLabel)
+          : t('开启 Trace');
+      showToast(
+        traceRequired ? traceTitle : providerId === null ? t('{0} 已切回官方连接', clientLabel) : t('模型服务已切换'),
+        warning || catalogResult !== 'ready' ? 'info' : 'success',
+        traceRequired ? traceToastId : undefined,
+        {
+          description: warning ?? (catalogResult === 'timeout'
+            ? t('列表仍在加载，服务配置已保存，可继续操作。')
+            : catalogResult === 'failed' ? t('模型列表暂未加载，可稍后重试。')
+              : providerId === null ? t('已移除第三方中转配置，恢复官方默认连接')
+                : client === 'codex' && selectedProvider && !selectedProvider.subscriptionAccountId ? t(CODEX_CATALOG_RESTART_NOTE)
+                  : traceOn && !clientDisabled ? t('新请求使用所选服务，正在进行的回答继续完成。') : undefined),
+          actionProps: traceRequired ? {
+            type: 'button', children: traceActionLabel, onClick: () => runNoticeAction('start-trace', runtimeClientId)
+          } : undefined
+        },
+      );
     } catch (error) {
       if (!isCurrent()) return;
       showErrorToast(t('目标服务未完全写入，选择已保留'), error, undefined, {
@@ -759,20 +873,36 @@ export function ModelsPage({ active }: Props): React.ReactElement {
       unsavedCodexChoice.current = null;
       setCodexConfig(saved);
       bridge.patch({ codexConfig: saved });
+      const traceOn = traceEnabledRef.current;
+      const clientDisabled = isClientTraceDisabled('codex');
       const route = snapshotRouteRequirement(saved, modelId);
-      const notice = routeTraceNotice(route, traceEnabledRef.current);
+      const notice = routeTraceNotice(route, traceOn, !clientDisabled);
       const prerequisiteWarning = saved.tracePrerequisiteWarning === true
         || (saved.tracePrerequisiteWarning === undefined && saved.traceRequired === true);
       const otherWarning = prerequisiteWarning ? undefined : saved.warning;
+      const needsTrace = route ? route.traceRequired : saved.traceRequired === true;
+      const routeBlocked = needsTrace && (!traceOn || clientDisabled);
       const routeWarning = notice ? t(notice.description)
-        : !route && saved.traceRequired && !traceEnabledRef.current ? saved.warning : undefined;
+        : !route && routeBlocked
+          ? (traceOn ? t('此模型需要通过 Trace 转发，请在 Trace 中开启 {0} 后使用。', 'ChatGPT') : saved.warning)
+          : undefined;
       const warning = [...new Set([otherWarning, routeWarning].filter(Boolean))].join('\n') || undefined;
-      const startTrace = !traceEnabledRef.current && (notice?.startTrace ?? (!route && saved.traceRequired === true));
+      const startTrace = routeBlocked && (notice?.startTrace ?? (!route && saved.traceRequired === true));
       if (!startTrace) closeToast(MODEL_TRACE_TOAST_ID);
+      const traceTitle = !traceOn && clientDisabled
+        ? t('模型已保存，开启 Trace 并接入 {0} 后可用', 'ChatGPT')
+        : traceOn && clientDisabled
+          ? t('模型已保存，在 Trace 中开启 {0} 后可用', 'ChatGPT')
+          : t('模型已保存，开启 Trace 后可用');
+      const traceActionLabel = !traceOn && clientDisabled
+        ? t('开启并接入')
+        : traceOn && clientDisabled
+          ? t('开启 {0}', 'ChatGPT')
+          : t('开启 Trace');
       // Keep unrelated recovery actions available beside the saved-model notice.
       if (warning) {
-        showToast(t(startTrace ? '模型已保存，开启 Trace 后可用' : '模型选择已保存'), 'info', startTrace ? MODEL_TRACE_TOAST_ID : undefined, { description: warning,
-          actionProps: startTrace ? { type: 'button', children: t('开启 Trace'), onClick: () => runNoticeAction('start-trace') } : undefined });
+        showToast(startTrace ? traceTitle : t('模型选择已保存'), 'info', startTrace ? MODEL_TRACE_TOAST_ID : undefined, { description: warning,
+          actionProps: startTrace ? { type: 'button', children: traceActionLabel, onClick: () => runNoticeAction('start-trace', 'codex-cli') } : undefined });
       } else if (saved.modelCatalogSource === 'external') {
         showToast(t('ChatGPT 模型可能未更新'), 'info', undefined, {
           description: EXTERNAL_CODEX_CATALOG_DESCRIPTION,
@@ -812,6 +942,10 @@ export function ModelsPage({ active }: Props): React.ReactElement {
         });
         bridge.patch({ runtime });
       }
+      if (runtime.clients?.some(client => client.id === 'codex-cli' && !client.enabled)) {
+        runtime = await bridge.api.toggleClient('codex-cli');
+        bridge.patch({ runtime });
+      }
       if (!runtime.tracingEnabled) runtime = await bridge.api.toggleTracing(true);
       bridge.patch({ runtime });
     }
@@ -833,12 +967,16 @@ export function ModelsPage({ active }: Props): React.ReactElement {
   );
   // Only mark routes that actually need Chat Completions or Messages conversion.
   const traceEnabled = bridge.runtime?.tracingEnabled === true;
+  const activeCodexCatalogById = React.useMemo(
+    () => new Map(activeCodexCatalog.map(item => [item.id, item] as const)),
+    [activeCodexCatalog],
+  );
   const codexModelNote = React.useCallback((label: string): ModelPickerNote | undefined => {
     // Official mode does not use third-party protocol conversion.
     if (!codexProviderId) return undefined;
     const modelId = codexChoiceByLabel.get(label)?.modelId ?? label;
-    const catalogEntry = activeCodexCatalog.find(item => item.id === modelId);
-    if (catalogEntry?.vendor === '已配置') {
+    const catalogEntry = activeCodexCatalogById.get(modelId);
+    if (catalogEntry?.configuredFallback || catalogEntry?.vendor === '已配置') {
       return {
         label: t('不在目录'),
         hint: t('这是上次选择的模型，当前服务目录未提供。可继续保留，或改选当前服务的模型。')
@@ -856,7 +994,7 @@ export function ModelsPage({ active }: Props): React.ReactElement {
     if (!providerRequiresTrace(selectedCodexProvider ?? bridge.compatibleServiceConfig ?? undefined, modelId, activeCodexCatalog)) return undefined;
     if (selectedCodexProvider?.subscriptionAccountId && !selectedCodexProvider.codexNativeAuth) return { label: t('需 Trace'), hint: traceEnabled ? t('此连接由 Deck 提供认证，授权凭证保留在本机。') : t('此连接需要 Deck 提供认证，请开启 Trace 后使用。') };
     return { label: t('需 Trace'), hint: t('此模型与 ChatGPT 使用的协议不同，需要开启 Trace 在本地转换请求。') };
-  }, [codexProviderId, codexChoiceByLabel, codexConfig, selectedCodexProvider, bridge.compatibleServiceConfig, activeCodexCatalog, traceEnabled]);
+  }, [codexProviderId, codexChoiceByLabel, activeCodexCatalogById, codexConfig, selectedCodexProvider, bridge.compatibleServiceConfig, activeCodexCatalog, traceEnabled]);
   const codexModelValue = React.useMemo(() => {
     if (!codexModelId) return '';
     const variants = codexChoices
@@ -867,6 +1005,28 @@ export function ModelsPage({ active }: Props): React.ReactElement {
       ?? variants[0].label;
   }, [codexChoices, codexConfig?.modelContextWindow, codexModelId]);
   const canImport = !!bridge.api.previewConfigurationImport && !!bridge.api.importConfigurations;
+  const claudeMissingKey = !!selectedClaudeProvider && !selectedClaudeProvider.subscriptionAccountId && !isLocalProvider(selectedClaudeProvider) && typeof selectedClaudeProvider.bearerToken === 'string' && !selectedClaudeProvider.bearerToken.trim();
+  const codexMissingKey = !!selectedCodexProvider && !selectedCodexProvider.subscriptionAccountId && !isLocalProvider(selectedCodexProvider) && typeof selectedCodexProvider.bearerToken === 'string' && !selectedCodexProvider.bearerToken.trim();
+  const claudeModelFooter = React.useMemo<readonly ChoiceFooterAction[] | undefined>(() => (
+    claudeMissingKey && selectedClaudeProvider
+      ? [{
+          id: 'configure-provider-key',
+          label: t('去配置密钥'),
+          icon: <KeyRound size={14} aria-hidden="true" />,
+          onClick: trigger => openProviderSettings(selectedClaudeProvider.id, { stayOnPage: true, trigger }),
+        }]
+      : undefined
+  ), [claudeMissingKey, selectedClaudeProvider, getLanguage()]);
+  const codexModelFooter = React.useMemo<readonly ChoiceFooterAction[] | undefined>(() => (
+    codexMissingKey && selectedCodexProvider
+      ? [{
+          id: 'configure-provider-key',
+          label: t('去配置密钥'),
+          icon: <KeyRound size={14} aria-hidden="true" />,
+          onClick: trigger => openProviderSettings(selectedCodexProvider.id, { stayOnPage: true, trigger }),
+        }]
+      : undefined
+  ), [codexMissingKey, selectedCodexProvider, getLanguage()]);
 
   return (
     <section
@@ -883,15 +1043,18 @@ export function ModelsPage({ active }: Props): React.ReactElement {
           <div className="models-switch">
             {shownClients.length > 1 ? <OverflowTabs label={t('客户端')} value={selectedClient}
               items={shownClients.map(id => ({ id, label: CLIENT_DOWNLOADS.find(client => client.id === id)?.label ?? id }))}
-              onSelect={id => setSelectedClient(id as DownloadClientId)} tabId={id => `client-tab-${id}`} tabData="data-client-tab" /> : singleClient ? <span className="model-client-name" id="models-single-client">{CLIENT_DOWNLOADS.find(client => client.id === shownClients[0])?.label}</span> : null}
+              action={{ id: 'addModelClient', label: t('添加客户端'), iconOnly: true, className: 'models-manage-clients', onClick: trigger => openConfiguration(trigger, 'clients') }}
+              onSelect={id => setSelectedClient(id as DownloadClientId)} tabId={id => `client-tab-${id}`} tabData="data-client-tab" /> : singleClient ? <div className="model-single-client-row"><span className="model-client-name" id="models-single-client">{CLIENT_DOWNLOADS.find(client => client.id === shownClients[0])?.label}</span><HoverTip content={t('添加客户端')}><Button id="addModelClient" variant="ghost" size="icon" type="button" className="model-client-add models-manage-clients" aria-label={t('添加客户端')} onClick={event => openConfiguration(event.currentTarget, 'clients')}><Plus size={15} aria-hidden="true" /></Button></HoverTip></div> : null}
             <Group className="models-switch-actions" aria-label={t("配置管理")}>
               <Button variant="ghost" className="models-my-configurations" onClick={event => openConfiguration(event.currentTarget, 'saved')}><SlidersHorizontal size={14} strokeWidth={1.6} aria-hidden="true" />{t('我的配置')}</Button>
-              <Button variant="ghost" className="models-manage-clients" onClick={event => openConfiguration(event.currentTarget, 'clients')}><LayoutGrid size={14} strokeWidth={1.6} aria-hidden="true" />{t("客户端管理")}</Button>
             </Group>
           </div>
           {!shownClients.length && <div className="models-empty">
             <p>{t('尚未添加客户端')}</p>
-            {canImport && <Button type="button" variant="default" onClick={event => openConfiguration(event.currentTarget, 'import')}>{t('导入配置')}</Button>}
+            <div className="models-empty-actions">
+              {canImport && <Button type="button" variant="default" onClick={event => openConfiguration(event.currentTarget, 'import')}>{t('导入配置')}</Button>}
+              <Button type="button" variant={canImport ? 'outline' : 'default'} className="models-manage-clients" onClick={event => openConfiguration(event.currentTarget, 'clients')}><Plus size={16} aria-hidden="true" />{t('添加客户端')}</Button>
+            </div>
           </div>}
 
           {/* Claude panel */}
@@ -913,9 +1076,15 @@ export function ModelsPage({ active }: Props): React.ReactElement {
                   <ModelPicker
                     value={claudeModels?.[key] ?? ''}
                     disabled={!claudeProviderId}
+                    placeholder={!claudeProviderId ? t('请先选择模型服务') : undefined}
+                    emptyLabel={claudeMissingKey ? t('当前服务尚未填写密钥') : undefined}
+                    footerActions={claudeModelFooter}
                     catalog={claudeCatalog}
                     onChange={id => handleClaudeModelChange(key, id)}
                     noteFor={claudeModelNote}
+                    onRefresh={claudeProviderId ? handleRefreshClaudeCatalog : undefined}
+                    refreshing={refreshingClaudeCatalog}
+                    fallbackVendor={providerLabel(selectedClaudeProvider)}
                     dataAttr={{ 'data-claude-model': key }}
                   />
                 </div>
@@ -955,10 +1124,14 @@ export function ModelsPage({ active }: Props): React.ReactElement {
                     <ModelPicker
                       value={codexModelValue}
                       disabled={!codexConfig}
+                      emptyLabel={codexMissingKey ? t('当前服务尚未填写密钥') : undefined}
+                      footerActions={codexModelFooter}
                       catalog={codexChoiceCatalog}
                       onChange={handleCodexModelChange}
                       noteFor={codexModelNote}
-
+                      onRefresh={handleRefreshCodexCatalog}
+                      refreshing={refreshingCodexCatalog}
+                      fallbackVendor={selectedCodexProvider ? providerLabel(selectedCodexProvider) : codexProviderId === null ? t('ChatGPT 官方登录') : undefined}
                       dataAttr={{ 'data-codex-model': '' }}
                     />
               </div>
@@ -973,12 +1146,12 @@ export function ModelsPage({ active }: Props): React.ReactElement {
                 onUpdate={handleEnhancementsUpdate}
                 onAfterUpdate={() => {
                   const generation = providerSwitchGeneration.current.codex;
-                  void Promise.all([bridge.api.getCodexConfig(), bridge.api.getModelServices()])
-                    .then(([config, nextServices]) => {
+                  void bridge.api.getCodexConfig()
+                    .then(config => {
                       if (generation !== providerSwitchGeneration.current.codex) return;
                       const pending = unsavedCodexChoice.current;
                       setCodexConfig(pending?.providerId === codexProviderId ? pending.config : config);
-                      bridge.patch({ codexConfig: config, modelServices: nextServices });
+                      bridge.patch({ codexConfig: config });
                     })
                     .catch(() => undefined);
                 }}

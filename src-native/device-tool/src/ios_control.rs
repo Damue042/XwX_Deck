@@ -7,24 +7,65 @@ use std::{io::Cursor, path::PathBuf, time::Duration};
 use tokio::{net::UnixStream, time::timeout};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
-const DEFAULT_BUNDLE: &str = "app.xwxdeck.device.xctrunner";
+pub const BUNDLE: &str = "app.xwxdeck.device.xctrunner";
 pub const IMAGE_PORT: u16 = 18102;
 pub(super) const CONTROL_PORT: u16 = 18101;
+pub const PHONE_STOPPED: &str = "调试已在 iPhone 上停止。请从 Mac 开始新的调试。";
 
-fn bundle_file(device: &str) -> Result<PathBuf> {
-    crate::identifier(device).map_err(|e| e.to_string())?;
-    let home = std::env::var_os("HOME").ok_or("找不到用户目录")?;
-    Ok(PathBuf::from(home)
-        .join("Library/Application Support/xwx-deck/device-runners")
-        .join(device))
+pub fn configured_bundle() -> Option<String> {
+    std::env::var("XWX_PHONE_BUNDLE_ID")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
-pub fn bundle_id(device: &str) -> Result<String> {
-    match std::fs::read_to_string(bundle_file(device)?) {
-        Ok(id) => Ok(id),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DEFAULT_BUNDLE.to_owned()),
-        Err(e) => Err(e.into()),
+pub fn is_helper_bundle(bundle: &str) -> bool {
+    if let Some(custom) = configured_bundle() {
+        if bundle == custom {
+            return true;
+        }
     }
+    bundle == BUNDLE
+        || bundle
+            .strip_prefix(BUNDLE)
+            .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+}
+
+pub(super) fn select_helper_bundle<'a>(
+    bundles: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let custom = configured_bundle();
+    let mut exact = None;
+    let mut suffixed: Vec<&'a str> = Vec::new();
+    for id in bundles {
+        if custom.as_deref() == Some(id) {
+            return Some(id);
+        }
+        if id == BUNDLE {
+            exact = Some(id);
+        } else if id
+            .strip_prefix(BUNDLE)
+            .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+        {
+            suffixed.push(id);
+        }
+    }
+    if let Some(id) = exact {
+        return Some(id);
+    }
+    suffixed.sort_unstable();
+    suffixed.into_iter().next()
+}
+
+fn resolved_bundle(device: &str) -> String {
+    if let Ok(apps) = crate::mcp::runner_apps(device) {
+        if let Some(id) =
+            crate::mcp::find_helper_app(&apps).and_then(|app| app["bundleIdentifier"].as_str())
+        {
+            return id.to_owned();
+        }
+    }
+    configured_bundle().unwrap_or_else(|| BUNDLE.to_owned())
 }
 
 pub fn managed() -> bool {
@@ -144,6 +185,10 @@ async fn core_device_address(device: &str) -> Result<std::net::Ipv6Addr> {
     if !info["hardwareProperties"]["udid"]
         .as_str()
         .is_some_and(|id| id.eq_ignore_ascii_case(device))
+        || !matches!(
+            link["transportType"].as_str(),
+            Some("localNetwork" | "wireless")
+        )
         || link["pairingState"] != "paired"
         || link["tunnelState"] != "connected"
     {
@@ -182,16 +227,31 @@ pub async fn wired_id(device: &str) -> Result<Option<u64>> {
 
 pub async fn tunnel(device: &str, port: u16) -> Result<Box<dyn DeviceStream>> {
     let Some(id) = wired_id(device).await? else {
-        if let Some(ip) = crate::ios_wifi::address(device)? {
-            return Ok(Box::new(crate::ios_wifi::channel(device, ip, port).await?));
+        let saved = crate::ios_wifi::address(device);
+        let limit = if matches!(saved, Ok(Some(_))) {
+            Duration::from_millis(900)
+        } else {
+            Duration::from_secs(10)
+        };
+        let system = timeout(limit, async {
+            let address = core_device_address(device).await?;
+            Ok::<_, Error>(tokio::net::TcpStream::connect((address, port)).await?)
+        })
+        .await;
+        let system_error = match system {
+            Ok(Ok(stream)) => return Ok(Box::new(stream)),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "连接 Apple 无线通道超时".into(),
+        };
+        if let Some(ip) = saved? {
+            return crate::ios_wifi::channel(device, ip, port)
+                .await
+                .map(|stream| Box::new(stream) as Box<dyn DeviceStream>)
+                .map_err(|error| {
+                    format!("{system_error}；已保存的无线地址也未连接：{error}").into()
+                });
         }
-        let address = core_device_address(device).await?;
-        let stream = timeout(
-            Duration::from_secs(4),
-            tokio::net::TcpStream::connect((address, port)),
-        )
-        .await??;
-        return Ok(Box::new(stream));
+        return Err(system_error.into());
     };
     let (stream, reply) = mux(Dictionary::from_iter([
         ("MessageType", Plist::from("Connect")),
@@ -246,8 +306,39 @@ pub async fn running(device: &str) -> bool {
     request(device, "GET", "/status", None)
         .await
         .is_ok_and(|v| {
-            bundle_id(device).is_ok_and(|id| v["build"]["productBundleIdentifier"] == id)
+            v["build"]["productBundleIdentifier"]
+                .as_str()
+                .is_some_and(is_helper_bundle)
         })
+}
+
+/// Reports the actual transport to the home page. Older assistants do not expose this route.
+pub async fn phone_home(device: &str, mut state: Value) -> Option<bool> {
+    static COMPUTER_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let name = COMPUTER_NAME.get_or_init(|| {
+        std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default()
+    });
+    state["mac"] = json!(name);
+    timeout(Duration::from_secs(2), async {
+        state["transport"] = json!(if wired_id(device).await.ok()?.is_some() {
+            "usb"
+        } else {
+            "wifi"
+        });
+        request(device, "POST", "/xwx/home", Some(state))
+            .await
+            .ok()?["stopped"]
+            .as_bool()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn launch_error(reason: &str) -> String {
@@ -276,8 +367,11 @@ pub async fn unlock_if_locked(device: &str) {
     }
 }
 
-fn reported_wifi(status: &Value, bundle: &str) -> Option<std::net::IpAddr> {
-    if status["build"]["productBundleIdentifier"] != bundle {
+fn reported_wifi(status: &Value) -> Option<std::net::IpAddr> {
+    if !status["build"]["productBundleIdentifier"]
+        .as_str()
+        .is_some_and(is_helper_bundle)
+    {
         return None;
     }
     let ip: std::net::Ipv4Addr = status["ios"]["ip"].as_str()?.parse().ok()?;
@@ -292,11 +386,14 @@ async fn learn_wifi(device: &str) -> Result<()> {
         return Ok(());
     };
     let status = request(device, "GET", "/status", None).await?;
-    if let Some(ip) = reported_wifi(&status, &bundle_id(device)?) {
+    if let Some(ip) = reported_wifi(&status) {
         if wired_id(device).await? == Some(usb) && trusted(device)? {
             crate::ios_wifi::save_address(device, ip).await?;
         }
-    } else if status["build"]["productBundleIdentifier"] != bundle_id(device)? {
+    } else if !status["build"]["productBundleIdentifier"]
+        .as_str()
+        .is_some_and(is_helper_bundle)
+    {
         return Err("手机尚未运行 XwX Phone".into());
     }
     Ok(())
@@ -332,7 +429,12 @@ pub async fn stop_if_idle(device: &str) -> Result<()> {
     let Some(_idle) = crate::helper_usage::idle(device)? else {
         return Ok(());
     };
-    let stopped = stop_helper(device).await;
+    let stopped = if phone_home(device, json!({})).await == Some(true) {
+        // The phone already closed both debug channels. Keep its handoff screen visible.
+        Ok(())
+    } else {
+        stop_helper(device).await
+    };
     let closed = crate::ios_wifi::close_existing(device).await;
     stopped.and(closed)
 }
@@ -347,12 +449,7 @@ pub async fn stop_helper(device: &str) -> Result<()> {
         return crate::ios_wifi::stop_runner(device).await;
     }
     let apps = crate::mcp::runner_apps(device).map_err(|e| e.to_string())?;
-    let bundle = bundle_id(device)?;
-    let Some(dir) = apps["result"]["apps"]
-        .as_array()
-        .and_then(|apps| apps.iter().find(|a| a["bundleIdentifier"] == bundle))
-        .and_then(|a| a["url"].as_str())
-    else {
+    let Some(dir) = crate::mcp::find_helper_app(&apps).and_then(|a| a["url"].as_str()) else {
         return Ok(());
     };
     let procs = core_device_info(device, "processes").await?;
@@ -463,15 +560,20 @@ pub(super) fn runner_environment(bind: &str, bundle: &str) -> Value {
 async fn launch(device: &str) -> Result<()> {
     let bind = match wired_id(device).await? {
         Some(_) => "127.0.0.1".to_owned(),
-        None => {
-            if let Some(ip) = crate::ios_wifi::address(device)? {
-                crate::ios_wifi::launch(device, ip).await?;
-                return wait_for_runner(device).await;
+        None => match core_device_address(device).await {
+            Ok(address) => address.to_string(),
+            Err(system_error) => {
+                if let Some(ip) = crate::ios_wifi::address(device)? {
+                    crate::ios_wifi::launch(device, ip).await.map_err(|error| {
+                        format!("{system_error}；通过已保存的无线地址启动助手失败：{error}")
+                    })?;
+                    return wait_for_runner(device).await;
+                }
+                return Err(system_error);
             }
-            core_device_address(device).await?.to_string()
-        }
+        },
     };
-    let bundle = bundle_id(device)?;
+    let bundle = resolved_bundle(device);
     let env = runner_environment(&bind, &bundle).to_string();
     let out = tokio::process::Command::new("/usr/bin/xcrun")
         .args([
@@ -523,34 +625,16 @@ pub async fn install(device: &str) -> Result<()> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
     }
-    let mut apps = std::fs::read_dir(dest.path().join("Payload"))?
-        .collect::<std::io::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|e| {
-            e.file_type().is_ok_and(|t| t.is_dir())
-                && e.path().extension().is_some_and(|ext| ext == "app")
-        });
-    let app = apps.next().ok_or("IPA 中没有找到手机助手")?.path();
-    if apps.next().is_some() {
-        return Err("请选择仅包含一个手机助手的 IPA".into());
-    }
-    let info = Plist::from_file(app.join("Info.plist"))?;
-    let info = info.as_dictionary().ok_or("无效的手机助手 Info.plist")?;
-    let bundle = info
-        .get("CFBundleIdentifier")
-        .and_then(Plist::as_string)
-        .filter(|id| {
-            id.ends_with(".xctrunner")
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    let payload_dir = dest.path().join("Payload");
+    let app_bundle = std::fs::read_dir(&payload_dir)
+        .ok()
+        .and_then(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "app"))
         })
-        .ok_or("请选择已签名的 WebDriverAgent Runner IPA")?;
-    if info.get("CFBundleExecutable").and_then(Plist::as_string)
-        != Some("WebDriverAgentRunner-Runner")
-    {
-        return Err("请选择 WebDriverAgentRunner 测试助手".into());
-    }
+        .unwrap_or_else(|| payload_dir.join("XwXDevice.app"));
     let out = tokio::process::Command::new("/usr/bin/xcrun")
         .args([
             "devicectl",
@@ -562,7 +646,7 @@ pub async fn install(device: &str) -> Result<()> {
             "--timeout",
             "90",
         ])
-        .arg(&app)
+        .arg(app_bundle)
         .output()
         .await?;
     if !out.status.success() {
@@ -572,12 +656,6 @@ pub async fn install(device: &str) -> Result<()> {
         )
         .into());
     }
-    let file = bundle_file(device)?;
-    let dir = file.parent().ok_or("手机助手目录无效")?;
-    std::fs::create_dir_all(dir)?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    std::io::Write::write_all(temp.as_file_mut(), bundle.as_bytes())?;
-    temp.persist(file)?;
     ensure(device).await
 }
 
@@ -690,17 +768,41 @@ mod wifi_tests {
         let status =
             |bundle, ip| json!({"build":{"productBundleIdentifier":bundle},"ios":{"ip":ip}});
         assert_eq!(
-            reported_wifi(&status(DEFAULT_BUNDLE, "10.1.2.3"), DEFAULT_BUNDLE),
+            reported_wifi(&status(BUNDLE, "10.1.2.3")),
             Some([10, 1, 2, 3].into())
         );
-        for ip in ["0.0.0.0", "127.0.0.1", "255.255.255.255", "224.0.0.1", ""] {
-            assert_eq!(
-                reported_wifi(&status(DEFAULT_BUNDLE, ip), DEFAULT_BUNDLE),
-                None
-            );
-        }
         assert_eq!(
-            reported_wifi(&status("other.runner", "10.1.2.3"), DEFAULT_BUNDLE),
+            reported_wifi(&status(
+                "app.xwxdeck.device.xctrunner.TEAM123456",
+                "10.1.2.4"
+            )),
+            Some([10, 1, 2, 4].into())
+        );
+        for ip in ["0.0.0.0", "127.0.0.1", "255.255.255.255", "224.0.0.1", ""] {
+            assert_eq!(reported_wifi(&status(BUNDLE, ip)), None);
+        }
+        assert_eq!(reported_wifi(&status("other.runner", "10.1.2.3")), None);
+        assert_eq!(
+            reported_wifi(&status("app.xwxdeck.device.xctrunnerfake", "10.1.2.3")),
+            None
+        );
+    }
+
+    #[test]
+    fn selects_exact_helper_bundle_before_self_signed_team_suffix() {
+        assert_eq!(
+            select_helper_bundle(["app.xwxdeck.device.xctrunner.ZZZZ9999", BUNDLE]),
+            Some(BUNDLE)
+        );
+        assert_eq!(
+            select_helper_bundle(["com.example.other", "app.xwxdeck.device.xctrunner.ABC12345"]),
+            Some("app.xwxdeck.device.xctrunner.ABC12345")
+        );
+        assert_eq!(
+            select_helper_bundle([
+                "app.xwxdeck.device.xctrunner.",
+                "app.xwxdeck.device.xctrunnerfake"
+            ]),
             None
         );
     }

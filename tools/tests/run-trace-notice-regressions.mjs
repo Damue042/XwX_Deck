@@ -53,6 +53,7 @@ function fixture(runtime) {
     require(id) {
       if (id === 'react') return react;
       if (id === '@/bridge/store') return { useBridge: () => bridge, BridgeProvider: 'bridge' };
+      if (id === '@/bridge/api') return { isDesktop: () => true };
       if (id === '@/lib/toast') return {
         ToastProvider: 'toast', closeToast() {}, clearLifecycleNotice() {}, showToast() {},
         showLifecycleNotice: notice => notices.push(notice)
@@ -161,3 +162,13 @@ assert.equal(lifecycle.traceStoppedNotice(false).message, 'Trace 已关闭');
 assert.equal(lifecycle.traceStoppedNotice(false).action, undefined);
 assert.equal(lifecycle.traceStoppedNotice(true, undefined, dependency).action, 'stop-trace');
 console.log('PASS stopped dependent routes explain unavailability, preserve choices and offer Trace without changing ordinary stop or failure actions');
+
+const restoredStop = lifecycle.traceStoppedNotice(false, undefined, undefined, false, 'ChatGPT 已恢复原配置');
+assert.equal(restoredStop.message, 'ChatGPT 已恢复原配置');
+assert.equal(restoredStop.type, 'success');
+assert.equal(lifecycle.traceStoppedNotice(true, undefined, undefined, false, 'ChatGPT 已恢复原配置').message, 'Trace 关闭未完成',
+  'an interrupted stop keeps its failure message');
+const restoredDependency = lifecycle.traceStoppedNotice(false, undefined, dependency, false, '客户端已恢复原配置');
+assert.equal(restoredDependency.message, '客户端已恢复原配置');
+assert.match(restoredDependency.description, /模型选择和登录设置已保留.*重新开启 Trace/);
+console.log('PASS a successful stop reports the restored clients while keeping failure and dependent-route guidance');

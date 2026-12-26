@@ -48,6 +48,16 @@ fn decode(compressed: &[u8], original_len: usize) -> Result<String, String> {
 }
 
 include!(concat!(env!("OUT_DIR"), "/embedded-assets.rs"));
+include!(concat!(env!("OUT_DIR"), "/embedded-smoke.rs"));
+
+/// Development smoke script by file name; decoded only when a smoke run asks for it.
+pub(crate) fn smoke_script(name: &str) -> String {
+    SMOKE
+        .iter()
+        .find(|(candidate, _, _)| *candidate == name)
+        .and_then(|(_, compressed, len)| decode(compressed, *len).ok())
+        .unwrap_or_default()
+}
 
 pub(crate) const VIEWER_THEME_MARKER: &str = "<!--xwx-native-viewer-theme-->";
 
@@ -112,6 +122,33 @@ mod tests {
         ] {
             assert_eq!(decoded.unwrap().as_bytes(), original.as_bytes());
         }
+    }
+
+    #[test]
+    fn every_smoke_script_decodes_to_its_source_bytes() {
+        assert!(!SMOKE.is_empty(), "smoke scripts must stay embedded");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for entry in SMOKE {
+            let (name, compressed, len) = *entry;
+            let text = decode(compressed, len)
+                .unwrap_or_else(|error| panic!("{name} must decode: {error}"));
+            let source = ["tools/native", "tools/native/edition"]
+                .iter()
+                .map(|directory| root.join(directory).join(name))
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| panic!("{name} must exist on disk"));
+            assert_eq!(
+                text,
+                std::fs::read_to_string(&source).unwrap(),
+                "{name} must keep every source byte"
+            );
+            assert!(
+                text.ends_with('\n'),
+                "{name} must keep its trailing newline"
+            );
+            assert_eq!(smoke_script(name), text, "{name} must decode by name");
+        }
+        assert_eq!(smoke_script("missing-smoke.js"), "");
     }
 
     #[test]

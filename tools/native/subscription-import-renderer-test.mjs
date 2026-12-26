@@ -23,7 +23,7 @@ const item=(fingerprint,name,status,accountKind)=>({fingerprint,name,status,acco
 const preview={targetDigest:'before',sources:[{source:'magpie-accounts',path:'/fixture/logins.json',name:'Magpie',found:true,error:'',items:[item('official','Official','new','official'),item('api','API','new','api'),item('paused','Paused','paused','api'),item('expired','Expired','needs-login','official'),item('existing','Existing','existing','official')]},{source:'magpie',path:'/fixture/providers.json',name:'Magpie',found:true,error:'',items:[item('service','Service','new')]}]};
 const fixture={api:{previewConfigurationImport:async()=>{if(scanFail)throw Error('读取失败，请重新检测');return structuredClone(preview)},importConfigurations:async input=>{writes.push(input);if(fail)throw Error('保存失败');return{providers:{active:{codex:null},connections:[]},added:['Service'],addedAccounts:['Official','Expired']}}},patch:()=>{}};
 globalThis.__importFixture={fixture,notices};
-const result=await esbuild.build({entryPoints:[resolve(base,'src/renderer/features/settings/ImportConfigurations.tsx')],bundle:true,platform:'node',format:'cjs',write:false,alias:{'@':resolve(base,'src/renderer')},external:['react','react/*','react-dom','react-dom/*'],plugins:[{name:'fixture',setup(build){build.onResolve({filter:/^@\/(bridge\/store|lib\/i18n|lib\/toast)$/},args=>({path:args.path,namespace:'fixture'}));build.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:args.path.endsWith('store')?'export const useBridge=()=>globalThis.__importFixture.fixture':args.path.endsWith('i18n')?'export const t=(s,...args)=>s.replace(/\\{(\\d+)\\}/g,(_,n)=>args[n]??_);export const getLanguage=()=>"zh-CN";export const useLanguage=()=>{}':'export const showToast=(...v)=>globalThis.__importFixture.notices.push(v);export const openBackups=()=>{};export const showErrorToast=(...v)=>globalThis.__importFixture.notices.push(v);'}));}}]});
+const result=await esbuild.build({entryPoints:[resolve(base,'src/renderer/features/settings/ImportConfigurations.tsx')],bundle:true,platform:'node',format:'cjs',write:false,alias:{'@':resolve(base,'src/renderer')},external:['react','react/*','react-dom','react-dom/*'],plugins:[{name:'fixture',setup(build){build.onResolve({filter:/^@\/(bridge\/store|lib\/i18n|lib\/toast)$/},args=>({path:args.path,namespace:'fixture'}));build.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:args.path.endsWith('store')?'export const useBridge=()=>globalThis.__importFixture.fixture':args.path.endsWith('i18n')?'export const t=(s,...args)=>s.replace(/\\{(\\d+)\\}/g,(_,n)=>args[n]??_);export const getLanguage=()=>"zh-CN";export const useLanguage=()=>{}':'export const showToast=(...v)=>globalThis.__importFixture.notices.push(v);export const openBackups=()=>{};export const showErrorToast=(...v)=>globalThis.__importFixture.notices.push(v);export const openConfiguration=()=>{};export const openDiagnosticFeedback=()=>{};'}));}}]});
 const mod={exports:{}};new Function('require','module','exports',result.outputFiles[0].text)(require,mod,mod.exports);const root=createRoot(document.getElementById('root'));
 const busy=()=>{};await act(async()=>root.render(React.createElement(mod.exports.ImportConfigurations,{visible:true,onBack:()=>{},onBusyChange:busy,onImported:r=>results.push(r),onboarding:true,actionsContainer:document.getElementById('actions')})));
 const check=name=>document.querySelector('input[aria-label="导入 Magpie '+name+'"]');
@@ -66,6 +66,21 @@ try{
  await act(async()=>primary().click());assert.equal(results.length,beforeResults);assert.equal(client('codex').getAttribute('aria-pressed'),'true');fail=false;
  await act(async()=>primary().click());assert.deepEqual(writes.at(-1).clients,['codex']);assert.deepEqual(writes.at(-1).fingerprints,[]);assert.deepEqual(patches.at(-1).modelClients,['qwen-code','codex']);assert.equal(results.length,beforeResults+1);
  console.log('PASS failed refresh preserves usable cached choices; failed confirmation retains selection; client-only confirmation patches model tabs before completing');
+ const originalPreview = fixture.api.previewConfigurationImport;
+ let rejectPreview;
+ fixture.api.previewConfigurationImport = () => new Promise((_, reject) => { rejectPreview = reject; });
+ for (const failedPreview of [false,true]) {
+   await renderImport('independent-client-' + failedPreview);
+   if (failedPreview) await act(async () => rejectPreview(Error('配置已在外部修改')));
+   assert.equal(client('codex').getAttribute('aria-pressed'),'true');
+   assert.equal(primary().disabled,false);
+   await act(async () => primary().click());
+   assert.deepEqual(writes.at(-1).clients,['codex']);
+   assert.deepEqual(writes.at(-1).fingerprints,[]);
+   if (!failedPreview) await act(async () => rejectPreview(Error('late preview')));
+ }
+ fixture.api.previewConfigurationImport = originalPreview;
+ console.log('PASS detected clients can be confirmed while the configuration preview is pending or failed');
  await renderImport('cancel-enrollment');await act(async()=>client('codex').click());const beforeCancel=writes.length;await act(async()=>document.querySelector('.configuration-import-actions .btn:not(.primary)').click());assert.equal(writes.length,beforeCancel);
  await renderImport('reopen-enrollment');assert.equal(client('codex').getAttribute('aria-pressed'),'true');
  await renderImport('onboarding-enrollment',{onboarding:true});assert.equal(primary().textContent,'确认并继续');await act(async()=>primary().click());assert.deepEqual(writes.at(-1).clients,['codex']);

@@ -1,12 +1,21 @@
 use super::*;
-use std::collections::VecDeque;
 impl Sync {
     pub fn discover_workspace(&self, input: &Value) -> Result<Value> {
-        let selected = match self.expand(text(input, "selectedPath")) {
-            Ok(p) if p.is_dir() => p,
+        let mut cache = PathCache::default();
+        let anchor = match self.resolve_anchor(text(input, "selectedPath"), Some(&mut cache)) {
+            Ok(anchor) if anchor.root.is_dir() => anchor,
             _ => return Ok(Value::Null),
         };
-        let mut queue = VecDeque::from([(selected.clone(), 0usize)]);
+        let selected = anchor.root;
+        let isolated_root = if self.isolated {
+            self.canonical_app_root(Some(&mut cache)).ok()
+        } else {
+            None
+        };
+        let mut visited_canon = HashSet::new();
+        visited_canon.insert(normalize_canonical_key(&anchor.canonical));
+        let mut queue = vec![(selected.clone(), 0usize)];
+        let mut head = 0usize;
         let mut visited = 0;
         let mut found = None;
         if selected
@@ -15,43 +24,50 @@ impl Sync {
         {
             found = Some(selected.clone());
         }
-        while found.is_none() && visited < 256 {
-            let Some((current, depth)) = queue.pop_front() else {
-                break;
-            };
+        while found.is_none() && visited < 256 && head < queue.len() {
+            let (current, depth) = queue[head].clone();
+            head += 1;
             visited += 1;
             let Ok(entries) = fs::read_dir(current) else {
                 continue;
             };
-            let mut entries = entries.filter_map(|e| e.ok()).collect::<Vec<_>>();
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                if !entry
-                    .file_type()
-                    .is_ok_and(|k| k.is_dir() && !k.is_symlink())
+            let mut paths = entries
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .collect::<Vec<_>>();
+            paths.sort();
+            for path in paths {
+                if !fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if isolated_root
+                    .as_deref()
+                    .is_some_and(|root| !canonical_starts_with(&canon, root))
                 {
                     continue;
                 }
-                let path = entry.path();
-                if entry
+                if path
                     .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("AICodingConfig")
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("AICodingConfig"))
                 {
                     found = Some(path);
                     break;
                 }
-                if depth < 4 {
-                    queue.push_back((path, depth + 1));
+                if depth < 4 && visited_canon.insert(normalize_canonical_key(&canon)) {
+                    queue.push((path, depth + 1));
                 }
             }
         }
         let Some(primary) = found else {
             return Ok(Value::Null);
         };
-        let client = primary.parent().ok_or("来源缺少父目录")?;
-        Ok(
-            json!({"workspaceRoot":if selected==primary{client}else{&selected},"clientRoot":client,"primarySource":primary}),
-        )
+        let parent = primary.parent().ok_or("来源缺少父目录")?;
+        Ok(json!({
+            "workspaceRoot": if selected == primary { parent } else { &selected },
+            "clientRoot": parent,
+            "primarySource": primary
+        }))
     }
 }

@@ -12,6 +12,8 @@ pub(super) fn group(id: &str) -> &'static str {
 pub(super) fn platform(id: &str) -> &'static str {
     if id.starts_with("cursor-") {
         "cursor"
+    } else if id.starts_with("kiro-") {
+        "kiro"
     } else if id.starts_with("claude-subscription-") {
         "claude"
     } else if id.starts_with("copilot-") {
@@ -70,6 +72,7 @@ pub(super) struct Pool {
     expected_disk: Arc<std::sync::Mutex<Option<String>>>,
     policies: Arc<std::sync::Mutex<HashMap<String, Policy>>>,
     runtime: Arc<std::sync::Mutex<Runtime>>,
+    notices_tx: tokio::sync::broadcast::Sender<Value>,
 }
 pub(super) struct Lease {
     pool: Pool,
@@ -105,6 +108,7 @@ impl Pool {
             expected_disk: Arc::new(std::sync::Mutex::new(disk)),
             policies: Arc::new(std::sync::Mutex::new(policies)),
             runtime: Arc::new(std::sync::Mutex::new(Runtime::default())),
+            notices_tx: tokio::sync::broadcast::channel(32).0,
         })
     }
     pub fn save(&self, service: &str, policy: Policy) -> Result<()> {
@@ -115,6 +119,7 @@ impl Pool {
             "grok",
             "copilot",
             "cursor",
+            "kiro",
         ]
         .contains(&service)
             || ![
@@ -131,14 +136,19 @@ impl Pool {
         let mut policies = self.policies.lock().map_err(err)?;
         let mut expected = self.expected_disk.lock().map_err(err)?;
         let current = read(&self.path)?;
-        if current != *expected {
-            return Err("账号策略已在外部修改，原文件已保留。请重新打开应用后重试。".into());
-        }
-        let mut document: Value = current
-            .as_ref()
-            .map(|source| serde_json::from_str(source).map_err(err))
-            .transpose()?
-            .unwrap_or_else(|| json!({}));
+        let mut document: Value = match current.as_deref() {
+            Some(source) => match serde_json::from_str::<Value>(source) {
+                Ok(value) if value.is_object() => value,
+                _ => {
+                    let backup = self
+                        .path
+                        .with_extension(format!("before-repair-{}.json", millis()));
+                    let _ = write(&backup, source);
+                    json!({})
+                }
+            },
+            None => json!({}),
+        };
         if !document[service].is_object() {
             document[service] = json!({});
         }
@@ -191,7 +201,8 @@ impl Pool {
             "claude",
             "grok",
             "copilot",
-            "cursor"
+            "cursor",
+            "kiro"
         ]
         .into_iter()
         .map(|service| (service, policies.get(service).cloned().unwrap_or_default()))
@@ -322,6 +333,13 @@ impl Pool {
         if state.notices.len() > 16 {
             state.notices.remove(0);
         }
+        drop(state);
+        let _ = self
+            .notices_tx
+            .send(json!({"message":message,"type":"info"}));
+    }
+    pub fn subscribe_notices(&self) -> tokio::sync::broadcast::Receiver<Value> {
+        self.notices_tx.subscribe()
     }
     pub fn notices(&self) -> Value {
         json!(self.runtime.lock().unwrap().notices)
@@ -350,7 +368,11 @@ impl Pool {
         if state.affinity.len() > 4096 {
             state.affinity.clear();
         }
-        let key = format!("{service}:{session}");
+        let key = if session.starts_with("response:") {
+            format!("{service}:{session}")
+        } else {
+            format!("{service}:{preferred}:{session}")
+        };
         let mut candidates: Vec<String> = accounts["accounts"]
             .as_array()
             .into_iter()
@@ -522,7 +544,7 @@ impl Pool {
             return;
         }
         self.runtime.lock().unwrap().affinity.insert(
-            format!("{}:response:{id}", platform(account)),
+            format!("{}:response:{id}", group(account)),
             (account.into(), (millis() / 1000) as u64),
         );
     }
@@ -544,7 +566,9 @@ impl Pool {
         }
     }
     pub fn recovered(&self, id: &str) {
-        self.runtime.lock().unwrap().blocked.remove(id);
+        let mut state = self.runtime.lock().unwrap();
+        state.blocked.remove(id);
+        state.quota_errors.remove(id);
     }
     pub fn switched(&self, from: &str, to: &str, accounts: &Value) {
         let label = accounts["accounts"]
@@ -563,12 +587,15 @@ impl Pool {
         }
         state.serial += 1;
         let serial = state.serial;
-        state
-            .notices
-            .push(json!({"id":serial,"message":format!("订阅账号已切换到 {label}")}));
+        let message = format!("订阅账号已切换到 {label}");
+        state.notices.push(json!({"id":serial,"message":message}));
         if state.notices.len() > 16 {
             state.notices.remove(0);
         }
+        drop(state);
+        let _ = self
+            .notices_tx
+            .send(json!({"message":message,"type":"info"}));
     }
 }
 
@@ -581,6 +608,7 @@ mod tests {
             expected_disk: Arc::new(std::sync::Mutex::new(None)),
             policies: Arc::new(std::sync::Mutex::new(HashMap::new())),
             runtime: Arc::new(std::sync::Mutex::new(Runtime::default())),
+            notices_tx: tokio::sync::broadcast::channel(32).0,
         }
     }
     fn accounts() -> Value {
@@ -628,6 +656,49 @@ mod tests {
             runtime.affinity["chatgpt:response:completed-response"].0,
             "b"
         );
+    }
+
+    #[test]
+    fn explicit_account_switch_overrides_prior_session_affinity_for_another_preferred_account() {
+        let pool = pool();
+        let accounts = json!({"accounts":[
+            {"id":"official-chatgpt","platform":"chatgpt","status":"connected"},
+            {"id":"official-chatgpt-second","platform":"chatgpt","status":"connected"}
+        ]});
+        let attempted = HashSet::new();
+        let first = pool
+            .choose(
+                "official-chatgpt",
+                &accounts,
+                "same-thread",
+                "gpt-5",
+                &attempted,
+            )
+            .unwrap();
+        assert_eq!(first.id, "official-chatgpt");
+        drop(first);
+        let switched = pool
+            .choose(
+                "official-chatgpt-second",
+                &accounts,
+                "same-thread",
+                "gpt-5",
+                &attempted,
+            )
+            .unwrap();
+        assert_eq!(switched.id, "official-chatgpt-second");
+        drop(switched);
+        pool.bind_response("official-chatgpt-second", "resp-official-1");
+        let by_response = pool
+            .choose(
+                "official-chatgpt",
+                &accounts,
+                "response:resp-official-1",
+                "gpt-5",
+                &attempted,
+            )
+            .unwrap();
+        assert_eq!(by_response.id, "official-chatgpt-second");
     }
 
     #[test]

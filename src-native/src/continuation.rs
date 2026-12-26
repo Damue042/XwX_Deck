@@ -648,16 +648,73 @@ pub(super) fn save_stream(
         }
     }
     write(&dir.join("owners.json"), &ledger.to_string())?;
+    let now = SystemTime::now();
+    // Always evict expired, unreferenced snapshots inside the active session directory
+    // using the already-loaded ledger, without scanning other session directories.
+    {
+        let mut local_retained = std::collections::HashSet::new();
+        local_retained.insert(dir.join("owners.json"));
+        for key in ["latestResponse", "compactSource"] {
+            let name = text(&ledger, key);
+            if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                local_retained.insert(dir.join(format!("{name}.json")));
+            }
+        }
+        for file in fs::read_dir(&dir).map_err(err)? {
+            let file = file.map_err(err)?;
+            let path = file.path();
+            if local_retained.contains(&path) {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).map_err(err)?;
+            if meta.is_file()
+                && !meta.file_type().is_symlink()
+                && now
+                    .duration_since(meta.modified().map_err(err)?)
+                    .unwrap_or_default()
+                    > Duration::from_secs(86400)
+            {
+                fs::remove_file(path).map_err(err)?;
+            }
+        }
+    }
+    // Throttle full directory GC scans so ordinary LLM turns do not walk every
+    // session directory and re-parse every owners.json on every single response.
+    static GC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_GC: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let count_tick = GC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let run_gc = count_tick.is_multiple_of(32)
+        || LAST_GC
+            .lock()
+            .ok()
+            .is_none_or(|g| g.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)));
+    if !run_gc {
+        return Ok(());
+    }
+    if let Ok(mut g) = LAST_GC.lock() {
+        *g = Some(std::time::Instant::now());
+    }
     let mut entries = vec![];
     let mut retained = std::collections::HashSet::new();
+    const SESSION_RETENTION: Duration = Duration::from_secs(30 * 86400);
     for folder in fs::read_dir(root.join("continuations")).map_err(err)? {
         let folder = folder.map_err(err)?;
         if !folder.file_type().map_err(err)?.is_dir() {
             continue;
         }
         // The latest exact response and compact source are recoverable session
-        // state. Evict older snapshots, not the active checkpoint or provenance.
+        // state. Evict older snapshots and abandoned sessions older than 30 days.
         let owners = folder.path().join("owners.json");
+        let stale_session = folder.path() != dir
+            && fs::symlink_metadata(&owners)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > SESSION_RETENTION);
+        if stale_session {
+            let _ = fs::remove_dir_all(folder.path());
+            continue;
+        }
         if let Ok(Some(ledger)) = load(&owners) {
             retained.insert(owners);
             for key in ["latestResponse", "compactSource"] {
@@ -684,7 +741,7 @@ pub(super) fn save_stream(
         }
         if size > MAX_BYTES
             || count > 512
-            || SystemTime::now().duration_since(at).unwrap_or_default() > Duration::from_secs(86400)
+            || now.duration_since(at).unwrap_or_default() > Duration::from_secs(86400)
         {
             fs::remove_file(path).map_err(err)?;
             size = size.saturating_sub(len);

@@ -1,19 +1,31 @@
-//! Windows 上的 iPhone / iPad：经 Apple 驱动自带的 usbmuxd 和 CoreDevice 服务控制 iOS 27 真机，手机上不装应用。
+//! Windows 上的 iPhone / iPad：经 Apple 驱动自带的 usbmuxd 和 CoreDevice 服务控制 iOS 17.4 及以上的真机，手机上不装应用。
+//! iOS 27 起提供视频画面流；更早的系统连续截图。
 //! 画面协商、RTP 回执和 HID 报文参考 Pinky（Apache-2.0，https://github.com/DIYgod/pinky）。
 use idevice::{
     amfi::AmfiClient,
     core_device::{
-        build_frame_ack, build_liveness, build_pli, is_rtcp, AppServiceClient, ButtonState,
-        DisplayServiceClient, ImageFormat, IndigoHidClient, KeyboardUsage, PasteboardServiceClient,
-        ReportBlock, RtpPacket, ScreenCaptureServiceClient, TouchscreenContact,
-        UniversalHidServiceClient, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
+        build_frame_ack, build_liveness, build_multitouch_report, build_pli,
+        build_touchscreen_report, is_rtcp, AppServiceClient, ButtonState, CoreDeviceServiceClient,
+        DisplayServiceClient, HidSurface, ImageFormat, IndigoHidClient, KeyboardUsage,
+        PasteboardServiceClient, ReportBlock, RtpPacket, ScreenCaptureServiceClient,
+        TouchscreenContact, UniversalHidServiceClient, DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
+        TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
     },
     core_device_proxy::CoreDeviceProxy,
     cryptexd::{install_ddi, installed_ddi, Cryptex1Assets},
     lockdown::LockdownClient,
+    mobile_image_mounter::ImageMounter,
+    pcapd::{DevicePacket, PcapdClient},
     provider::{IdeviceProvider, RsdProvider},
+    remote_pairing::{
+        connect_tls_psk_tunnel_native, RemotePairingClient, RemotePairingLockdownService,
+        RpPairingFile, RpPairingSocket,
+    },
     rsd::RsdHandshake,
-    tcp::handle::{AdapterHandle, UdpSocketHandle},
+    tcp::{
+        adapter::Adapter,
+        handle::{AdapterHandle, UdpSocketHandle},
+    },
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice},
     xpc::{Dictionary, XPCObject},
     IdeviceError, IdeviceService, ReadWrite, RsdService,
@@ -22,12 +34,13 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     io::Write,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, LazyLock, Mutex as StdMutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::broadcast, sync::Mutex, time::timeout};
 
@@ -35,6 +48,14 @@ pub type R<T> = std::result::Result<T, String>;
 type Box2 = Box<dyn ReadWrite>;
 const LABEL: &str = "XwX Deck";
 const DISPLAY_SERVICE: &str = "com.apple.coredevice.displayservice";
+const DEVICE_INFO_SERVICE: &str = "com.apple.coredevice.deviceinfo";
+/// iOS 17 起手机在局域网上提供 RemotePairing 服务，Windows 拔线后用它建立开发者通道。
+const REMOTE_PAIRING_PORT: u16 = 49152;
+/// 无线配对 24 小时未连接后自动移除本机证书与连接地址，避免公用测试机长期保留无线连接权限。
+const WIRELESS_PAIRING_TTL_SECS: u64 = 24 * 60 * 60;
+/// 过期状态提示在设备列表中最多保留 7 天（不含任何连接凭证或地址），超时自动清理。
+const EXPIRED_NOTICE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+const NOT_FOUND: &str = "没有找到这台设备，请插上数据线并解锁。";
 pub const DRIVER_MISSING: &str =
     "连接 iPhone 需要 Apple 的驱动。请从 Microsoft Store 安装「Apple 设备」（或安装 iTunes），然后重新插上手机。";
 
@@ -48,10 +69,10 @@ async fn mux() -> R<UsbmuxdConnection> {
         .map_err(|_| DRIVER_MISSING.to_owned())
 }
 
-/// usbmuxd 里的手机。同一台手机同时出现 USB 和网络连接时只保留 USB。
+/// usbmuxd 里用 USB 连接的手机。Apple 驱动不转发无线连接，无线手机由 [`remembered`] 提供。
 async fn listed() -> R<Vec<UsbmuxdDevice>> {
     let mut all = mux().await?.get_devices().await.map_err(err)?;
-    all.sort_by_key(|d| d.connection_type != Connection::Usb);
+    all.retain(|d| d.connection_type == Connection::Usb);
     let mut seen = Vec::<String>::new();
     all.retain(|d| {
         let fresh = !seen.contains(&d.udid);
@@ -66,20 +87,299 @@ async fn device(udid: &str) -> R<UsbmuxdDevice> {
         .await?
         .into_iter()
         .find(|d| d.udid == udid)
-        .ok_or_else(|| "没有找到这台设备，请插上数据线并解锁。".to_owned())
+        .ok_or_else(|| NOT_FOUND.to_owned())
 }
 
 fn provider(dev: &UsbmuxdDevice) -> idevice::provider::UsbmuxdProvider {
     dev.to_provider(UsbmuxdAddr::default(), LABEL)
 }
 
+// ---------- 无线续接 ----------
+
+/// 插线时记下的手机信息。拔线后用这些信息列出手机并经 Wi-Fi 重新建立通道。
+/// 过期后立即删除 `.rp` 证书并清空 `ip`，仅保留无凭证提示用于告知用户重新配对。
+#[derive(Clone)]
+struct Saved {
+    ip: Option<IpAddr>,
+    name: String,
+    model: String,
+    os: String,
+    last_used_at: u64,
+    expired_at: u64,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn file_mtime_secs(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn wireless_expired(last_used_at: u64, now_secs: u64) -> bool {
+    last_used_at == 0 || now_secs.saturating_sub(last_used_at) >= WIRELESS_PAIRING_TTL_SECS
+}
+
+fn remove_wireless_files_in(dir: &Path, udid: &str) {
+    for ext in ["json", "rp"] {
+        let _ = std::fs::remove_file(dir.join(format!("{udid}.{ext}")));
+    }
+}
+
+fn wifi_dir() -> R<PathBuf> {
+    let root = std::env::var_os("LOCALAPPDATA").ok_or("找不到本机应用数据目录")?;
+    Ok(PathBuf::from(root).join("XwX Deck/device-tool/ios-wifi"))
+}
+
+fn wifi_file(udid: &str, ext: &str) -> R<PathBuf> {
+    if udid.is_empty() || !udid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("设备编号无效".into());
+    }
+    Ok(wifi_dir()?.join(format!("{udid}.{ext}")))
+}
+
+impl Saved {
+    fn is_expired(&self) -> bool {
+        self.expired_at > 0 || self.ip.is_none()
+    }
+    fn load_record_in(dir: &Path, udid: &str, now_secs: u64) -> Option<Self> {
+        let path = dir.join(format!("{udid}.json"));
+        let v: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+        let text = |k: &str| v[k].as_str().unwrap_or("").to_owned();
+        let name = text("name");
+        let model = text("model");
+        let os = text("os");
+        let last_used_at = v["lastUsedAt"]
+            .as_u64()
+            .filter(|&ts| ts > 0)
+            .unwrap_or_else(|| file_mtime_secs(&path));
+        if let Some(expired_at) = v["expiredAt"].as_u64().filter(|&ts| ts > 0) {
+            let _ = std::fs::remove_file(dir.join(format!("{udid}.rp")));
+            if now_secs.saturating_sub(expired_at) >= EXPIRED_NOTICE_TTL_SECS {
+                remove_wireless_files_in(dir, udid);
+                return None;
+            }
+            return Some(Self {
+                ip: None,
+                name,
+                model,
+                os,
+                last_used_at,
+                expired_at,
+            });
+        }
+        if wireless_expired(last_used_at, now_secs) {
+            let _ = std::fs::remove_file(dir.join(format!("{udid}.rp")));
+            let stub = Self {
+                ip: None,
+                name,
+                model,
+                os,
+                last_used_at,
+                expired_at: now_secs,
+            };
+            let _ = stub.save_in(dir, udid);
+            return Some(stub);
+        }
+        let ip = v["ip"].as_str()?.parse().ok()?;
+        Some(Self {
+            ip: Some(ip),
+            name,
+            model,
+            os,
+            last_used_at,
+            expired_at: 0,
+        })
+    }
+    fn load_in(dir: &Path, udid: &str, now_secs: u64) -> Option<Self> {
+        let saved = Self::load_record_in(dir, udid, now_secs)?;
+        (!saved.is_expired()).then_some(saved)
+    }
+    fn load(udid: &str) -> Option<Self> {
+        if udid.is_empty() || !udid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return None;
+        }
+        Self::load_in(&wifi_dir().ok()?, udid, now_unix_secs())
+    }
+    fn save_in(&self, dir: &Path, udid: &str) -> R<()> {
+        std::fs::create_dir_all(dir).map_err(err)?;
+        let last_used_at = if self.last_used_at > 0 {
+            self.last_used_at
+        } else {
+            now_unix_secs()
+        };
+        let v = if self.is_expired() {
+            json!({
+                "name": self.name,
+                "model": self.model,
+                "os": self.os,
+                "lastUsedAt": last_used_at,
+                "expiredAt": if self.expired_at > 0 { self.expired_at } else { now_unix_secs() },
+            })
+        } else {
+            json!({
+                "ip": self.ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                "name": self.name,
+                "model": self.model,
+                "os": self.os,
+                "lastUsedAt": last_used_at,
+            })
+        };
+        std::fs::write(dir.join(format!("{udid}.json")), v.to_string()).map_err(err)
+    }
+    fn save(&self, udid: &str) -> R<()> {
+        let path = wifi_file(udid, "json")?;
+        let dir = path.parent().ok_or("找不到本机应用数据目录")?;
+        self.save_in(dir, udid)
+    }
+    fn touch(&mut self, udid: &str) {
+        if self.is_expired() {
+            return;
+        }
+        self.last_used_at = now_unix_secs();
+        let _ = self.save(udid);
+    }
+    fn row(&self, udid: &str, online: bool) -> Value {
+        let expires_at = self.last_used_at.saturating_add(WIRELESS_PAIRING_TTL_SECS);
+        if self.is_expired() {
+            return json!({
+                "id": udid, "platform": "ios", "name": if self.name.is_empty() { "Apple 设备" } else { &self.name },
+                "model": self.model, "os": self.os, "connection": "wifi", "endpoint": "",
+                "state": "expired", "setup": "", "wirelessExpiresAt": expires_at,
+                "detail": "超过 24 小时未连接，无线配对已自动移除，请插上数据线重新配对。",
+                "line": "", "status": "", "companion": false,
+            });
+        }
+        json!({
+            "id": udid, "platform": "ios", "name": if self.name.is_empty() { "Apple 设备" } else { &self.name },
+            "model": self.model, "os": self.os, "connection": "wifi",
+            "endpoint": self.ip.map(|ip| ip.to_string()).unwrap_or_default(),
+            "state": if online { "online" } else { "offline" }, "setup": "",
+            "wirelessExpiresAt": expires_at,
+            "detail": if online { "" } else { "手机不在当前网络。请确认手机已解锁并连接 Wi-Fi，或插上数据线。" },
+            "line": "", "status": "", "companion": false,
+        })
+    }
+}
+
+/// 已记住的无线设备（含 7 天内的无凭证已过期提示）；同时自动销毁超过 24 小时未连接的 `.rp` 证书。
+fn remembered_in(dir: &Path, now_secs: u64) -> Vec<(String, Saved)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    let mut rp_files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(udid) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("json") => {
+                if let Some(saved) = Saved::load_record_in(dir, &udid, now_secs) {
+                    kept.push((udid, saved));
+                }
+            }
+            Some("rp") => rp_files.push((udid, path)),
+            _ => {}
+        }
+    }
+    for (udid, rp_path) in rp_files {
+        let active = kept.iter().any(|(id, s)| id == &udid && !s.is_expired());
+        if !active && wireless_expired(file_mtime_secs(&rp_path), now_secs) {
+            let _ = std::fs::remove_file(rp_path);
+        }
+    }
+    kept
+}
+
+fn remembered() -> Vec<(String, Saved)> {
+    let Ok(dir) = wifi_dir() else {
+        return Vec::new();
+    };
+    remembered_in(&dir, now_unix_secs())
+}
+
+async fn reachable(ip: IpAddr) -> bool {
+    matches!(
+        timeout(
+            Duration::from_millis(800),
+            tokio::net::TcpStream::connect((ip, REMOTE_PAIRING_PORT))
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+/// 抓包看到的手机 Wi-Fi 发出包的源地址。
+fn sender_ip(p: &DevicePacket) -> Option<Ipv4Addr> {
+    let d = &p.data;
+    if !p.interface_name.starts_with("en")
+        || p.io != 1
+        || d.len() < 34
+        || d[12..14] != [8, 0]
+        || d[14] >> 4 != 4
+    {
+        return None;
+    }
+    let ip = Ipv4Addr::new(d[26], d[27], d[28], d[29]);
+    (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local()).then_some(ip)
+}
+
+/// 手机不会通过 USB 报告 Wi-Fi 地址。抓取手机发出的 Wi-Fi 包，逐个地址尝试建立无线通道。
+async fn learn_ip(
+    udid: &str,
+    provider: &dyn IdeviceProvider,
+    file: &mut RpPairingFile,
+) -> R<IpAddr> {
+    let mut capture = PcapdClient::connect(provider)
+        .await
+        .map_err(|e| format!("无法读取手机网络信息：{e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut tried = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(packet) = timeout(left, capture.next_packet()).await else {
+            break;
+        };
+        let Some(ip) = sender_ip(&packet.map_err(err)?) else {
+            continue;
+        };
+        if tried.contains(&ip) {
+            continue;
+        }
+        tried.push(ip);
+        if Tunnel::remote(udid, ip.into(), file).await.is_ok() {
+            return Ok(ip.into());
+        }
+    }
+    Err("没有找到可以连接的手机 Wi-Fi 地址。请确认手机已连接 Wi-Fi，且与电脑网络互通。".into())
+}
+
 struct Tunnel {
     handle: AdapterHandle,
     hs: RsdHandshake,
+    /// 无线通道的配对连接。通道使用期间保持打开。
+    control: Option<RemotePairingClient<RpPairingSocket<Box2>>>,
 }
 
 impl Tunnel {
-    async fn open(dev: &UsbmuxdDevice) -> R<Self> {
+    /// 插着线时走 USB，否则经 Wi-Fi 连接已记住的手机。
+    async fn open(udid: &str) -> R<Self> {
+        match listed().await?.into_iter().find(|d| d.udid == udid) {
+            Some(dev) => Self::usb(&dev).await,
+            None => Self::wifi(udid).await,
+        }
+    }
+
+    async fn usb(dev: &UsbmuxdDevice) -> R<Self> {
         let proxy = CoreDeviceProxy::connect(&provider(dev) as &dyn IdeviceProvider)
             .await
             .map_err(|e| format!("无法打开开发者通道：{e}"))?;
@@ -91,7 +391,82 @@ impl Tunnel {
         let hs = RsdHandshake::new(handle.connect_to_service_port(port).await.map_err(err)?)
             .await
             .map_err(err)?;
-        Ok(Self { handle, hs })
+        Ok(Self {
+            handle,
+            hs,
+            control: None,
+        })
+    }
+
+    async fn wifi(udid: &str) -> R<Self> {
+        let mut saved = Saved::load(udid).ok_or(NOT_FOUND)?;
+        let ip = saved.ip.ok_or(NOT_FOUND)?;
+        let mut file = RpPairingFile::read_from_file(wifi_file(udid, "rp")?)
+            .await
+            .map_err(|_| NOT_FOUND.to_owned())?;
+        let tunnel = Self::remote(udid, ip, &mut file).await?;
+        saved.touch(udid);
+        Ok(tunnel)
+    }
+
+    async fn remote(udid: &str, ip: IpAddr, file: &mut RpPairingFile) -> R<Self> {
+        let offline =
+            || "手机不在当前网络。请确认手机已解锁并连接 Wi-Fi，或插上数据线。".to_owned();
+        let wait = Duration::from_secs(8);
+        let tcp = timeout(
+            wait,
+            tokio::net::TcpStream::connect((ip, REMOTE_PAIRING_PORT)),
+        )
+        .await
+        .map_err(|_| offline())?
+        .map_err(|_| offline())?;
+        let mut control =
+            RemotePairingClient::new(RpPairingSocket::new(Box::new(tcp) as Box2), LABEL);
+        let port = timeout(wait, async {
+            control.attempt_pair_verify().await?;
+            control.validate_pairing(file).await?;
+            control.create_tcp_listener().await
+        })
+        .await
+        .map_err(|_| offline())?
+        .map_err(|e| format!("无线配对已失效，请插上数据线重新连接：{e}"))?;
+        let tcp = timeout(wait, tokio::net::TcpStream::connect((ip, port)))
+            .await
+            .map_err(|_| offline())?
+            .map_err(err)?;
+        let tunnel = timeout(
+            wait,
+            connect_tls_psk_tunnel_native(tcp, control.encryption_key()),
+        )
+        .await
+        .map_err(|_| offline())?
+        .map_err(|e| format!("无法打开无线开发者通道：{e}"))?;
+        let info = tunnel.info.clone();
+        let ours = info.client_address.parse().map_err(err)?;
+        let theirs = info.server_address.parse().map_err(err)?;
+        let inner: Box2 = Box::new(tunnel.into_inner());
+        let mut adapter = Adapter::new(Box::new(inner), ours, theirs);
+        adapter.set_mss((info.mtu as usize).saturating_sub(60));
+        let mut handle = adapter.to_async_handle();
+        let hs = timeout(wait, async {
+            RsdHandshake::new(handle.connect_to_service_port(info.server_rsd_port).await?).await
+        })
+        .await
+        .map_err(|_| offline())?
+        .map_err(err)?;
+        if hs
+            .properties
+            .get("UniqueDeviceID")
+            .and_then(|v| v.as_string())
+            != Some(udid)
+        {
+            return Err("这个地址上的手机不是所选设备。请插上数据线重新连接。".into());
+        }
+        Ok(Self {
+            handle,
+            hs,
+            control: Some(control),
+        })
     }
     /// 按服务名找到端口再建立连接，保持 future 可以跨线程。
     /// 返回装箱的 Send future，避免编译器在 tokio::spawn 里误判服务类型的生命周期。
@@ -110,6 +485,124 @@ impl Tunnel {
             T::from_stream(stream).await.map_err(err)
         })
     }
+
+    /// 读取当前点亮的内建屏幕。折叠屏等双屏设备有多个内建显示，展开内屏时外屏背光关闭。
+    async fn active_display(&self) -> Option<DisplayTarget> {
+        let port = self.hs.services.get(DEVICE_INFO_SERVICE)?.port;
+        let mut handle = self.handle.clone();
+        let value = timeout(Duration::from_secs(3), async {
+            let stream = handle.connect_to_service_port(port).await.ok()?;
+            let mut client = CoreDeviceServiceClient::new(stream).await.ok()?;
+            client
+                .invoke_with_plist(
+                    "com.apple.coredevice.feature.getdisplayinfo",
+                    plist::Dictionary::new(),
+                )
+                .await
+                .ok()
+        })
+        .await
+        .ok()??;
+        pick_active_display(&value)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisplayTarget {
+    id: i64,
+    primary: bool,
+    unique_id: Option<String>,
+    multiple_integrated: bool,
+}
+
+fn pick_active_display(value: &plist::Value) -> Option<DisplayTarget> {
+    let displays = value.as_dictionary()?.get("displays")?.as_array()?;
+    let integrated: Vec<&plist::Dictionary> = displays
+        .iter()
+        .filter_map(plist::Value::as_dictionary)
+        .filter(|d| {
+            let external = d.get("external").and_then(plist::Value::as_boolean);
+            let kind = d.get("type").and_then(plist::Value::as_dictionary);
+            let is_external_kind =
+                kind.is_some_and(|t| t.contains_key("external") || t.contains_key("wireless"));
+            external != Some(true)
+                && !is_external_kind
+                && d.get("displayId")
+                    .and_then(plist::Value::as_signed_integer)
+                    .is_some()
+        })
+        .collect();
+    let multiple_integrated = integrated.len() > 1;
+    let rank = |d: &plist::Dictionary| {
+        let active = d.get("active").and_then(plist::Value::as_boolean) == Some(true);
+        let lit = d
+            .get("backlightState")
+            .and_then(plist::Value::as_string)
+            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"));
+        let primary = d.get("primary").and_then(plist::Value::as_boolean) == Some(true);
+        (active && lit, active || lit, primary)
+    };
+    // `max_by_key` 在键相同时返回后面的元素，反转后保留原始顺序中的第一个最佳项。
+    let best = integrated.into_iter().rev().max_by_key(|d| rank(d))?;
+    let id = best.get("displayId")?.as_signed_integer()?;
+    let primary = best.get("primary").and_then(plist::Value::as_boolean) == Some(true);
+    let unique_id = best
+        .get("uniqueId")
+        .and_then(plist::Value::as_string)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(DisplayTarget {
+        id,
+        primary,
+        unique_id,
+        multiple_integrated,
+    })
+}
+
+fn extract_touchscreens(surfaces: &[HidSurface]) -> Vec<(u64, Option<String>)> {
+    surfaces
+        .iter()
+        .filter(|s| {
+            (s.primary_usage_page == Some(13) && s.primary_usage == Some(4))
+                || s.product
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("CoreDevice touchscreen("))
+        })
+        .map(|s| {
+            let unique_id = s
+                .product
+                .as_deref()
+                .and_then(|p| p.strip_prefix("CoreDevice touchscreen("))
+                .and_then(|p| p.strip_suffix(')'))
+                .filter(|id| !id.is_empty() && *id != "nil")
+                .map(str::to_owned);
+            (s.service_id, unique_id)
+        })
+        .collect()
+}
+
+fn pick_touchscreen_service(
+    touchscreens: &[(u64, Option<String>)],
+    active_unique_id: Option<&str>,
+) -> u64 {
+    if let Some(uid) = active_unique_id.filter(|s| !s.is_empty()) {
+        if let Some((service_id, _)) = touchscreens
+            .iter()
+            .find(|(_, id)| id.as_deref() == Some(uid))
+        {
+            return *service_id;
+        }
+    }
+    if touchscreens
+        .iter()
+        .any(|(id, _)| *id == DIGITIZER_SURFACE_MAIN_TOUCHSCREEN)
+    {
+        return DIGITIZER_SURFACE_MAIN_TOUCHSCREEN;
+    }
+    touchscreens
+        .first()
+        .map(|(id, _)| *id)
+        .unwrap_or(DIGITIZER_SURFACE_MAIN_TOUCHSCREEN)
 }
 
 fn model_name(product: &str) -> String {
@@ -145,6 +638,62 @@ fn model_name(product: &str) -> String {
         ("iPhone18,3", "iPhone 17"),
         ("iPhone18,4", "iPhone Air"),
         ("iPhone18,5", "iPhone 17e"),
+        ("iPad8,1", "iPad Pro 11-inch (1st generation)"),
+        ("iPad8,2", "iPad Pro 11-inch (1st generation)"),
+        ("iPad8,3", "iPad Pro 11-inch (1st generation)"),
+        ("iPad8,4", "iPad Pro 11-inch (1st generation)"),
+        ("iPad8,5", "iPad Pro 12.9-inch (3rd generation)"),
+        ("iPad8,6", "iPad Pro 12.9-inch (3rd generation)"),
+        ("iPad8,7", "iPad Pro 12.9-inch (3rd generation)"),
+        ("iPad8,8", "iPad Pro 12.9-inch (3rd generation)"),
+        ("iPad8,9", "iPad Pro 11-inch (2nd generation)"),
+        ("iPad8,10", "iPad Pro 11-inch (2nd generation)"),
+        ("iPad8,11", "iPad Pro 12.9-inch (4th generation)"),
+        ("iPad8,12", "iPad Pro 12.9-inch (4th generation)"),
+        ("iPad11,1", "iPad mini (5th generation)"),
+        ("iPad11,2", "iPad mini (5th generation)"),
+        ("iPad11,3", "iPad Air (3rd generation)"),
+        ("iPad11,4", "iPad Air (3rd generation)"),
+        ("iPad11,6", "iPad (8th generation)"),
+        ("iPad11,7", "iPad (8th generation)"),
+        ("iPad12,1", "iPad (9th generation)"),
+        ("iPad12,2", "iPad (9th generation)"),
+        ("iPad13,1", "iPad Air (4th generation)"),
+        ("iPad13,2", "iPad Air (4th generation)"),
+        ("iPad13,4", "iPad Pro 11-inch (3rd generation)"),
+        ("iPad13,5", "iPad Pro 11-inch (3rd generation)"),
+        ("iPad13,6", "iPad Pro 11-inch (3rd generation)"),
+        ("iPad13,7", "iPad Pro 11-inch (3rd generation)"),
+        ("iPad13,8", "iPad Pro 12.9-inch (5th generation)"),
+        ("iPad13,9", "iPad Pro 12.9-inch (5th generation)"),
+        ("iPad13,10", "iPad Pro 12.9-inch (5th generation)"),
+        ("iPad13,11", "iPad Pro 12.9-inch (5th generation)"),
+        ("iPad13,16", "iPad Air (5th generation)"),
+        ("iPad13,17", "iPad Air (5th generation)"),
+        ("iPad13,18", "iPad (10th generation)"),
+        ("iPad13,19", "iPad (10th generation)"),
+        ("iPad14,1", "iPad mini (6th generation)"),
+        ("iPad14,2", "iPad mini (6th generation)"),
+        ("iPad14,3", "iPad Pro 11-inch (4th generation)"),
+        ("iPad14,4", "iPad Pro 11-inch (4th generation)"),
+        ("iPad14,5", "iPad Pro 12.9-inch (6th generation)"),
+        ("iPad14,6", "iPad Pro 12.9-inch (6th generation)"),
+        ("iPad14,8", "iPad Air 11-inch (M2)"),
+        ("iPad14,9", "iPad Air 11-inch (M2)"),
+        ("iPad14,10", "iPad Air 13-inch (M2)"),
+        ("iPad14,11", "iPad Air 13-inch (M2)"),
+        ("iPad15,3", "iPad Air 11-inch (M3)"),
+        ("iPad15,4", "iPad Air 11-inch (M3)"),
+        ("iPad15,5", "iPad Air 13-inch (M3)"),
+        ("iPad15,6", "iPad Air 13-inch (M3)"),
+        ("iPad15,7", "iPad (A16)"),
+        ("iPad15,8", "iPad (A16)"),
+        ("iPad16,1", "iPad mini (A17 Pro)"),
+        ("iPad16,2", "iPad mini (A17 Pro)"),
+        ("iPad16,3", "iPad Pro 11-inch (M4)"),
+        ("iPad16,4", "iPad Pro 11-inch (M4)"),
+        ("iPad16,5", "iPad Pro 13-inch (M4)"),
+        ("iPad16,6", "iPad Pro 13-inch (M4)"),
     ];
     NAMES
         .iter()
@@ -159,6 +708,22 @@ fn major(version: &str) -> u32 {
         .next()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
+}
+
+/// iOS 17.4 起手机经 USB 提供 CoreDevice 通道。
+pub fn supported(version: &str) -> bool {
+    let mut parts = version.split('.').map(|v| v.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (17, 4)
+}
+
+/// Windows 端支持 iOS 15.0 及以上（17.4+ 走 CoreDevice；15.0–17.3 走 usbmuxd + testmanagerd + XwX Phone）。
+pub fn any_supported(version: &str) -> bool {
+    supported(version) || crate::ios_legacy::supported(version)
+}
+
+/// iOS 27 起手机提供视频画面流，更早的系统只能截图。
+pub fn has_video(version: &str) -> bool {
+    major(version) >= 27
 }
 
 /// 已确认可以直接控制的手机，60 秒内不再重新检查开发者服务。
@@ -214,11 +779,36 @@ async fn inspect(dev: &UsbmuxdDevice) -> Value {
     });
     row["model"] = json!(model_name(&product));
     row["os"] = json!(os);
-    if major(&os) < 27 {
+    if crate::ios_legacy::supported(&os) {
+        if crate::ios_legacy::needs_developer_mode(&os) {
+            if let Ok(mut amfi) = AmfiClient::connect(&provider).await {
+                if let Ok(false) = amfi.get_developer_mode_status().await {
+                    if usb {
+                        let _ = amfi.reveal_developer_mode_option_in_ui().await;
+                    }
+                    return step(row, "developer_mode", String::new());
+                }
+            }
+        }
+        if !crate::ios_legacy::is_ddi_mounted(&provider, &os).await {
+            return step(row, "no_disk_image", String::new());
+        }
+        let helper = match crate::ios_legacy::find_installed_helper(&provider).await {
+            Ok(found) => found,
+            Err(e) => return step(row, "unknown", e),
+        };
+        let helper_state = crate::ios_legacy::helper_step(helper.as_ref().map(|(_, v)| v.as_str()));
+        if helper_state != "ready" {
+            return step(row, helper_state, String::new());
+        }
+        row["state"] = json!("online");
+        return row;
+    }
+    if !supported(&os) {
         return step(
             row,
             "update",
-            format!("Windows 目前支持 iOS 27 及以上，这台设备是 iOS {os}。"),
+            format!("Windows 支持 iOS 15.0 及以上，这台设备是 iOS {os}。"),
         );
     }
     if let Ok(mut amfi) = AmfiClient::connect(&provider).await {
@@ -235,7 +825,7 @@ async fn inspect(dev: &UsbmuxdDevice) -> Value {
         .get(&dev.udid)
         .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
     if !fresh {
-        match Tunnel::open(dev).await {
+        match Tunnel::usb(dev).await {
             Ok(t) if t.hs.services.contains_key(DISPLAY_SERVICE) => {
                 READY
                     .lock()
@@ -244,6 +834,11 @@ async fn inspect(dev: &UsbmuxdDevice) -> Value {
             }
             Ok(_) => return step(row, "no_disk_image", String::new()),
             Err(e) => return step(row, "unknown", e),
+        }
+    }
+    if usb {
+        if let Some(mut saved) = Saved::load(&dev.udid) {
+            saved.touch(&dev.udid);
         }
     }
     row["state"] = json!("online");
@@ -255,19 +850,39 @@ pub async fn phones() -> R<Vec<Value>> {
     for dev in listed().await? {
         rows.push(inspect(&dev).await);
     }
+    for (udid, saved) in remembered() {
+        if !rows.iter().any(|r| r["id"] == udid.as_str()) {
+            let online = match saved.ip {
+                Some(ip) if !saved.is_expired() => reachable(ip).await,
+                _ => false,
+            };
+            rows.push(saved.row(&udid, online));
+        }
+    }
     Ok(rows)
 }
 
 pub async fn setup(udid: &str) -> R<Value> {
-    Ok(inspect(&device(udid).await?).await)
+    if let Some(dev) = listed().await?.into_iter().find(|d| d.udid == udid) {
+        return Ok(inspect(&dev).await);
+    }
+    let saved = Saved::load(udid).ok_or(NOT_FOUND)?;
+    let mut row = saved.row(udid, true);
+    if !Tunnel::wifi(udid)
+        .await?
+        .hs
+        .services
+        .contains_key(DISPLAY_SERVICE)
+    {
+        row["state"] = json!("needs_setup");
+        row["setup"] = json!("no_disk_image");
+    }
+    Ok(row)
 }
 
-/// 已通过 USB 信任的设备可以用同一份配对记录接受无线连接。
+/// 插线时准备无线续接：打开手机的无线连接，完成 RemotePairing 配对，记下手机的 Wi-Fi 地址。
 pub async fn enable_wireless(udid: &str) -> R<()> {
     let dev = device(udid).await?;
-    if dev.connection_type != Connection::Usb {
-        return Err("首次启用无线连接需要 USB。".into());
-    }
     let provider = provider(&dev);
     let pairing = provider.get_pairing_file().await.map_err(err)?;
     let mut lockdown = LockdownClient::connect(&provider).await.map_err(err)?;
@@ -295,7 +910,46 @@ pub async fn enable_wireless(udid: &str) -> R<()> {
             return Err("手机未启用无线连接，请解锁后重试。".into());
         }
     }
-    Ok(())
+    let os = text(&mut lockdown, "ProductVersion").await;
+    if !supported(&os) {
+        return Ok(());
+    }
+    let saved = Saved {
+        ip: None,
+        name: text(&mut lockdown, "DeviceName").await,
+        model: model_name(&text(&mut lockdown, "ProductType").await),
+        os,
+        last_used_at: now_unix_secs(),
+        expired_at: 0,
+    };
+    // 已有配对文件时先核对，失效则重新配对。经 USB 配对不需要在手机上确认。
+    let rp = wifi_file(udid, "rp")?;
+    let mut file = RpPairingFile::read_from_file(&rp)
+        .await
+        .unwrap_or_else(|_| RpPairingFile::generate(LABEL));
+    let service = RemotePairingLockdownService::connect(&provider)
+        .await
+        .map_err(|e| format!("无法准备无线连接：{e}"))?;
+    service
+        .into_client(LABEL)
+        .map_err(err)?
+        .connect(&mut file, || async { "000000".to_owned() })
+        .await
+        .map_err(|e| format!("无线配对失败，请解锁手机后重试：{e}"))?;
+    std::fs::create_dir_all(wifi_dir()?).map_err(err)?;
+    file.write_to_file(&rp).await.map_err(err)?;
+    let known = Saved::load(udid).and_then(|s| s.ip);
+    let ip = match known {
+        Some(ip) if Tunnel::remote(udid, ip, &mut file).await.is_ok() => ip,
+        _ => learn_ip(udid, &provider, &mut file).await?,
+    };
+    Saved {
+        ip: Some(ip),
+        last_used_at: now_unix_secs(),
+        expired_at: 0,
+        ..saved
+    }
+    .save(udid)
 }
 
 /// 请手机弹出「信任这台电脑」，用户确认后把配对记录交给 Apple 驱动保存。
@@ -432,18 +1086,69 @@ pub async fn download_disk_image(root: &Path) -> R<()> {
     std::fs::rename(&staging, &final_dir).map_err(err)
 }
 
+/// 按设备系统版本自动准备并装载开发者磁盘映像：
+/// iOS 15–16 下载并挂载对应版本的传统 DeveloperDiskImage.dmg；iOS 17+ 下载并挂载 Personalized/Cryptex 映像。
+pub async fn ensure_and_mount_disk_image(udid: &str, root: &Path) -> R<()> {
+    let os = {
+        let dev = device(udid).await?;
+        let p = provider(&dev);
+        let mut lockdown = LockdownClient::connect(&p).await.map_err(err)?;
+        if let Ok(pairing) = p.get_pairing_file().await {
+            let _ = lockdown.start_session(&pairing).await;
+        }
+        text(&mut lockdown, "ProductVersion").await
+    };
+    if crate::ios_legacy::supported(&os) && !crate::ios_legacy::uses_personalized_ddi(&os) {
+        let dir = if crate::ios_legacy::has_legacy_ddi(root, &os) {
+            crate::ios_legacy::legacy_ddi_dir(root, &os)?
+        } else {
+            crate::ios_legacy::download_legacy_ddi(root, &os).await?
+        };
+        return crate::ios_legacy::mount_legacy_ddi(udid, &dir, &os).await;
+    }
+    if !has_disk_image(root) {
+        download_disk_image(root).await?;
+    }
+    mount_disk_image(udid, root).await
+}
+
 /// 装载映像。签名请求经 Apple 服务器完成；cryptexd 的调用链很深，放在 64 MB 栈的线程上运行。
 pub async fn mount_disk_image(udid: &str, root: &Path) -> R<()> {
+    let os = {
+        let dev = device(udid).await?;
+        let p = provider(&dev);
+        let mut lockdown = LockdownClient::connect(&p).await.map_err(err)?;
+        if let Ok(pairing) = p.get_pairing_file().await {
+            let _ = lockdown.start_session(&pairing).await;
+        }
+        text(&mut lockdown, "ProductVersion").await
+    };
+    if crate::ios_legacy::supported(&os) && !crate::ios_legacy::uses_personalized_ddi(&os) {
+        let dir = crate::ios_legacy::legacy_ddi_dir(root, &os)?;
+        return crate::ios_legacy::mount_legacy_ddi(udid, &dir, &os).await;
+    }
     mount_image_folder(udid, &disk_image(root)).await
 }
 
 pub async fn mount_image_folder(udid: &str, folder: &Path) -> R<()> {
+    let os = {
+        let dev = device(udid).await?;
+        let p = provider(&dev);
+        let mut lockdown = LockdownClient::connect(&p).await.map_err(err)?;
+        if let Ok(pairing) = p.get_pairing_file().await {
+            let _ = lockdown.start_session(&pairing).await;
+        }
+        text(&mut lockdown, "ProductVersion").await
+    };
+    if crate::ios_legacy::supported(&os) && !crate::ios_legacy::uses_personalized_ddi(&os) {
+        return crate::ios_legacy::mount_legacy_ddi(udid, folder, &os).await;
+    }
     let dir = [folder.to_path_buf(), folder.join("Restore")]
         .into_iter()
         .find(|path| path.join("BuildManifest.plist").is_file())
         .ok_or("在所选文件夹和 Restore 子目录中均未找到 BuildManifest.plist。")?;
     let dir = dir.canonicalize().map_err(err)?;
-    let read = |path: &Path| -> R<Vec<u8>> {
+    let read = move |path: &Path| -> R<Vec<u8>> {
         let file = dir
             .join(path)
             .canonicalize()
@@ -453,11 +1158,11 @@ pub async fn mount_image_folder(udid: &str, folder: &Path) -> R<()> {
         }
         std::fs::read(file).map_err(err)
     };
-    let manifest: plist::Dictionary =
-        plist::from_bytes(&read(Path::new("BuildManifest.plist"))?).map_err(err)?;
-    let identity = idevice::tss::select_cryptex_build_identity(&manifest).map_err(err)?;
-    let payload = |key: &str| -> R<Vec<u8>> {
-        let path = identity
+    let manifest_bytes = read(Path::new("BuildManifest.plist"))?;
+    let manifest: plist::Dictionary = plist::from_bytes(&manifest_bytes).map_err(err)?;
+    // 清单里某个构建身份记录的文件路径。
+    let path_of = |identity: &plist::Dictionary, key: &str| -> Option<String> {
+        identity
             .get("Manifest")
             .and_then(plist::Value::as_dictionary)
             .and_then(|m| m.get(key))
@@ -466,16 +1171,39 @@ pub async fn mount_image_folder(udid: &str, folder: &Path) -> R<()> {
             .and_then(plist::Value::as_dictionary)
             .and_then(|m| m.get("Path"))
             .and_then(plist::Value::as_string)
-            .ok_or_else(|| format!("映像清单缺少 {key} 的文件路径"))?;
-        read(Path::new(path))
+            .map(str::to_owned)
     };
-    let assets = Cryptex1Assets::from_parts(
-        payload("Cryptex1,GenericDmg")?,
-        payload("Cryptex1,GenericTrustCache")?,
-        payload("Cryptex1,CryptexInfoPlist")?,
-        payload("Cryptex1,GenericVolume")?,
-        identity.clone(),
-    );
+    let payload = |identity: &plist::Dictionary, key: &str| -> R<Vec<u8>> {
+        read(Path::new(
+            &path_of(identity, key).ok_or_else(|| format!("映像清单缺少 {key} 的文件路径"))?,
+        ))
+    };
+    // iOS 27 起装载 Cryptex 映像，更早的系统装载个性化映像。两种文件在同一份清单里。
+    let image = if has_video(&os) {
+        let identity = idevice::tss::select_cryptex_build_identity(&manifest).map_err(err)?;
+        Image::Cryptex(Cryptex1Assets::from_parts(
+            payload(identity, "Cryptex1,GenericDmg")?,
+            payload(identity, "Cryptex1,GenericTrustCache")?,
+            payload(identity, "Cryptex1,CryptexInfoPlist")?,
+            payload(identity, "Cryptex1,GenericVolume")?,
+            identity.clone(),
+        ))
+    } else {
+        let identity = manifest
+            .get("BuildIdentities")
+            .and_then(plist::Value::as_array)
+            .and_then(|all| {
+                all.iter()
+                    .filter_map(plist::Value::as_dictionary)
+                    .find(|i| path_of(i, "PersonalizedDMG").is_some())
+            })
+            .ok_or("映像清单缺少个性化开发者磁盘映像。")?;
+        Image::Personalized(
+            payload(identity, "PersonalizedDMG")?,
+            payload(identity, "LoadableTrustCache")?,
+            manifest_bytes,
+        )
+    };
     let udid = udid.to_owned();
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -483,16 +1211,41 @@ pub async fn mount_image_folder(udid: &str, folder: &Path) -> R<()> {
         .spawn(move || {
             let run = async {
                 let dev = device(&udid).await?;
-                let t = Tunnel::open(&dev).await?;
-                let (mut handle, mut hs) = (t.handle.clone(), t.hs.clone());
-                if installed_ddi(&mut handle, &mut hs)
-                    .await
-                    .map_err(err)?
-                    .is_none()
-                {
-                    install_ddi(&mut handle, &mut hs, &assets)
-                        .await
-                        .map_err(|e| format!("挂载开发者磁盘映像失败：{e}"))?;
+                match image {
+                    Image::Cryptex(assets) => {
+                        let t = Tunnel::usb(&dev).await?;
+                        let (mut handle, mut hs) = (t.handle.clone(), t.hs.clone());
+                        if installed_ddi(&mut handle, &mut hs)
+                            .await
+                            .map_err(err)?
+                            .is_none()
+                        {
+                            install_ddi(&mut handle, &mut hs, &assets)
+                                .await
+                                .map_err(|e| format!("挂载开发者磁盘映像失败：{e}"))?;
+                        }
+                    }
+                    Image::Personalized(dmg, trust_cache, manifest) => {
+                        let p = provider(&dev);
+                        let mut lockdown = LockdownClient::connect(&p).await.map_err(err)?;
+                        lockdown
+                            .start_session(&p.get_pairing_file().await.map_err(err)?)
+                            .await
+                            .map_err(err)?;
+                        let ecid = lockdown
+                            .get_value(Some("UniqueChipID"), None)
+                            .await
+                            .map_err(err)?
+                            .as_unsigned_integer()
+                            .ok_or("手机没有返回芯片编号")?;
+                        let mut mounter = ImageMounter::connect(&p).await.map_err(err)?;
+                        if mounter.lookup_image("Personalized").await.is_err() {
+                            mounter
+                                .mount_personalized(&p, dmg, trust_cache, &manifest, None, ecid)
+                                .await
+                                .map_err(|e| format!("挂载开发者磁盘映像失败：{e}"))?;
+                        }
+                    }
                 }
                 READY.lock().unwrap().remove(&udid);
                 Ok(())
@@ -506,6 +1259,12 @@ pub async fn mount_image_folder(udid: &str, folder: &Path) -> R<()> {
         })
         .map_err(err)?;
     rx.await.map_err(err)?
+}
+
+enum Image {
+    Cryptex(Cryptex1Assets),
+    /// 映像、信任缓存和清单原文。
+    Personalized(Vec<u8>, Vec<u8>, Vec<u8>),
 }
 
 // ---------- 画面 ----------
@@ -843,56 +1602,84 @@ pub async fn close(udid: &str) {
     }
 }
 
-impl Session {
-    async fn open(udid: &str) -> R<Self> {
-        let dev = device(udid).await?;
-        let tunnel = Tunnel::open(&dev).await?;
-        let udp = Arc::new(tunnel.handle.bind_udp(0).await.map_err(err)?);
-        let mut display: DisplayServiceClient<Box2> = tunnel.connect().await?;
-        let mut options = Dictionary::new();
-        options.insert(
-            "AVCMediaStreamNegotiatorAccessNetworkType".into(),
-            coded("int", XPCObject::Int64(1)),
-        );
-        options.insert(
-            "AVCMediaStreamNegotiatorTransportProtocolType".into(),
-            coded("int", XPCObject::Int64(2)),
-        );
+/// 关闭旧会话并重新连接。拔线后会改走 Wi-Fi。
+pub async fn reopen(udid: &str) -> R<Arc<Session>> {
+    close(udid).await;
+    session(udid).await
+}
+
+fn video_params(tunnel: &Tunnel, udp_port: u16, display_id: Option<i64>) -> R<Dictionary> {
+    let mut options = Dictionary::new();
+    options.insert(
+        "AVCMediaStreamNegotiatorAccessNetworkType".into(),
+        coded("int", XPCObject::Int64(1)),
+    );
+    options.insert(
+        "AVCMediaStreamNegotiatorTransportProtocolType".into(),
+        coded("int", XPCObject::Int64(2)),
+    );
+    if let Some(id) = display_id {
         options.insert(
             "CoreDeviceVideoDisplayMode".into(),
             coded("string", XPCObject::String("DisplayByID".into())),
         );
         options.insert(
             "VideoStreamForDisplayID".into(),
-            coded("int", XPCObject::Int64(1)),
+            coded("int", XPCObject::Int64(id)),
         );
-        options.insert(
-            "avcMediaStreamOptionClientSessionID".into(),
-            coded("uuid", XPCObject::Uuid(uuid::Uuid::new_v4())),
-        );
-        let mut p = Dictionary::new();
-        p.insert("clientSupportedFeatures".into(), XPCObject::UInt64(140));
-        p.insert("direction".into(), XPCObject::String("output".into()));
-        p.insert("negotiatorOffer".into(), XPCObject::Data(offer()?));
-        p.insert("options".into(), XPCObject::Dictionary(options));
-        p.insert(
-            "receiverIP".into(),
-            XPCObject::String(tunnel.handle.host_ip().to_string()),
-        );
-        p.insert(
-            "receiverPort".into(),
-            XPCObject::UInt64(udp.local_port() as u64),
-        );
-        p.insert(
-            "senderIP".into(),
-            XPCObject::String(tunnel.handle.peer_ip().to_string()),
-        );
-        p.insert("timeout".into(), XPCObject::UInt64(10));
-        p.insert("type".into(), XPCObject::String("video".into()));
-        let answer = timeout(Duration::from_secs(15), display.start_media_stream(p))
-            .await
-            .map_err(|_| "手机没有回应画面请求。".to_owned())?
-            .map_err(|e| format!("手机拒绝了画面请求：{e}"))?;
+    }
+    options.insert(
+        "avcMediaStreamOptionClientSessionID".into(),
+        coded("uuid", XPCObject::Uuid(uuid::Uuid::new_v4())),
+    );
+    let mut p = Dictionary::new();
+    p.insert("clientSupportedFeatures".into(), XPCObject::UInt64(140));
+    p.insert("direction".into(), XPCObject::String("output".into()));
+    p.insert("negotiatorOffer".into(), XPCObject::Data(offer()?));
+    p.insert("options".into(), XPCObject::Dictionary(options));
+    p.insert(
+        "receiverIP".into(),
+        XPCObject::String(tunnel.handle.host_ip().to_string()),
+    );
+    p.insert("receiverPort".into(), XPCObject::UInt64(udp_port as u64));
+    p.insert(
+        "senderIP".into(),
+        XPCObject::String(tunnel.handle.peer_ip().to_string()),
+    );
+    p.insert("timeout".into(), XPCObject::UInt64(10));
+    p.insert("type".into(), XPCObject::String("video".into()));
+    Ok(p)
+}
+
+impl Session {
+    async fn open(udid: &str) -> R<Self> {
+        let tunnel = Tunnel::open(udid).await?;
+        let udp = Arc::new(tunnel.handle.bind_udp(0).await.map_err(err)?);
+        let mut display: DisplayServiceClient<Box2> = tunnel.connect().await?;
+        // 默认不固定 DisplayID，由系统按当前活跃主屏（videoPrimaryDisplay）推流，
+        // 避免折叠屏展开内屏时固定采集已熄灭的外屏（displayId=1）导致无画面。
+        let primary_params = video_params(&tunnel, udp.local_port(), None)?;
+        let answer = match timeout(
+            Duration::from_secs(15),
+            display.start_media_stream(primary_params),
+        )
+        .await
+        {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => {
+                display = tunnel.connect().await?;
+                let id = tunnel.active_display().await.map(|d| d.id).unwrap_or(1);
+                let fallback_params = video_params(&tunnel, udp.local_port(), Some(id))?;
+                timeout(
+                    Duration::from_secs(15),
+                    display.start_media_stream(fallback_params),
+                )
+                .await
+                .map_err(|_| "手机没有回应画面请求。".to_owned())?
+                .map_err(|e| format!("手机拒绝了画面请求：{e}"))?
+            }
+            Err(_) => return Err("手机没有回应画面请求。".to_owned()),
+        };
         let cfg = answer
             .as_dictionary()
             .and_then(|d| {
@@ -924,6 +1711,7 @@ impl Session {
         Ok(Self {
             udid: udid.to_owned(),
             controls: Controls {
+                udid: udid.to_owned(),
                 tunnel,
                 hid: Mutex::new(None),
             },
@@ -971,28 +1759,60 @@ impl std::ops::Deref for Session {
     }
 }
 
+struct HidState {
+    client: UniversalHidServiceClient<Box2>,
+    touchscreens: Vec<(u64, Option<String>)>,
+}
+
+/// 手机的控制通道：触控、按键、截图和应用。iOS 27 不需要画面流也接受这些操作。
 pub struct Controls {
+    udid: String,
     tunnel: Tunnel,
-    hid: Mutex<Option<UniversalHidServiceClient<Box2>>>,
+    hid: Mutex<Option<HidState>>,
 }
 impl Controls {
     pub async fn open(device_id: &str) -> R<Self> {
-        let tunnel = Tunnel::open(&device(device_id).await?).await?;
+        let tunnel = Tunnel::open(device_id).await?;
         Ok(Self {
+            udid: device_id.to_owned(),
             tunnel,
             hid: Mutex::new(None),
         })
     }
 
+    /// 通道走 USB，但数据线已经拔掉。
+    pub async fn unplugged(&self) -> bool {
+        self.tunnel.control.is_none()
+            && listed()
+                .await
+                .is_ok_and(|all| !all.iter().any(|d| d.udid == self.udid))
+    }
+
     async fn with_hid<T>(
         &self,
-        f: impl AsyncFnOnce(&mut UniversalHidServiceClient<Box2>) -> Result<T, IdeviceError>,
+        f: impl AsyncFnOnce(&mut UniversalHidServiceClient<Box2>, u64) -> Result<T, IdeviceError>,
     ) -> R<T> {
         let mut guard = self.hid.lock().await;
         if guard.is_none() {
-            *guard = Some(self.tunnel.connect().await?);
+            let mut client: UniversalHidServiceClient<Box2> = self.tunnel.connect().await?;
+            let touchscreens = client
+                .list_connected_services()
+                .await
+                .map(|surfaces| extract_touchscreens(&surfaces))
+                .unwrap_or_default();
+            *guard = Some(HidState {
+                client,
+                touchscreens,
+            });
         }
-        let result = f(guard.as_mut().unwrap()).await;
+        let state = guard.as_mut().unwrap();
+        let active_uid = if state.touchscreens.len() > 1 {
+            self.tunnel.active_display().await.and_then(|d| d.unique_id)
+        } else {
+            None
+        };
+        let surface = pick_touchscreen_service(&state.touchscreens, active_uid.as_deref());
+        let result = f(&mut state.client, surface).await;
         if result.is_err() {
             *guard = None;
         }
@@ -1010,18 +1830,27 @@ impl Controls {
                 y: unit(y),
             })
             .collect();
-        self.with_hid(async |h| h.send_multitouch(&contacts, None).await)
-            .await
+        self.with_hid(async |h, surface| {
+            let report = build_multitouch_report(&contacts, None)?;
+            h.send_report(surface, report).await
+        })
+        .await
     }
 
     pub async fn tap(&self, x: f64, y: f64, hold: Duration) -> R<()> {
         let (x, y) = (unit(x), unit(y));
-        self.with_hid(async |h| {
-            h.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None)
-                .await?;
+        self.with_hid(async |h, surface| {
+            h.send_report(
+                surface,
+                build_touchscreen_report(TOUCHSCREEN_STATE_CONTACT, x, y, None),
+            )
+            .await?;
             tokio::time::sleep(hold).await;
-            h.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None)
-                .await
+            h.send_report(
+                surface,
+                build_touchscreen_report(TOUCHSCREEN_STATE_RELEASE, x, y, None),
+            )
+            .await
         })
         .await
     }
@@ -1036,19 +1865,33 @@ impl Controls {
     ) -> R<()> {
         let steps = (duration.as_millis() / 16).clamp(8, 200) as u32;
         let pause = duration / steps;
-        self.with_hid(async |h| {
-            h.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, unit(from.0), unit(from.1), None)
-                .await?;
+        self.with_hid(async |h, surface| {
+            h.send_report(
+                surface,
+                build_touchscreen_report(
+                    TOUCHSCREEN_STATE_CONTACT,
+                    unit(from.0),
+                    unit(from.1),
+                    None,
+                ),
+            )
+            .await?;
             tokio::time::sleep(hold).await;
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
                 let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-                h.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, unit(x), unit(y), None)
-                    .await?;
+                h.send_report(
+                    surface,
+                    build_touchscreen_report(TOUCHSCREEN_STATE_CONTACT, unit(x), unit(y), None),
+                )
+                .await?;
                 tokio::time::sleep(pause).await;
             }
-            h.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, unit(to.0), unit(to.1), None)
-                .await
+            h.send_report(
+                surface,
+                build_touchscreen_report(TOUCHSCREEN_STATE_RELEASE, unit(to.0), unit(to.1), None),
+            )
+            .await
         })
         .await
     }
@@ -1073,13 +1916,15 @@ impl Controls {
                 },
             ]
         };
-        self.with_hid(async |h| {
+        self.with_hid(async |h, surface| {
             for i in 0..=steps {
                 let gap = from + (to - from) * i as f64 / steps as f64;
-                h.send_multitouch(&frame(gap, true), None).await?;
+                let report = build_multitouch_report(&frame(gap, true), None)?;
+                h.send_report(surface, report).await?;
                 tokio::time::sleep(pause).await;
             }
-            h.send_multitouch(&frame(to, false), None).await
+            let report = build_multitouch_report(&frame(to, false), None)?;
+            h.send_report(surface, report).await
         })
         .await
     }
@@ -1145,8 +1990,23 @@ impl Controls {
     }
 
     pub async fn screenshot(&self) -> R<Vec<u8>> {
+        let unique_id = self
+            .tunnel
+            .active_display()
+            .await
+            .filter(|d| d.multiple_integrated && !d.primary)
+            .and_then(|d| d.unique_id);
         let mut c: ScreenCaptureServiceClient<Box2> = self.tunnel.connect().await?;
-        c.take_screenshot(None, ImageFormat::Png).await.map_err(err)
+        match c
+            .take_screenshot(unique_id.as_deref(), ImageFormat::Png)
+            .await
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(_) if unique_id.is_some() => {
+                c.take_screenshot(None, ImageFormat::Png).await.map_err(err)
+            }
+            Err(e) => Err(err(e)),
+        }
     }
 
     /// 真机只接受 PNG 截图。给智能体的预览在电脑上缩小并编码。
@@ -1308,7 +2168,7 @@ async fn finish(
     if !cfg.is_empty() {
         *config = annex_b(&cfg);
     }
-    let key = nals.iter().any(|n| kind(n) == 5);
+    let key = nals.iter().any(|n| kind(n) == 5) && !config.is_empty();
     let body: Vec<_> = nals
         .into_iter()
         .filter(|n| !matches!(kind(n), 7 | 8))
@@ -1316,7 +2176,7 @@ async fn finish(
     if body.is_empty() {
         return;
     }
-    if key && !config.is_empty() {
+    if key {
         st.want_key.store(false, Ordering::SeqCst);
     }
     let mut data = if key { config.clone() } else { Vec::new() };
@@ -1376,9 +2236,81 @@ pub fn run_mcp(device: String) -> R<()> {
         .map_err(|_| "iPhone 调试线程异常退出".to_owned())?
 }
 
+pub async fn unpair(udid: &str) -> R<()> {
+    let _ = crate::ios_legacy::stop_wda(udid).await;
+    for ext in ["json", "rp"] {
+        match std::fs::remove_file(wifi_file(udid, ext)?) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("删除无线连接记录失败：{e}"))
+            }
+            _ => {}
+        }
+    }
+    let Some(dev) = listed().await?.into_iter().find(|d| d.udid == udid) else {
+        return Ok(());
+    };
+    let provider = provider(&dev);
+    let record = provider.get_pairing_file().await.map_err(err)?;
+    let mut client = LockdownClient::connect(&provider).await.map_err(err)?;
+    client.start_session(&record).await.map_err(err)?;
+    client.unpair(record.host_id).await.map_err(err)?;
+    mux().await?.delete_pair_record(udid).await.map_err(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_supports_ios_17_4_and_later() {
+        assert!(!supported("17.3.1"));
+        assert!(supported("17.4"));
+        assert!(supported("18.6.2"));
+        assert!(!any_supported("14.8.1"));
+        assert!(any_supported("15.0"));
+        assert!(any_supported("15.4.1"));
+        assert!(any_supported("16.7.10"));
+        assert!(any_supported("17.3.1"));
+        assert!(any_supported("17.4"));
+        assert!(!has_video("26.0.1"));
+        assert!(has_video("27.2.1"));
+        assert!(!supported(""));
+        assert!(!any_supported(""));
+    }
+
+    #[test]
+    fn wifi_address_comes_from_outgoing_ipv4_packets() {
+        let mut data = vec![0; 34];
+        data[12..14].copy_from_slice(&[8, 0]);
+        data[14] = 0x45;
+        data[26..30].copy_from_slice(&[10, 8, 2, 119]);
+        let packet = |name: &str, io| DevicePacket {
+            header_length: 0,
+            header_version: 0,
+            packet_length: 0,
+            interface_type: 0,
+            unit: 0,
+            io,
+            protocol_family: 0,
+            frame_pre_length: 14,
+            frame_post_length: 0,
+            interface_name: name.into(),
+            pid: 0,
+            comm: String::new(),
+            svc: 0,
+            epid: 0,
+            ecomm: String::new(),
+            seconds: 0,
+            microseconds: 0,
+            data: data.clone(),
+        };
+        assert_eq!(
+            sender_ip(&packet("en0", 1)),
+            Some(Ipv4Addr::new(10, 8, 2, 119))
+        );
+        assert_eq!(sender_ip(&packet("en0", 0)), None);
+        assert_eq!(sender_ip(&packet("pdp_ip0", 1)), None);
+    }
 
     #[test]
     fn avc_sample_description_supplies_parameter_sets() {
@@ -1397,14 +2329,197 @@ mod tests {
         packet.pop();
         assert!(avc_parameters(&packet).is_none());
     }
-}
 
-pub async fn unpair(udid: &str) -> R<()> {
-    let dev = device(udid).await?;
-    let provider = provider(&dev);
-    let record = provider.get_pairing_file().await.map_err(err)?;
-    let mut client = LockdownClient::connect(&provider).await.map_err(err)?;
-    client.start_session(&record).await.map_err(err)?;
-    client.unpair(record.host_id).await.map_err(err)?;
-    mux().await?.delete_pair_record(udid).await.map_err(err)
+    #[test]
+    fn active_display_prefers_lit_integrated_screen_on_dual_display_device() {
+        let display =
+            |id: i64, primary: bool, external: bool, uid: Option<&str>, backlight: &str| {
+                let mut d = plist::Dictionary::new();
+                d.insert("displayId".into(), plist::Value::Integer(id.into()));
+                d.insert("primary".into(), plist::Value::Boolean(primary));
+                d.insert("external".into(), plist::Value::Boolean(external));
+                d.insert(
+                    "backlightState".into(),
+                    plist::Value::String(backlight.into()),
+                );
+                if let Some(uid) = uid {
+                    d.insert("uniqueId".into(), plist::Value::String(uid.into()));
+                }
+                plist::Value::Dictionary(d)
+            };
+        let wrap = |list: Vec<plist::Value>| {
+            let mut root = plist::Dictionary::new();
+            root.insert("displays".into(), plist::Value::Array(list));
+            plist::Value::Dictionary(root)
+        };
+
+        // 展开内屏时，外屏（displayId=1, primary=true）背光为 off，内屏（displayId=2）为 activeOn。
+        let unfolded = wrap(vec![
+            display(1, true, false, Some("987-654-321"), "off"),
+            display(2, false, false, Some("123-456-789"), "activeOn"),
+            display(3, false, true, None, "activeOn"),
+        ]);
+        assert_eq!(
+            pick_active_display(&unfolded),
+            Some(DisplayTarget {
+                id: 2,
+                primary: false,
+                unique_id: Some("123-456-789".into()),
+                multiple_integrated: true,
+            })
+        );
+
+        // 合盖使用外屏时，回到 displayId=1。
+        let folded = wrap(vec![
+            display(1, true, false, Some("987-654-321"), "activeOn"),
+            display(2, false, false, Some("123-456-789"), "off"),
+        ]);
+        assert_eq!(
+            pick_active_display(&folded),
+            Some(DisplayTarget {
+                id: 1,
+                primary: true,
+                unique_id: Some("987-654-321".into()),
+                multiple_integrated: true,
+            })
+        );
+
+        // 两块屏均熄屏时回退到 primary。
+        let asleep = wrap(vec![
+            display(1, true, false, Some("987-654-321"), "off"),
+            display(2, false, false, Some("123-456-789"), "off"),
+        ]);
+        assert_eq!(pick_active_display(&asleep).map(|d| d.id), Some(1));
+
+        // 单屏设备标记 multiple_integrated=false。
+        let single = wrap(vec![display(1, true, false, Some("111"), "activeOn")]);
+        assert_eq!(
+            pick_active_display(&single),
+            Some(DisplayTarget {
+                id: 1,
+                primary: true,
+                unique_id: Some("111".into()),
+                multiple_integrated: false,
+            })
+        );
+    }
+
+    #[test]
+    fn touchscreen_service_matches_active_display_unique_id() {
+        let surfaces = vec![
+            HidSurface {
+                service_id: 257,
+                product: Some("CoreDevice touchscreen(987-654-321)".into()),
+                primary_usage: Some(4),
+                primary_usage_page: Some(13),
+            },
+            HidSurface {
+                service_id: 258,
+                product: Some("CoreDevice touchscreen(123-456-789)".into()),
+                primary_usage: Some(4),
+                primary_usage_page: Some(13),
+            },
+            HidSurface {
+                service_id: 512,
+                product: Some("CoreDevice keyboard".into()),
+                primary_usage: Some(0),
+                primary_usage_page: Some(0),
+            },
+        ];
+        let screens = extract_touchscreens(&surfaces);
+        assert_eq!(
+            screens,
+            vec![
+                (257, Some("987-654-321".into())),
+                (258, Some("123-456-789".into())),
+            ]
+        );
+        assert_eq!(pick_touchscreen_service(&screens, Some("123-456-789")), 258);
+        assert_eq!(pick_touchscreen_service(&screens, Some("987-654-321")), 257);
+        assert_eq!(pick_touchscreen_service(&screens, None), 257);
+
+        let single = extract_touchscreens(&[HidSurface {
+            service_id: 257,
+            product: Some("CoreDevice touchscreen(nil)".into()),
+            primary_usage: Some(4),
+            primary_usage_page: Some(13),
+        }]);
+        assert_eq!(single, vec![(257, None)]);
+        assert_eq!(pick_touchscreen_service(&single, Some("anything")), 257);
+        assert_eq!(
+            pick_touchscreen_service(&[], Some("123-456-789")),
+            DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+        );
+    }
+
+    #[test]
+    fn model_name_maps_common_ipads() {
+        assert_eq!(model_name("iPad16,3"), "iPad Pro 11-inch (M4)");
+        assert_eq!(model_name("iPad16,5"), "iPad Pro 13-inch (M4)");
+        assert_eq!(model_name("iPad14,1"), "iPad mini (6th generation)");
+        assert_eq!(model_name("iPad99,9"), "iPad99,9");
+    }
+
+    #[test]
+    fn wireless_record_expires_and_deletes_files_after_24_hours() {
+        let dir = std::env::temp_dir().join(format!("xwx-ios-wifi-ttl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_800_000_000u64;
+        let fresh = Saved {
+            ip: Some("10.0.0.10".parse().unwrap()),
+            name: "Fresh iPhone".into(),
+            model: "iPhone 16".into(),
+            os: "26.2".into(),
+            last_used_at: now - 3600,
+            expired_at: 0,
+        };
+        let stale = Saved {
+            ip: Some("10.0.0.11".parse().unwrap()),
+            name: "Stale iPhone".into(),
+            model: "iPhone 16".into(),
+            os: "26.2".into(),
+            last_used_at: now - WIRELESS_PAIRING_TTL_SECS,
+            expired_at: 0,
+        };
+        fresh.save_in(&dir, "fresh-udid").unwrap();
+        std::fs::write(dir.join("fresh-udid.rp"), b"fresh-rp").unwrap();
+        stale.save_in(&dir, "stale-udid").unwrap();
+        std::fs::write(dir.join("stale-udid.rp"), b"stale-rp").unwrap();
+
+        let kept = remembered_in(&dir, now);
+        assert_eq!(kept.len(), 2);
+        let fresh_row = kept
+            .iter()
+            .find(|(id, _)| id == "fresh-udid")
+            .unwrap()
+            .1
+            .row("fresh-udid", true);
+        assert_eq!(fresh_row["state"], "online");
+        assert_eq!(
+            fresh_row["wirelessExpiresAt"],
+            now - 3600 + WIRELESS_PAIRING_TTL_SECS
+        );
+
+        let stale_saved = &kept.iter().find(|(id, _)| id == "stale-udid").unwrap().1;
+        assert!(stale_saved.is_expired());
+        assert!(stale_saved.ip.is_none(), "expired record must clear IP");
+        assert!(
+            !dir.join("stale-udid.rp").exists(),
+            "expired rp certificate must be deleted immediately"
+        );
+        assert!(
+            Saved::load_in(&dir, "stale-udid", now).is_none(),
+            "expired record cannot open wireless tunnel"
+        );
+        let stale_row = stale_saved.row("stale-udid", false);
+        assert_eq!(stale_row["state"], "expired");
+        assert_eq!(stale_row["endpoint"], "");
+
+        // 7 天后连无凭证提示也会自动清除。
+        let after_week = remembered_in(&dir, now + EXPIRED_NOTICE_TTL_SECS);
+        assert!(!after_week.iter().any(|(id, _)| id == "stale-udid"));
+        assert!(!dir.join("stale-udid.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

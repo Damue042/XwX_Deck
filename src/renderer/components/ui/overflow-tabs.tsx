@@ -4,8 +4,10 @@ import { ChevronDown, Plus } from 'lucide-react';
 import { Combobox, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxPopup } from './combobox';
 import { TabsList, TabsTab } from './tabs';
 import { t } from '@/lib/i18n';
+import { useScrollFadeRef } from '@/lib/usePageScroll';
 import { Button } from './button';
 import { Group } from './group';
+import { HoverTip } from './help-label';
 
 export interface OverflowTab { id: string; label: string; }
 
@@ -13,15 +15,17 @@ export interface OverflowTab { id: string; label: string; }
 export function OverflowTabs({ items, value, label, onSelect, disabled, id, tabId, tabData, action }: {
   items: readonly OverflowTab[]; value: string; label: string; onSelect: (id: string) => void;
   disabled?: boolean; id?: string; tabId?: (id: string) => string; tabData?: string;
-  action?: { label: string; onClick: () => void; id?: string; iconOnly?: boolean };
+  action?: { label: string; onClick: (trigger: HTMLButtonElement | null) => void; id?: string; iconOnly?: boolean; className?: string };
 }): React.ReactElement {
   const container = React.useRef<HTMLDivElement>(null);
   const measurements = React.useRef<HTMLDivElement>(null);
   const actionMeasurement = React.useRef<HTMLSpanElement>(null);
+  const moreTriggerRef = React.useRef<HTMLButtonElement | null>(null);
   const [capacity, setCapacity] = React.useState(items.length);
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState('');
   const search = React.useRef<HTMLInputElement>(null);
+  const optionsScrollRef = useScrollFadeRef('y');
   const signature = JSON.stringify(items);
   React.useLayoutEffect(() => {
     let frame = 0;
@@ -77,27 +81,27 @@ export function OverflowTabs({ items, value, label, onSelect, disabled, id, tabI
       isItemEqualToValue={(a, b) => a.id === b.id} open={open} inputValue={query}
       onInputValueChange={setQuery} onOpenChange={next => { setOpen(next); if (next) setQuery(''); }}
       onValueChange={item => { if (item) { onSelect(item.id); setOpen(false); } }}>
-      <ComboboxPrimitive.Trigger render={<Button variant="ghost" />} className="overflow-tabs-more" disabled={disabled} aria-label={t('更多{0}', label)}>
+      <ComboboxPrimitive.Trigger ref={moreTriggerRef} render={<Button variant="ghost" />} className="overflow-tabs-more" disabled={disabled} aria-label={t('更多{0}', label)}>
         {t('更多')}<ChevronDown size={13} aria-hidden="true" />
       </ComboboxPrimitive.Trigger>
       <ComboboxPopup className="overflow-tabs-popup" initialFocus={search}>
         <ComboboxInput ref={search} showTrigger={false} aria-label={t('搜索{0}', label)} placeholder={t('搜索…')} />
         <ComboboxEmpty>{t('没有匹配项')}</ComboboxEmpty>
-        <ComboboxPrimitive.List className="overflow-tabs-options">
+        <ComboboxPrimitive.List ref={optionsScrollRef} className="overflow-tabs-options">
           {(item: OverflowTab) => <ComboboxItem key={item.id} value={item} title={item.label}><span className="overflow-option-label">{item.label}</span></ComboboxItem>}
         </ComboboxPrimitive.List>
         {action && <div className="overflow-tabs-footer">
-          <Button id={action.id} variant="ghost" className="overflow-tabs-create" disabled={disabled}
-            onClick={() => { setOpen(false); action.onClick(); }}>
+          <Button id={action.id} variant="ghost" className={`overflow-tabs-create${action.className ? ` ${action.className}` : ''}`} disabled={disabled}
+            onClick={() => { setOpen(false); action.onClick(moreTriggerRef.current); }}>
             <Plus aria-hidden="true" /><span>{action.label}</span>
           </Button>
         </div>}
       </ComboboxPopup>
     </Combobox>}
-    {!overflow && action && <Button id={action.id} variant="ghost" className={`overflow-tabs-action${action.iconOnly ? ' overflow-tabs-action-icon' : ''}`}
-      disabled={disabled} onClick={action.onClick} aria-label={action.iconOnly ? action.label : undefined} title={action.iconOnly ? action.label : undefined}>
+    {!overflow && action && <HoverTip content={action.label} disabled={!action.iconOnly || disabled}><Button id={action.id} variant="ghost" className={`overflow-tabs-action${action.iconOnly ? ' overflow-tabs-action-icon' : ''}${action.className ? ` ${action.className}` : ''}`}
+      disabled={disabled} onClick={event => action.onClick(event.currentTarget)} aria-label={action.iconOnly ? action.label : undefined}>
       <Plus aria-hidden="true" />{!action.iconOnly && <span>{action.label}</span>}
-    </Button>}
+    </Button></HoverTip>}
     </Group>
   </div>;
 }

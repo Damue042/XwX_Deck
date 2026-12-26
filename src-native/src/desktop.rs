@@ -293,8 +293,13 @@ impl Pilot {
         }
         Ok(())
     }
+    pub(super) fn desktop_gateway_port(&self) -> Option<u16> {
+        self.client_enabled("claude")
+            .then(|| self.gateway.as_ref().map(|g| g.port))
+            .flatten()
+    }
     pub(super) fn refresh_desktop_selection(&mut self) -> Result<()> {
-        let result = self.desktop_apply(self.gateway.as_ref().map(|g| g.port));
+        let result = self.desktop_apply(self.desktop_gateway_port());
         if let Err(error) = result {
             self.settings.claude_desktop["syncWarning"] = json!(error);
         } else if let Some(options) = self.settings.claude_desktop.as_object_mut() {

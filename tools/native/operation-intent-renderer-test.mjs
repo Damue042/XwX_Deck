@@ -55,7 +55,7 @@ const compiled = await build({
       path.endsWith('i18n') ? 'export const t=value=>value;export const useLanguage=()=>"zh-CN";export const applyLanguage=()=>{};export const isLanguage=()=>true;export const changeLanguage=async()=>{};' :
       path.endsWith('theme') ? 'export const applyTheme=()=>{};' :
       path.endsWith('confirm-dialog') ? 'export const useConfirm=()=>async input=>{globalThis.__operationIntent.confirmations.push(input);return false;};export const useConfirmChecked=()=>async input=>{globalThis.__operationIntent.confirmations.push(input);return {confirmed:true,checked:false};};' :
-      `export const TRACE_ACTION_EVENT='intent-trace'; export const showLifecycleNotice=value=>globalThis.__operationIntent.notices.push(value); export const showToast=(...value)=>globalThis.__operationIntent.notices.push(value); export const showErrorToast=(...value)=>globalThis.__operationIntent.notices.push(value);export const openConfiguration=()=>{}; export const closeToast=()=>{};export const clearLifecycleNotice=()=>{};export const openBackups=()=>{};export const setLifecycleActionsBusy=()=>{};`
+      `export const TRACE_ACTION_EVENT='intent-trace'; export const showLifecycleNotice=value=>globalThis.__operationIntent.notices.push(value); export const showToast=(...value)=>globalThis.__operationIntent.notices.push(value); export const showErrorToast=(...value)=>globalThis.__operationIntent.notices.push(value);export const openConfiguration=()=>{}; export const hasToast=()=>false;export const closeToast=()=>{};export const clearLifecycleNotice=()=>{};export const openBackups=()=>{};export const setLifecycleActionsBusy=()=>{};`
     }));
   } }]
 });
@@ -133,6 +133,23 @@ try {
   assert.deepEqual(storageWrites.at(-1),{usageOnly:true});assert.equal(bridge.runtime.traceWarningGB,8);
   await act(async()=>releaseLimitStats());await settle();
   pass('a completed capacity write releases the shared operation lock before statistics refresh and accepts the next usage choice');
+  let releaseZeroStats;
+  const heldZeroStats=new Promise(resolve=>{releaseZeroStats=resolve;});
+  bridge.runtime={...bridge.runtime,traceUsageOnly:false,traceWarningGB:8,traceDetailLimitGB:8};
+  bridge.refreshStats=async()=>{await heldZeroStats;};
+  await act(async()=>root.render(React.createElement(module.exports.SettingsPage,{active:true,key:'zero-usage-only'})));
+  await act(async()=>document.querySelector('.trace-storage-limit').click());
+  await act(async()=>{const input=document.querySelector('#traceWarningGB');Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(input,'0');input.dispatchEvent(new Event('input',{bubbles:true}));});
+  assert.equal(document.querySelector('#traceWarningGB').getAttribute('aria-invalid'),'false');
+  assert.equal(document.querySelector('#traceWarningGBFeedback'),null);
+  await act(async()=>document.querySelector('#traceWarningGB').dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true})));await settle();
+  assert.deepEqual(storageWrites.at(-1),{usageOnly:true});
+  assert.equal(bridge.runtime.traceUsageOnly,true);
+  assert.equal(bridge.runtime.traceWarningGB,8);
+  await act(async()=>document.querySelector('#traceUsageOnly').click());await settle();
+  assert.deepEqual(storageWrites.at(-1),{usageOnly:false});
+  await act(async()=>releaseZeroStats());await settle();
+  pass('entering 0 GB triggers the usage-only confirmation flow while preserving the saved GB limit and releasing the lock before stats refresh');
   console.log(JSON.stringify({ passed: true, checks, scope: 'P: actual React lifecycle components, synthetic bridge, no installed application or real data' }));
 } finally {
   await act(async () => root.unmount()); dom.window.close(); delete globalThis.__operationIntent;

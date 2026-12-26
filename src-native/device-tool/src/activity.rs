@@ -11,6 +11,11 @@ fn base(device: &str) -> Result<PathBuf> {
     if device.is_empty() || device.len() > 120 {
         return Err("无效设备标识".into());
     }
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("XWX_ACTIVITY_TEST_DIR").filter(|v| !v.is_empty()) {
+        let key: String = device.bytes().map(|v| format!("{v:02x}")).collect();
+        return Ok(PathBuf::from(dir).join(key));
+    }
     let home = std::env::var_os(if cfg!(windows) {
         "LOCALAPPDATA"
     } else {
@@ -64,6 +69,11 @@ impl Lease {
     }
     pub fn stopped(&self) -> bool {
         self.stop.exists()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn stop_marker(&self) -> PathBuf {
+        self.stop.clone()
     }
 
     /// 在 Deck 中向用户提问并等待回应，最多 45 秒。
@@ -222,17 +232,8 @@ mod tests {
     #[tokio::test]
     async fn ask_waits_returns_pending_then_reads_the_answer() {
         let home = std::env::temp_dir().join(format!("xwx-ask-{}", random_id().unwrap()));
-        // SAFETY: 本模块只有这一个测试修改 HOME。
-        unsafe {
-            std::env::set_var(
-                if cfg!(windows) {
-                    "LOCALAPPDATA"
-                } else {
-                    "HOME"
-                },
-                &home,
-            )
-        };
+        // SAFETY: 本模块只有这一个测试设置专用测试目录变量，不影响其他模块。
+        unsafe { std::env::set_var("XWX_ACTIVITY_TEST_DIR", &home) };
         let lease = Lease::claim("U1", "Codex", "登录").unwrap();
         let (id, reply) = lease
             .ask_for(

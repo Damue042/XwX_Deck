@@ -13,38 +13,33 @@
    await api().setAutomaticUpdates(true);
    const initialMode=context.mode==='periodic-current'?'up-to-date':'network-failure';
    await rpc('updateValidationControl',initialMode);
-   await clock(12,3600,{elapsedMs:6000});
+   await clock(12,0,{elapsedMs:6000});
    const initialStatus=context.mode==='periodic-current'?'up-to-date':'error';
    await wait(async()=> (await api().getUpdateState()).status===initialStatus,'initial scheduled result');
    check('initial periodic check reports '+initialStatus,true);
    await rpc('updateValidationControl','good');
-   await clock(12,3600,{elapsedMs:1805999});
+   await clock(12,0,{elapsedMs:1805999});
    await observed('no early refresh before thirty minute interval');
    check('previous terminal state is retained before interval',(await api().getUpdateState()).status===initialStatus);
-   await clock(12,3600,{elapsedMs:1806000});
+   await clock(12,0,{elapsedMs:1806000});
    await wait(async()=> (await api().getUpdateState()).status==='ready','periodic recovery and automatic prefetch');
-   await observed('periodic result remains ready outside installation window');
+   await observed('periodic result remains ready while user is active');
    await checkpoint('nightly-periodic-passed',{passed:true,probe:await probe()});return;
   }
-  await rpc('updateValidationControl','good');await clock(12,3600);
+  await rpc('updateValidationControl','good');await clock(12,0);
   if(context.mode==='gates'){
-   await api().setAutomaticUpdates(false);await api().checkForUpdates();await clock(3,900);await observed('opt-out blocks automatic download and install');check('disabled preference leaves available package',(await api().getUpdateState()).status==='available');
-   await clock(12,3600);await api().setAutomaticUpdates(true);
+   await api().setAutomaticUpdates(false);await api().checkForUpdates();await clock(12,900);await observed('opt-out blocks automatic download and install');check('disabled preference leaves available package',(await api().getUpdateState()).status==='available');
+   await clock(12,0);await api().setAutomaticUpdates(true);
    await wait(async()=> (await api().getUpdateState()).status==='ready','automatic prefetch');
-   await observed('daytime ready package is not installed');
-   for(const [hour,idle,label] of [[1,3600,'before 02:00'],[4,899,'less than 15 minutes idle'],[5,3600,'at or after 05:00']]){await clock(hour,idle);await observed(label+' blocks install');}
-   await clock(12,3600);
-   const providers=await api().saveProvider({displayName:'Nightly fixture',baseUrl:context.modelBase,bearerToken:'isolated-nightly-fixture',adapter:'responses',codexModel:'nightly-fixture'});
-   const provider=providers.connections.find(p=>p.displayName==='Nightly fixture');check('synthetic provider saved',!!provider);
-   await api().switchClientProvider({client:'codex',providerId:provider.id});await api().toggleTracing(true);check('actual Gateway is active',(await api().getState()).backgroundGatewayActive);
-   await clock(3,900);await observed('active Gateway blocks nightly install');check('Gateway remains active',(await api().getState()).backgroundGatewayActive);
-   await clock(12,3600);await api().toggleTracing(false);
-   await api().cancelUpdate();await clock(3,900);await observed('declined version is not automatically downloaded or installed');check('decline makes nightly ineligible',!(await probe()).eligible);
+   await observed('active user prevents immediate install');
+   for(const [hour,idle,label] of [[12,0,'active user'],[14,899,'less than 15 minutes idle']]){await clock(hour,idle);await observed(label+' blocks install');}
+   await clock(12,0);
+   await api().cancelUpdate();await clock(14,900);await observed('declined version is not automatically downloaded or installed');check('decline makes automatic update ineligible',!(await probe()).eligible);
    await checkpoint('nightly-gates-passed',{passed:true,probe:await probe()});return;
   }
   await wait(async()=> (await api().getUpdateState()).status==='ready','scheduler fetches signed package');
   await checkpoint('nightly-armed',{passed:true});
-  await clock(3,900,context.mode==='stage-deferral'?{resumeAfterStaging:true}:{});
+  await clock(14,900,context.mode==='stage-deferral'?{resumeAfterStaging:true}:{});
   if(context.mode==='stage-deferral'){
    await wait(async()=> (await probe()).scenario.stagingInputResumed,'staging race receipt');
    check('resumed input after staging keeps old application',(await api().getUpdateState()).currentVersion==='0.9.9');

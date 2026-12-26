@@ -1,6 +1,9 @@
 import * as React from 'react';
-import { createPortal } from 'react-dom';
+import { useScrollFadeRef } from '@/lib/usePageScroll';
+import { Dialog } from '@base-ui/react/dialog';
+import { InlineErrorNotice } from '@/components/ui/inline-error-notice';
 import { Menu } from '@base-ui/react/menu';
+import { Tooltip } from '@base-ui/react/tooltip';
 import {
   Bot,
   Camera,
@@ -9,13 +12,18 @@ import {
   ChevronLeft,
   Circle,
   CirclePlay,
+  Download,
   Ellipsis,
   FolderOpen,
   House,
   Keyboard,
   Link,
   LoaderCircle,
+  PanelRightClose,
+  PanelRightOpen,
+  Pause,
   Pencil,
+  PictureInPicture2,
   Plus,
   QrCode,
   RotateCw,
@@ -24,35 +32,64 @@ import {
   TabletSmartphone,
   Trash2,
   Unlink,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { HoverTip } from '@/components/ui/help-label';
 import { SegmentedControl } from '@/components/ui/segmented-control';
-import { Switch } from '@/components/ui/switch';
-import { ProviderIcon, type ProviderIconKind } from '@/features/settings/ProviderIcon';
 import { useBridge } from '@/bridge/store';
-import { showToast } from '@/lib/toast';
+import {
+  ClientDistributionDialog,
+  type ClientDistributionApplyResult,
+  type ClientDistributionChange,
+  type ClientDistributionItem,
+} from './ClientDistributionDialog';
+import { isDesktop } from '@/bridge/api';
+import { openConfiguration, showToast } from '@/lib/toast';
+import { animateFlipRect, animateSurfaceEnter, captureRect, type RectSnapshot } from '@/lib/motion';
+import {
+  computeFitScreenSize,
+  resolveDeviceFrame,
+  type DeviceDisplayMetrics,
+} from './deviceFrame';
+import {
+  DevicePhoneFrame,
+  MAX_STAGE_SCALE,
+  MIN_STAGE_SCALE,
+} from './DevicePhoneFrame';
+import {
+  cleanDeviceReason,
+  deviceFingerDistance,
+  parseIosMajor,
+  parseIosVersion,
+  pointerToDevicePoint,
+  sameAgentTask,
+  sameDeviceList,
+  startDeviceVideoStream,
+  type DeviceActiveTouch as ActiveTouch,
+  type DeviceAgentTask as AgentTask,
+  type DevicePoint as Point,
+  type DeviceTouchCue as TouchCue,
+} from './deviceStream';
 
 /** 设备服务报告的一台手机。 */
 interface Device {
   id: string;
   platform: string;
+  osFamily?: string;
+  harmonyOs?: string;
+  apiVersion?: string;
   name: string;
   model: string;
+  productType?: string;
+  brand?: string;
   os: string;
   connection: string;
   endpoint?: string;
   state: string;
   setup: string;
-}
-interface AgentTask {
-  generation?: string;
-  device: string;
-  agent: string;
-  title: string;
-  state: string;
-  /** AI 正在等待的审批或交还。 */
-  ask?: { id: string; kind: 'approval' | 'handoff'; text: string; details?: string };
+  wirelessExpiresAt?: number;
 }
 type RowKind = 'action' | 'system';
 interface Row {
@@ -61,23 +98,6 @@ interface Row {
   text: string;
   failed?: boolean;
   kind?: RowKind;
-}
-interface Point {
-  x: number;
-  y: number;
-}
-interface TouchCue {
-  id: number;
-  from: Point;
-  to?: Point;
-  kind: 'tap' | 'hold' | 'swipe';
-  status: 'pending' | 'done' | 'failed';
-}
-interface ActiveTouch {
-  from: Point;
-  current: Point;
-  held: boolean;
-  moved: boolean;
 }
 interface ActionReceipt {
   ok: boolean;
@@ -93,11 +113,12 @@ function describeGesture(op: string, from: string, to: string, durationMs: numbe
 
 function describeUsbAction(action: Record<string, unknown>, receipt?: ActionReceipt) {
   if (action.op === 'home') return '返回主屏幕';
+  if (action.op === 'back') return '返回上一级';
   if (action.op === 'zoom') return `双指缩放 ${Number(action.scale).toFixed(2)} 倍`;
   if (action.op === 'drag') return '长按拖动';
   if (action.op === 'input') {
     const value = String(action.text);
-    return action.submit ? `GM 命令 ${value.replace(/\n$/, '')}` : `输入 ${value}`;
+    return `输入 ${value}`;
   }
   const point = (resolved: Point | undefined, x: unknown, y: unknown) =>
     resolved ? `(${resolved.x}, ${resolved.y}) ${receipt?.action.screen?.unit || 'pt'}` : `(${Math.round(Number(x) * 100)}%, ${Math.round(Number(y) * 100)}%)`;
@@ -112,6 +133,68 @@ const seconds = (ms: number) => `${Math.max(1, Math.round(ms / 1000))} 秒`;
 /** 一段已完成的录制。按设备保存在本机，切换设备或重启 Deck 后仍可回放。 */
 type Take = { id: string; name: string; created: number; list: Recorded[] };
 const takeKey = (device: string) => `xwxdeck.deviceTakes.v1:${device}`;
+const DEVICE_NAMES_KEY = 'xwxdeck.deviceNames.v1';
+const STAGE_SCALE_KEY = 'xwxdeck.deviceStageScale.v1';
+const LOG_COLLAPSED_KEY = 'xwxdeck.deviceLogCollapsed.v1';
+const DEFAULT_HIDDEN_PAUSE_MS = 30_000;
+const DEFAULT_IDLE_PAUSE_MS = 15 * 60_000;
+const DEFAULT_STALL_MS = 12_000;
+function loadStageScale(): number {
+  try {
+    const raw = Number.parseFloat(localStorage.getItem(STAGE_SCALE_KEY) || '');
+    if (Number.isFinite(raw) && raw >= MIN_STAGE_SCALE && raw <= MAX_STAGE_SCALE) {
+      return Math.round(raw * 100) / 100;
+    }
+  } catch { /* 忽略本地存储异常 */ }
+  return 1;
+}
+function saveStageScale(scale: number) {
+  try {
+    if (Math.abs(scale - 1) < 0.005) localStorage.removeItem(STAGE_SCALE_KEY);
+    else localStorage.setItem(STAGE_SCALE_KEY, String(Math.round(scale * 100) / 100));
+  } catch { /* 忽略本地存储异常 */ }
+}
+function loadLogCollapsed(): boolean {
+  try {
+    return localStorage.getItem(LOG_COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+function saveLogCollapsed(collapsed: boolean) {
+  try {
+    if (collapsed) localStorage.setItem(LOG_COLLAPSED_KEY, '1');
+    else localStorage.removeItem(LOG_COLLAPSED_KEY);
+  } catch { /* 忽略本地存储异常 */ }
+}
+function deviceTimeouts(): { hiddenMs: number; idleMs: number; stallMs: number } {
+  const custom = (globalThis as { __xwxDeviceTimeouts?: { hiddenMs?: number; idleMs?: number; stallMs?: number } }).__xwxDeviceTimeouts;
+  return {
+    hiddenMs: typeof custom?.hiddenMs === 'number' && custom.hiddenMs > 0 ? custom.hiddenMs : DEFAULT_HIDDEN_PAUSE_MS,
+    idleMs: typeof custom?.idleMs === 'number' && custom.idleMs > 0 ? custom.idleMs : DEFAULT_IDLE_PAUSE_MS,
+    stallMs: typeof custom?.stallMs === 'number' && custom.stallMs > 0 ? custom.stallMs : DEFAULT_STALL_MS,
+  };
+}
+function loadDeviceNames(): Record<string, string> {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(DEVICE_NAMES_KEY) || '{}');
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+    const names: Record<string, string> = {};
+    for (const [id, name] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof name === 'string' && name.trim()) names[id] = name.trim();
+    }
+    return names;
+  } catch {
+    return {};
+  }
+}
+function saveDeviceNames(names: Record<string, string>) {
+  try {
+    localStorage.setItem(DEVICE_NAMES_KEY, JSON.stringify(names));
+  } catch {
+    // 忽略本地存储配额或隐私模式异常。
+  }
+}
 const takeSteps = (take: Take) => take.list.filter((r) => isStep(r.msg)).length;
 const takeLength = (take: Take) => (take.list.length ? take.list[take.list.length - 1].at : 0);
 function loadTakes(device: string): Take[] {
@@ -144,8 +227,23 @@ type ClientLink = {
   note: string;
   hint: string;
   extension?: boolean;
+  custom?: boolean;
 };
-type Platform = 'ios' | 'android';
+
+type McpLaunchInfo = {
+  entry: string;
+  command: string;
+  args: string[];
+};
+
+function canonicalManagedClient(id: string): string {
+  if (id === 'claude-code' || id === 'claude-cli') return 'claude';
+  if (id === 'codex-cli') return 'codex';
+  if (id === 'cursor-cli') return 'cursor';
+  if (id === 'openchamber') return 'opencode';
+  return id;
+}
+type Platform = 'ios' | 'android' | 'harmony';
 type LinkState = 'connecting' | 'live' | 'ended' | 'failed';
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -155,16 +253,89 @@ let rowId = 0;
 let cueId = 0;
 const row = (text: string, failed = false, kind: RowKind = 'action'): Row => ({ id: ++rowId, time: clock(), text, failed, kind });
 
+const ANDROID_DEV_PATHS: ReadonlyArray<readonly [string, string]> = [
+  ['小米 / Redmi', '我的设备 → OS 版本或 MIUI 版本'],
+  ['OPPO / 一加 / realme', '关于本机 → 版本信息 → 版本号'],
+  ['vivo / iQOO', '关于手机 → 软件信息 → 软件版本号'],
+  ['华为 / 荣耀', '关于手机 → 版本号'],
+  ['三星', '关于手机 → 软件信息 → 编译编号'],
+  ['Pixel 及其他', '关于手机 → 版本号'],
+];
+
+const HARMONY_DEV_PATHS: ReadonlyArray<readonly [string, string]> = [
+  ['HarmonyOS 5 / 6 / 7', '设置 → 关于本机 → 连点「软件版本」7 次 → 系统 → 开发者选项 → 打开「USB 调试」'],
+  ['HarmonyOS 2 / 3 / 4', '设置 → 关于手机 → 连点「版本号」7 次 → 系统和更新 → 开发者选项 → 打开「USB 调试」与「“仅充电”模式下允许 ADB 调试」'],
+  ['OpenHarmony', '设置 → 关于设备 → 连点版本号 7 次 → 系统 → 开发者选项 → 打开「USB 调试」'],
+];
+
+/** Windows 上 iOS 27 起有视频画面流，更早的系统连续截图。 */
+function iosVideoOnWindows(device: Device | undefined): boolean {
+  return parseIosMajor(device?.os) >= 27;
+}
+
+/** Windows 上 iOS 15.0–17.3 通过开发者磁盘映像与 XwX Phone 控制，iOS 17.4 及以上免装应用。 */
+function isWindowsLegacyIos(device: Device | undefined): boolean {
+  if (!device || device.platform !== 'ios') return false;
+  const parsed = parseIosVersion(device.os);
+  if (!parsed) return false;
+  const [major, minor] = parsed;
+  return major >= 15 && (major < 17 || (major === 17 && minor < 4));
+}
+
 /** 把设备服务的准备步骤换成中文引导。返回当前步骤序号（从 0 开始）和提示。 */
-function guideOf(device: Device | undefined) {
+function guideOf(device: Device | undefined, wireless = false) {
   const setup = device?.setup || '';
   const windows = document.documentElement.dataset.platform === 'win32';
-  const phoneStep = windows ? '准备开发者磁盘映像' : setup === 'update_helper' ? '更新 XwX Phone' : setup === 'start_helper' ? '启动 XwX Phone' : '安装 XwX Phone';
-  const steps = ['连接设备', '信任这台电脑', '开启开发者模式', phoneStep];
-  if (!device) return { steps, now: 0, hint: windows ? '请在电脑上安装「Apple 设备」，用 USB 连接并解锁 iOS 27 或更高版本的设备。' : '首次用 USB 连接并解锁设备，按提示信任这台 Mac。配对后，设备和 Mac 接入同一局域网即可拔线。', action: '' };
+  const phoneStep = setup === 'update_helper' || setup === 'update_helper_required'
+    ? '更新 XwX Phone'
+    : setup === 'start_helper'
+      ? '启动 XwX Phone'
+      : '安装 XwX Phone';
+  const winLegacy =
+    windows &&
+    (isWindowsLegacyIos(device) ||
+      ['install_helper', 'update_helper', 'update_helper_required', 'start_helper'].includes(setup));
+  const winLegacyHasDevMode = !device?.os || parseIosMajor(device.os) >= 16;
+  const steps = windows
+    ? winLegacy
+      ? winLegacyHasDevMode
+        ? ['连接设备', '信任这台电脑', '开启开发者模式', '准备开发者磁盘映像', phoneStep]
+        : ['连接设备', '信任这台电脑', '准备开发者磁盘映像', phoneStep]
+      : ['连接设备', '信任这台电脑', '开启开发者模式', '准备开发者磁盘映像']
+    : wireless
+      ? ['配对无线设备', '开启开发者模式', phoneStep]
+      : ['连接设备', '信任这台电脑', '开启开发者模式', phoneStep];
+  const devIndex = steps.indexOf('开启开发者模式');
+  const ddiIndex = steps.indexOf('准备开发者磁盘映像');
+  const helperIndex = steps.length - 1;
+  if (!device) {
+    return {
+      steps,
+      now: 0,
+      hint: windows
+        ? '首次用 USB 连接并解锁 iOS 15.0 或更高版本的设备，按提示信任这台电脑。iOS 17.4 及以上免装应用，更早版本将自动引导安装 XwX Phone。'
+        : '用 USB 数据线连接并解锁设备。首次信任后会自动开启无线连接，之后拔线也能继续使用。',
+      action: '',
+    };
+  }
 
-  if (windows && setup === 'no_disk_image') return { steps, now: 3, hint: '可以使用本机映像文件夹，或从 DeveloperDiskImage 下载并校验第三方映像。', action: 'mountDiskImage' };
-  if (windows && setup === 'update') return { steps, now: 0, hint: 'Windows 免安装连接需要 iOS 27 或更高版本。', action: '' };
+  if (windows && setup === 'no_disk_image') {
+    return {
+      steps,
+      now: ddiIndex >= 0 ? ddiIndex : 3,
+      hint: '可以使用本机映像文件夹，或从 DeveloperDiskImage 下载并校验第三方映像。',
+      action: 'mountDiskImage',
+    };
+  }
+  if (windows && setup === 'update') {
+    const current = device.os ? `当前设备为 iOS ${device.os}，` : '';
+    return {
+      steps,
+      now: 0,
+      hint: `${current}Windows 真机调试需要 iOS 15.0 或更高版本。请升级系统后重试。`,
+      action: 'retryCheck',
+    };
+  }
   if (setup === 'checking') return { steps, now: 0, hint: '正在检查设备连接。', action: '' };
   if (setup === 'usb_trust')
     return { steps, now: 1, hint: '解锁 iPhone，在手机上轻点「信任」，然后输入锁屏密码。确认后会自动继续。', action: 'requestUsbTrust' };
@@ -175,17 +346,18 @@ function guideOf(device: Device | undefined) {
         : setup === 'trust_record'
           ? '手机已信任电脑，系统配对记录需要更新。重新插拔数据线后再试。'
           : '解锁手机，轻点「信任」并输入锁屏密码。';
-    return { steps, now: 1, hint, action: setup !== 'passcode' ? 'pairDevice' : '' };
+    return { steps, now: wireless ? 0 : 1, hint, action: setup !== 'passcode' ? 'pairDevice' : '' };
   }
   if (setup === 'developer_mode')
-    return { steps, now: 2, hint: '在手机上打开「设置 → 隐私与安全性 → 开发者模式」。按提示重启，再解锁并确认开启。', action: '' };
+    return { steps, now: devIndex >= 0 ? devIndex : 2, hint: '在手机上打开「设置 → 隐私与安全性 → 开发者模式」。按提示重启，再解锁并确认开启。', action: '' };
+  const helperStepActive = ['install_helper', 'update_helper', 'update_helper_required', 'start_helper'].includes(setup);
   const hints: Record<string, string> = {
     unlock: '解锁手机，电脑会继续准备。',
     preparing: '电脑正在准备测试组件，请稍候。',
     no_disk_image: '正在准备开发者磁盘映像。',
     disk_image: '开发者磁盘映像没有装载成功，正在重试。',
     disk_image_refused: '开发者磁盘映像版本过旧，需要更新的 Xcode。',
-    install_helper: '请选择已为此设备签名的手机助手 IPA。安装后即可在电脑上操作手机。',
+    install_helper: '安装后，即可在电脑上点击手机画面、输入文字。',
     update_helper: '更新完成后会自动进入工作台。',
     start_helper: '启动后会自动进入工作台。',
     unknown: '读取设备状态失败。',
@@ -195,14 +367,91 @@ function guideOf(device: Device | undefined) {
   };
   return {
     steps,
-    now: 3,
+    now: helperStepActive ? helperIndex : helperIndex,
     hint: hints[setup] || (device.state === 'online' ? '正在连接画面。' : '电脑正在准备设备，请稍候。'),
     action: ({ install_helper: 'installHelper', update_helper: 'installHelper', start_helper: 'startHelper', unknown: 'retryCheck' } as Record<string, string>)[setup] || '',
   };
 }
 
+const WIRELESS_WARN_WINDOW_SECS = 4 * 3600;
+
+function formatRemainingTime(seconds: number): string {
+  const totalMinutes = Math.max(1, Math.ceil(seconds / 60));
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours <= 0) return `${minutes} 分钟`;
+  if (minutes === 0 || hours >= 6) return `${hours} 小时`;
+  return `${hours} 小时 ${minutes} 分钟`;
+}
+
+type WirelessExpiry = {
+  kind: 'active' | 'warning' | 'expired';
+  ratio: number;
+  help: string;
+};
+
+function wirelessExpiryOf(d: Device, nowSec: number): WirelessExpiry | null {
+  if (d.connection !== 'wifi') return null;
+  if (d.state === 'expired' || (typeof d.wirelessExpiresAt === 'number' && d.wirelessExpiresAt > 0 && d.wirelessExpiresAt <= nowSec)) {
+    return {
+      kind: 'expired',
+      ratio: 0,
+      help: '超过 24 小时未连接，无线配对已自动移除，点击可重新配对。',
+    };
+  }
+  if (typeof d.wirelessExpiresAt === 'number' && d.wirelessExpiresAt > nowSec) {
+    const remaining = d.wirelessExpiresAt - nowSec;
+    const ratio = Math.min(1, Math.max(0, remaining / (24 * 3600)));
+    if (remaining <= WIRELESS_WARN_WINDOW_SECS) {
+      return {
+        kind: 'warning',
+        ratio,
+        help: `剩余 ${formatRemainingTime(remaining)}，超过 24 小时未连接将自动移除无线配对，重新连接即可续期。`,
+      };
+    }
+    return {
+      kind: 'active',
+      ratio,
+      help: `${d.state === 'online' ? '' : '当前未在线，'}约 ${formatRemainingTime(remaining)}后未连接将自动移除无线配对，重新连接即可续期 24 小时。`,
+    };
+  }
+  return {
+    kind: 'active',
+    ratio: 1,
+    help: '无线配对 24 小时未连接将自动移除，重新连接即可续期。',
+  };
+}
+
+function WirelessSignalIcon({ expiry }: { expiry: WirelessExpiry }): React.ReactElement {
+  if (expiry.kind === 'expired') {
+    return <WifiOff className="tp-signal-expired" aria-hidden="true" />;
+  }
+  if (expiry.kind === 'warning') {
+    const r = 11;
+    const c = 2 * Math.PI * r;
+    const arc = Math.max(0.14, Math.min(0.32, expiry.ratio)) * c;
+    return (
+      <>
+        <svg className="tp-expiry-ring" viewBox="0 0 26 26" aria-hidden="true">
+          <circle className="tp-expiry-track" cx="13" cy="13" r={r} />
+          <circle
+            className="tp-expiry-arc"
+            cx="13"
+            cy="13"
+            r={r}
+            strokeDasharray={`${arc.toFixed(2)} ${c.toFixed(2)}`}
+          />
+        </svg>
+        <SignalGlyph connection="wifi" />
+      </>
+    );
+  }
+  return <SignalGlyph connection="wifi" />;
+}
+
 /** 设备列表里的一句状态。 */
 function deviceStatus(d: Device) {
+  if (d.state === 'expired') return '无线配对已过期';
   if (d.state === 'online') return d.connection === 'wifi' ? '无线已连接' : 'USB 已连接';
   const labels: Record<string, string> = {
     trust: '等待信任',
@@ -210,7 +459,11 @@ function deviceStatus(d: Device) {
     passcode: '需要输入锁屏密码',
     developer_mode: '需开启开发者模式',
     install_helper: '需安装 XwX Phone',
-    update_helper: '需更新 XwX Phone',
+    update_helper: '有新版助手',
+    update_helper_required: '需更新 XwX Phone',
+    android_usb_trust: '等待授权',
+    harmony_usb_trust: '等待授权',
+    harmony_usb_denied: '授权未确认',
   };
   if (labels[d.setup]) return labels[d.setup];
   if (d.state === 'unauthorized') return '等待授权';
@@ -229,6 +482,15 @@ function AndroidGlyph() {
   return (
     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
       <path d="M17.523 15.341a.999.999 0 1 1 0-1.998.999.999 0 0 1 0 1.998zm-11.046 0a.999.999 0 1 1 0-1.998.999.999 0 0 1 0 1.998zm11.405-6.02 1.997-3.46a.416.416 0 0 0-.152-.567.416.416 0 0 0-.568.152l-2.022 3.503C15.63 8.262 13.863 7.88 12 7.88s-3.63.382-5.137 1.069L4.841 5.446a.416.416 0 0 0-.568-.152.416.416 0 0 0-.152.567l1.997 3.46C2.688 11.186.343 14.658 0 18.761h24c-.344-4.103-2.688-7.575-6.118-9.44z" />
+    </svg>
+  );
+}
+
+function HarmonyGlyph() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" aria-hidden="true">
+      <circle cx="12" cy="10.2" r="6" />
+      <path d="M7 20.2h10" />
     </svg>
   );
 }
@@ -253,12 +515,24 @@ function SignalGlyph({ connection }: { connection: string }) {
   );
 }
 
-function deviceSubtitle(d: Device): { os?: string; detail?: string; mono?: boolean } {
-  const os = d.os ? `${d.platform === 'ios' ? 'iOS' : 'Android'} ${d.os}` : undefined;
-  if (d.platform === 'android' && d.endpoint) {
+function formatDeviceOs(d: Device): string | undefined {
+  if (d.platform === 'ios') return d.os ? `iOS ${d.os}` : undefined;
+  if (d.platform === 'harmony') {
+    if (!d.os) return undefined;
+    return d.os.startsWith('OpenHarmony') ? d.os : `HarmonyOS ${d.os}`;
+  }
+  if (d.harmonyOs) return `HarmonyOS ${d.harmonyOs}`;
+  return d.os ? `Android ${d.os}` : undefined;
+}
+
+function deviceSubtitle(d: Device, customName?: string): { os?: string; detail?: string; mono?: boolean } {
+  const os = formatDeviceOs(d);
+  if ((d.platform === 'android' || d.platform === 'harmony') && d.endpoint) {
     return { os, detail: d.state === 'offline' ? `上次无线 ${d.endpoint}` : d.endpoint, mono: true };
   }
-  if (d.model && d.name && d.model !== d.name) return { os, detail: d.model };
+  const shown = customName || d.name;
+  const fallbackDetail = d.model || d.name;
+  if (fallbackDetail && shown && fallbackDetail !== shown) return { os, detail: fallbackDetail };
   return { os };
 }
 
@@ -271,24 +545,57 @@ export function DeviceConsole({
   expanded: boolean;
   setExpanded: (v: boolean) => void;
 }) {
-  const { api } = useBridge();
+  const { api, runtime } = useBridge();
+  const automaticUpdates = runtime?.automaticUpdates ?? true;
   const [view, setView] = React.useState<View>('choose');
   const [platform, setPlatform] = React.useState<Platform>(() => document.documentElement.dataset.platform === 'win32' ? 'android' : 'ios');
   const [androidMode, setAndroidMode] = React.useState<'usb' | 'wifi'>('usb');
+  const [harmonyMode, setHarmonyMode] = React.useState<'usb' | 'wifi'>('usb');
   const [wifiStep, setWifiStep] = React.useState<'pair' | 'connect'>('pair');
   const [pairAddr, setPairAddr] = React.useState('');
   const [pairCode, setPairCode] = React.useState('');
   const [connectAddr, setConnectAddr] = React.useState('');
+  const [harmonyConnectAddr, setHarmonyConnectAddr] = React.useState('');
   // 扫码分两步：先拿二维码，再等手机确认。编号用于丢弃过期的等待结果。
   const [qr, setQr] = React.useState<{ pairing: string; image: string } | null>(null);
   const qrPairing = React.useRef('');
-  const [activeRelay, setActiveRelay] = React.useState<{ platform: Platform; url: string }>();
-  const relay = activeRelay?.platform === platform ? activeRelay.url : '';
+  const [relays, setRelays] = React.useState<Partial<Record<Platform, string>>>({});
   const serviceRequest = React.useRef(0);
+  const deviceListRevision = React.useRef(0);
   const [mcp, setMcp] = React.useState<{ command: string } | null>(null);
   const [devices, setDevices] = React.useState<Device[]>([]);
+  const [customNames, setCustomNames] = React.useState<Record<string, string>>(() => loadDeviceNames());
+  const [renameTarget, setRenameTarget] = React.useState<Device | null>(null);
+  const displayNameOf = React.useCallback(
+    (d?: Device) => (d ? customNames[d.id] || d.name || d.model : ''),
+    [customNames],
+  );
+  const updateDeviceName = React.useCallback(
+    (target: Device, raw: string) => {
+      const trimmed = raw.trim();
+      const original = target.name || target.model;
+      const hadCustom = Boolean(customNames[target.id]);
+      const next = { ...customNames };
+      if (!trimmed || trimmed === original) {
+        delete next[target.id];
+        if (hadCustom) showToast('已恢复默认设备名称', 'success');
+      } else if (next[target.id] !== trimmed) {
+        next[target.id] = trimmed;
+        showToast('已更新设备名称', 'success');
+      }
+      saveDeviceNames(next);
+      setCustomNames(next);
+      setRenameTarget(null);
+    },
+    [customNames],
+  );
   const [pick, setPick] = React.useState('');
+  const [connectedDevice, setConnectedDevice] = React.useState<Device>();
+  const [iosMode, setIosMode] = React.useState<'usb' | 'wifi'>('usb');
+  const [waitingDeviceHub, setWaitingDeviceHub] = React.useState(false);
+  const [deviceHubAvailable, setDeviceHubAvailable] = React.useState(false);
   const [skippedHelperId, setSkippedHelperId] = React.useState('');
+  const [dismissedUpdateId, setDismissedUpdateId] = React.useState('');
   const [starting, setStarting] = React.useState(false);
   const [serviceError, setServiceError] = React.useState('');
   const [setupLine, setSetupLine] = React.useState('');
@@ -296,14 +603,22 @@ export function DeviceConsole({
   const [rows, setRows] = React.useState<Row[]>([]);
   const [link, setLink] = React.useState<LinkState>('connecting');
   const [linkNote, setLinkNote] = React.useState('');
+  const [hasFrame, setHasFrame] = React.useState(false);
   const [control, setControl] = React.useState(false);
-  const [aspect, setAspect] = React.useState(0);
+  const [frameSize, setFrameSize] = React.useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const [displayMetrics, setDisplayMetrics] = React.useState<DeviceDisplayMetrics | null>(null);
+  const [stageScale, setStageScale] = React.useState<number>(() => loadStageScale());
+  const [logCollapsed, setLogCollapsed] = React.useState<boolean>(() => loadLogCollapsed());
+  const [floatedDevice, setFloatedDevice] = React.useState('');
+  const [floatBusy, setFloatBusy] = React.useState(false);
+  const [stageViewport, setStageViewport] = React.useState<{ width: number; height: number }>({ width: 640, height: 520 });
   const [panel, setPanel] = React.useState<'' | 'input' | 'more'>('');
   const [text, setText] = React.useState('');
-  const [gm, setGm] = React.useState(false);
   const [sending, setSending] = React.useState(false);
   const [recording, setRecording] = React.useState(false);
   // 录制列表与所属设备放在同一个状态里，切换设备时不会把上一台的录制写给下一台。
+  const takesScrollFadeRef = useScrollFadeRef('y');
+  const logScrollFadeRef = useScrollFadeRef('y');
   const [takeStore, setTakeStore] = React.useState<{ device: string; list: Take[] }>({ device: '', list: [] });
   const [takeId, setTakeId] = React.useState('');
   const [renaming, setRenaming] = React.useState('');
@@ -316,6 +631,7 @@ export function DeviceConsole({
   const [activeTouch, setActiveTouch] = React.useState<ActiveTouch | null>(null);
   const [touchCues, setTouchCues] = React.useState<TouchCue[]>([]);
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
+  const stageViewportRef = React.useRef<HTMLDivElement>(null);
   const recordRef = React.useRef<{ start: number; list: Recorded[] } | null>(null);
   const replayRef = React.useRef<number[]>([]);
   const deviceRef = React.useRef('');
@@ -329,38 +645,64 @@ export function DeviceConsole({
   const historyIndexRef = React.useRef(-1);
   const historyDraftRef = React.useRef('');
 
-  const candidates = devices.filter((d) => (platform === 'ios' ? d.platform === 'ios' : d.platform === 'android'));
+  const windowsHost = document.documentElement.dataset.platform === 'win32';
+  const candidates = devices.filter((d) =>
+    platform === 'ios'
+      ? d.platform === 'ios'
+      : platform === 'harmony'
+        ? d.platform === 'harmony' || d.osFamily === 'harmony'
+        : d.platform === 'android',
+  );
   // 「配对新设备」时忽略已有设备，等待新接入的那一台。
   const [exclude, setExclude] = React.useState<string[] | null>(null);
-  const fresh = exclude ? candidates.filter((d) => !exclude.includes(d.id)) : candidates;
-  const [rebooting, setRebooting] = React.useState('');
-  // 重启中的手机会暂时从 USB 列表消失。期间不要自动换成另一台设备。
-  const device = rebooting && !candidates.some((d) => d.id === rebooting)
-    ? undefined
-    : pick ? candidates.find((d) => d.id === pick) : fresh.find((d) => d.state === 'online') || fresh[0];
-  const [notice, setNotice] = React.useState('');
+  const iosWireless = !windowsHost && platform === 'ios' && iosMode === 'wifi';
+  const fresh = candidates.filter((d) => !exclude?.includes(d.id) && (!iosWireless || d.connection === 'wifi'));
+  const device = pick ? candidates.find((d) => d.id === pick) || (connectedDevice?.id === pick ? connectedDevice : undefined) : fresh.find((d) => d.state === 'online') || fresh[0];
   const deviceId = device?.id || '';
+  const devicePlatform: Platform =
+    device?.platform === 'harmony'
+      ? 'harmony'
+      : device?.platform === 'android'
+        ? 'android'
+        : device?.platform === 'ios'
+          ? 'ios'
+          : platform;
+  const relay = relays[devicePlatform] || '';
   const [probe, setProbe] = React.useState<{ id: string; step: string; error?: string } | null>(null);
   const [probeVersion, refreshProbe] = React.useReducer((version: number) => version + 1, 0);
   const [setupError, setSetupError] = React.useState('');
   const [removing, setRemoving] = React.useState('');
   const canRemove = (d?: Device) =>
-    !!d && (d.platform === 'android' ? d.connection === 'wifi' || d.state === 'offline' : d.setup !== 'trust');
+    !!d && (d.platform === 'ios' || d.connection === 'wifi' || d.state === 'offline' || d.state === 'expired');
   const removeDevice = async (target: Device) => {
-    if (removing || installing) return;
+    if (removing === target.id) return;
     setRemoving(target.id);
+    setInstalling('');
+    // 先释放当前会话，避免画面流重连与移除流程互相占用助手锁。
+    if (connectedDevice?.id === target.id) setConnectedDevice(undefined);
     try {
       const res = (await api.deviceConsole('removeDevice', { device: target.id, platform: target.platform })) as {
         devices?: Device[];
+        warning?: string;
       };
+      deviceListRevision.current += 1;
       if (Array.isArray(res?.devices)) setDevices(res.devices);
-      else await refreshDevices();
+      else setDevices(current => current.filter(d => d.id !== target.id));
+      setCustomNames((prev) => {
+        if (!prev[target.id]) return prev;
+        const next = { ...prev };
+        delete next[target.id];
+        saveDeviceNames(next);
+        return next;
+      });
       if (target.id === deviceId || target.id === pick) {
         setPick('');
         setExclude(null);
         setSetupError('');
         setView('choose');
       }
+      if (res?.warning) showToast(res.warning, 'info');
+      void refreshDevices().catch(() => {});
     } catch (e) {
       showToast(message(e), 'error');
       log(message(e), true, 'system');
@@ -368,7 +710,7 @@ export function DeviceConsole({
       setRemoving('');
     }
   };
-  const shouldProbe = active && expanded && view !== 'choose' && platform === 'ios' && !!deviceId;
+  const shouldProbe = active && expanded && view !== 'choose' && devicePlatform === 'ios' && !!deviceId;
   React.useEffect(() => {
     if (!shouldProbe || installing) return;
     let disposed = false;
@@ -376,9 +718,23 @@ export function DeviceConsole({
     async function check() {
       try {
         const step = await api.deviceConsole('iosSetup', { device: deviceId });
-        if (!disposed) setProbe({ id: deviceId, step: typeof step === 'string' ? step : '' });
+        const nextStep = typeof step === 'string' ? step : '';
+        if (!disposed) {
+          setProbe((prev) =>
+            prev?.id === deviceId && prev.step === nextStep && prev.error === undefined
+              ? prev
+              : { id: deviceId, step: nextStep },
+          );
+        }
       } catch (error) {
-        if (!disposed) setProbe({ id: deviceId, step: 'unknown', error: message(error) });
+        const errText = message(error);
+        if (!disposed) {
+          setProbe((prev) =>
+            prev?.id === deviceId && prev.step === 'unknown' && prev.error === errText
+              ? prev
+              : { id: deviceId, step: 'unknown', error: errText },
+          );
+        }
       } finally {
         if (!disposed) timer = window.setTimeout(() => void check(), 6000);
       }
@@ -387,10 +743,57 @@ export function DeviceConsole({
     return () => { disposed = true; window.clearTimeout(timer); };
   }, [api, deviceId, shouldProbe, installing, probeVersion]);
   const nativeStep = probe?.id === deviceId && shouldProbe ? probe?.step : '';
-  const needsSetup = !!nativeStep && nativeStep !== 'ready';
+  // 已配对并安装过助手的设备直接进入工作台，不在首次配对引导里启动或更新。
+  const helperUpdateOptional = devicePlatform === 'ios' && nativeStep === 'update_helper';
+  const helperUpdateRequired = devicePlatform === 'ios' && nativeStep === 'update_helper_required';
+  const helperNeedsUpdate = helperUpdateOptional || helperUpdateRequired;
+  const helperLiveStep = devicePlatform === 'ios' && (nativeStep === 'start_helper' || helperNeedsUpdate);
+  const needsSetup = !!nativeStep && nativeStep !== 'ready' && !helperLiveStep;
   const checking = shouldProbe && probe?.id !== deviceId;
-  const ready = (platform === 'ios' || !!relay) && !checking && !needsSetup && !installing && rebooting !== deviceId && (device?.state === 'online' || nativeStep === 'ready');
-  const baseGuide = platform === 'android' ? (
+  const inPlaceHelperOp = installing === 'startHelper' || installing === 'installHelper';
+  const workbenchReady =
+    (devicePlatform === 'ios' || !!relay) &&
+    !checking &&
+    !needsSetup &&
+    (device?.state === 'online' || nativeStep === 'ready' || helperLiveStep);
+  const [autoUpdateSettledId, setAutoUpdateSettledId] = React.useState('');
+  const helperAutoUpdating =
+    view === 'live' &&
+    helperNeedsUpdate &&
+    automaticUpdates &&
+    !setupError &&
+    autoUpdateSettledId !== deviceId;
+  const helperBlockedInWorkbench =
+    devicePlatform === 'ios' &&
+    (nativeStep === 'start_helper' ||
+      inPlaceHelperOp ||
+      helperUpdateRequired ||
+      helperAutoUpdating ||
+      (helperUpdateOptional && !!setupError));
+  const ready = workbenchReady && !helperBlockedInWorkbench && !installing;
+  const baseGuide = platform === 'harmony' ? (
+    harmonyMode === 'wifi'
+      ? {
+          steps: ['连接无线设备'],
+          now: 0,
+          hint: pick && device?.state === 'offline'
+            ? '核对手机「无线调试」页显示的 IP 地址和端口后重试。'
+            : '在手机的开发者选项中打开「无线调试」，填写显示的 IP 地址和端口（支持 HarmonyOS 5 / 6 / 7 与 OpenHarmony）。',
+          action: '',
+        }
+      : {
+          steps: ['连接设备', '允许 USB 调试'],
+          now: device?.state === 'unauthorized' ? 1 : 0,
+          hint: device?.setup === 'harmony_usb_denied'
+            ? '授权弹窗已超时或被取消。请解锁手机，点击下方「重试授权」后在手机上选择「始终允许」。'
+            : device?.state === 'unauthorized'
+              ? '解锁手机，在弹窗中勾选「始终允许」并轻点「允许」。授权后会自动继续。'
+              : pick && device?.state === 'offline'
+                ? '这台设备当前未连接。请插上 USB 数据线，或切换无线调试重新连接。'
+                : '在手机的开发者选项中打开「USB 调试」，再用数据线连接电脑。支持 HarmonyOS 5 / 6 / 7 及旧版 2 / 3 / 4。',
+          action: device?.platform === 'harmony' && device?.state === 'unauthorized' ? 'retryHarmonyAuth' : '',
+        }
+  ) : platform === 'android' ? (
     androidMode === 'wifi'
       ? {
           steps: ['配对无线调试', '连接无线设备'],
@@ -412,22 +815,40 @@ export function DeviceConsole({
               : '在手机的开发者选项中打开「USB 调试」，再用数据线连接电脑。',
           action: '',
         }
-  ) : guideOf(device && (checking || needsSetup) ? { ...device, state: 'needs_setup', setup: checking ? 'checking' : nativeStep } : device);
-  const guide = pick && !device && !rebooting
+  ) : iosWireless && !device ? {
+    steps: ['配对无线设备', '开启开发者模式', '安装 XwX Phone'],
+    now: 0,
+    hint: !deviceHubAvailable
+      ? '无线配对需要 Xcode 27 自带的 Device Hub。当前 Mac 未检测到可用版本，可先用 USB 连接完成首次配对。'
+      : waitingDeviceHub
+        ? '正在等待无线配对完成。请在 Device Hub 中点「+」选择「配对附近的设备」，并在手机打开「设置 → 隐私与安全性 → 开发者模式」输入配对码。'
+        : '仅支持 iOS 27 及以上，需连接同一未隔离的 Wi-Fi（无需同一 Apple 账号）。',
+    action: '',
+  } : guideOf(
+    device && (checking || needsSetup) ? { ...device, state: 'needs_setup', setup: checking ? 'checking' : nativeStep } : device,
+    iosWireless || device?.connection === 'wifi',
+  );
+  const guide = pick && !device
     ? { ...baseGuide, now: 0, hint: '等待所选设备重新连接。请检查数据线或局域网，也可从左上角切换设备。', action: '' }
-    : rebooting
-    ? { ...baseGuide, now: 0, hint: '手机正在重启。开机后解锁手机，Deck 会自动继续。', action: '' }
-    : exclude && !device && (platform !== 'android' || androidMode === 'usb')
-      ? { ...baseGuide, hint: platform === 'android' ? '在手机的开发者选项中打开「USB 调试」，用数据线连接电脑，或改用无线调试。' : baseGuide.hint }
+    : exclude && !device && (platform === 'ios' || (platform === 'android' && androidMode === 'usb') || (platform === 'harmony' && harmonyMode === 'usb'))
+      ? {
+          ...baseGuide,
+          hint: platform === 'harmony'
+            ? '在手机的开发者选项中打开「USB 调试」，用数据线连接电脑，或改用无线调试。支持 HarmonyOS 5 / 6 / 7 及旧版 2 / 3 / 4。'
+            : platform === 'android'
+              ? '在手机的开发者选项中打开「USB 调试」，用数据线连接电脑，或改用无线调试。'
+              : baseGuide.hint,
+        }
       : baseGuide;
   const guideActions: Record<string, [string, string]> = {
     mountDiskImage: ['下载并挂载', '正在准备'],
     pairDevice: ['连接设备', '正在连接'],
     startHelper: ['重试启动', '正在启动'],
     retryCheck: ['重新检测', '正在检测'],
-    installHelper: nativeStep === 'update_helper' ? ['更新', '正在更新'] : ['安装', '正在安装'],
+    installHelper: helperNeedsUpdate ? ['更新', '正在更新'] : ['安装', '正在安装'],
+    retryHarmonyAuth: [device?.setup === 'harmony_usb_denied' ? '重试授权' : '重新发起授权', '正在发起授权'],
   };
-  const canSkipHelper = platform === 'ios' && !ready && guide.action === 'installHelper';
+  const canSkipHelper = devicePlatform === 'ios' && !workbenchReady && guide.action === 'installHelper';
   const helperSkipped = view === 'live' && canSkipHelper && skippedHelperId === deviceId;
   const [trustAttempt, retryTrust] = React.useReducer((value: number) => value + 1, 0);
   const [trustError, setTrustError] = React.useState('');
@@ -445,7 +866,7 @@ export function DeviceConsole({
         if (step === 'pending' || step === 'locked') {
           if (Date.now() >= deadline) throw Error('仍在等待手机确认。解锁后可点「重试连接」继续。');
           timer = setTimeout(() => void request(), 4000);
-        } else if (['developer_mode', 'install_helper', 'update_helper', 'start_helper', 'ready'].includes(String(step))) {
+        } else if (['developer_mode', 'no_disk_image', 'install_helper', 'update_helper', 'update_helper_required', 'start_helper', 'ready'].includes(String(step))) {
           if (step !== 'ready') setProbe({ id: deviceId, step: String(step) });
           refreshProbe();
         } else {
@@ -461,24 +882,33 @@ export function DeviceConsole({
   }, [api, deviceId, requestingTrust, trustAttempt]);
   const [clientTask, setClientTask] = React.useState<AgentTask | null>(null);
   const agent = clientTask?.device === deviceId && clientTask.agent !== 'XwX Deck' ? clientTask : undefined;
+  const [pageVisible, setPageVisible] = React.useState(
+    () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+  );
+  const [pausedReason, setPausedReason] = React.useState<'' | 'hidden' | 'idle'>('');
+  const paused = pausedReason !== '';
   React.useEffect(() => {
-    if (view !== 'live' || !active || !expanded || !deviceId) return;
+    if (typeof document === 'undefined') return;
+    const sync = () => setPageVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', sync);
+    return () => document.removeEventListener('visibilitychange', sync);
+  }, []);
+  React.useEffect(() => {
+    if (view !== 'live' || !active || !expanded || !deviceId || (!pageVisible && pausedReason === 'hidden')) return;
     let closed = false;
     let timer = 0;
     const refresh = async () => {
       try {
         const task = await api.deviceConsole('clientTask', { device: deviceId }) as AgentTask | null;
-        if (!closed) setClientTask(task);
+        if (!closed) setClientTask((prev) => (sameAgentTask(prev, task) ? prev : task));
       } finally {
         if (!closed) timer = window.setTimeout(() => void refresh().catch(() => {}), 1000);
       }
     };
     void refresh().catch(() => {});
     return () => { closed = true; window.clearTimeout(timer); setClientTask(null); };
-  }, [active, api, deviceId, expanded, platform, view]);
+  }, [active, api, deviceId, expanded, pageVisible, pausedReason, platform, view]);
   deviceRef.current = deviceId;
-  const devicesRef = React.useRef(devices);
-  devicesRef.current = devices;
 
   const log = React.useCallback((text: string, failed = false, kind: RowKind = 'action') => {
     setRows((prev) => [row(text, failed, kind), ...prev].slice(0, 200));
@@ -534,14 +964,96 @@ export function DeviceConsole({
     scheduleCueRemoval(id, status === 'failed' ? 680 : 320);
   }, [scheduleCueRemoval]);
 
-  // 设备工具推送准备进度。
+  // 设备工具推送准备进度与独立悬浮窗状态。
   React.useEffect(
     () =>
       api.onDeviceConsole?.((event) => {
         if (event.kind === 'setup') setSetupLine(String(event.line || ''));
+        if (event.kind === 'floatState') {
+          setFloatedDevice(event.open ? String(event.device || '') : '');
+        }
+        if (event.kind === 'floatAction' && String(event.device || '') === deviceRef.current) {
+          const action = event.action as Record<string, unknown> | undefined;
+          const receipt = event.receipt as ActionReceipt | undefined;
+          if (action) {
+            const label = describeUsbAction(action, receipt);
+            if (receipt && !receipt.ok) log(`${label}失败：${receipt.error || '操作失败'}`, true);
+            else log(label);
+          }
+        }
+        if (event.kind === 'floatShot' && String(event.device || '') === deviceRef.current) {
+          log('截图已保存');
+        }
       }),
-    [api],
+    [api, log],
   );
+
+  // 进入工作台时同步独立悬浮窗状态，避免重入后与悬浮窗争抢同一画面流。
+  React.useEffect(() => {
+    if (!expanded || !active || !isDesktop()) return;
+    let disposed = false;
+    void Promise.resolve(api.deviceConsole('floatState'))
+      .then((res) => {
+        const state = res as { open?: boolean; device?: string } | null;
+        if (!disposed) setFloatedDevice(state?.open && state.device ? state.device : '');
+      })
+      .catch(() => {});
+    return () => { disposed = true; };
+  }, [api, expanded, active]);
+
+  // 监测舞台视口尺寸，自适应计算手机「适应窗口」基准大小。
+  React.useEffect(() => {
+    if (!expanded || view !== 'live') return;
+    const el = stageViewportRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setStageViewport((prev) =>
+          Math.abs(prev.width - rect.width) > 1 || Math.abs(prev.height - rect.height) > 1
+            ? { width: rect.width, height: rect.height }
+            : prev,
+        );
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [expanded, view, logCollapsed]);
+
+  // Ctrl/Cmd + 0 快速恢复画面默认大小。
+  React.useEffect(() => {
+    if (!active || !expanded || view !== 'live') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === '0') {
+        event.preventDefault();
+        setStageScale(1);
+        saveStageScale(1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [active, expanded, view]);
+
+  // 读取 Android / 鸿蒙真机物理圆角参数（分辨率变化时自动刷新，兼容折叠屏展开与折叠）。
+  React.useEffect(() => {
+    if (!active || !expanded || view !== 'live' || (devicePlatform !== 'android' && devicePlatform !== 'harmony') || !deviceId) {
+      setDisplayMetrics(null);
+      return;
+    }
+    let disposed = false;
+    void Promise.resolve(api.deviceConsole('displayMetrics', { device: deviceId, platform: devicePlatform }))
+      .then((res) => {
+        if (!disposed) setDisplayMetrics((res as DeviceDisplayMetrics | null) ?? null);
+      })
+      .catch(() => {});
+    return () => { disposed = true; };
+  }, [api, active, expanded, view, devicePlatform, deviceId, frameSize.width, frameSize.height]);
 
   const start = React.useCallback(
     async (op: 'start' | 'restart' = 'start', target: Platform = 'ios') => {
@@ -551,13 +1063,25 @@ export function DeviceConsole({
       try {
         const result = (await api.deviceConsole(op,{ platform:target })) as {
           relay: string;
+          relays?: Partial<Record<Platform, string>>;
           devices: Device[];
           mcp?: { command: string };
+          deviceHubAvailable?: boolean;
         };
         if (request !== serviceRequest.current) return;
-        setActiveRelay({ platform: target, url: result.relay });
+        setRelays((prev) => {
+          const next: Partial<Record<Platform, string>> = { ...prev };
+          if (result.relays) {
+            for (const [key, value] of Object.entries(result.relays)) {
+              if (typeof value === 'string' && value) next[key as Platform] = value;
+            }
+          }
+          if (result.relay) next[target] = result.relay;
+          return next;
+        });
         setDevices(result.devices || []);
         setMcp(result.mcp || null);
+        if (target === 'ios' && typeof result.deviceHubAvailable === 'boolean') setDeviceHubAvailable(result.deviceHubAvailable);
       } catch (e) {
         if (request === serviceRequest.current) setServiceError(message(e));
       } finally {
@@ -570,14 +1094,43 @@ export function DeviceConsole({
     [api],
   );
 
-  // USB 设备列表定时刷新；打开设备菜单时立即刷新一次。
+  // 旧版 HarmonyOS 2 / 3 / 4 通过 ADB 接入：如果在鸿蒙引导页中发现此类设备上线但尚未拿到 Android 画面中转，自动补齐。
+  React.useEffect(() => {
+    if (expanded && active && view !== 'choose' && device?.state === 'online' && !relays[devicePlatform] && !starting && !serviceError) {
+      void start('start', devicePlatform);
+    }
+  }, [expanded, active, view, device?.state, devicePlatform, relays, starting, serviceError, start]);
+
+  // USB 设备列表定时刷新；窗口隐藏时暂停后台轮询，回到前台立即刷新一次。
   const refreshDevices = React.useCallback(async () => {
     const request = serviceRequest.current;
-    const list = (await api.deviceConsole('devices', { platform })) as Device[];
-    if (request === serviceRequest.current && Array.isArray(list)) setDevices(list);
-  }, [api, platform]);
+    const revision = ++deviceListRevision.current;
+    const list = (await api.deviceConsole(iosWireless ? 'usbDevices' : 'devices', { platform })) as Device[];
+    if (request === serviceRequest.current && revision === deviceListRevision.current && Array.isArray(list)) {
+      setDevices((prev) => {
+        const next = iosWireless ? [...list, ...prev.filter((d) => d.platform !== 'ios')] : list;
+        return sameDeviceList(prev, next) ? prev : next;
+      });
+    }
+  }, [api, platform, iosWireless]);
+  const checkDeviceHub = React.useCallback(async () => {
+    try {
+      const available = await api.deviceConsole('deviceHubAvailable');
+      if (typeof available === 'boolean') setDeviceHubAvailable(available);
+    } catch {
+      /* 忽略环境探测失败 */
+    }
+  }, [api]);
   React.useEffect(() => {
-    if (!expanded || !active || starting) return;
+    if (windowsHost || !expanded || !active || platform !== 'ios') return;
+    let stale = false;
+    void api.deviceConsole('deviceHubAvailable').then(available => {
+      if (!stale && typeof available === 'boolean') setDeviceHubAvailable(available);
+    }).catch(() => {});
+    return () => { stale = true; };
+  }, [api, windowsHost, expanded, active, platform]);
+  React.useEffect(() => {
+    if (!expanded || !active || (starting && !iosWireless) || !pageVisible) return;
     let closed = false;
     let timer = 0;
     async function refresh() {
@@ -589,23 +1142,66 @@ export function DeviceConsole({
     }
     void refresh().catch(() => {});
     return () => { closed = true; window.clearTimeout(timer); };
-  }, [refreshDevices, expanded, active, starting]);
+  }, [refreshDevices, expanded, active, starting, iosWireless, pageVisible]);
 
-  // 准备完成的设备直接进入画面；画面中设备掉线时回到引导。
+  // 导航与会话分别管理：准备完成的设备直接进入工作台，返回设备列表时保留正在使用的设备和画面通道；画面中设备掉线时回到引导。
   React.useEffect(() => {
-    if (!helperSkipped && skippedHelperId) setSkippedHelperId('');
-    if (view === 'guide' && ready) setView('live');
-    if (view === 'live' && !ready && !helperSkipped && !starting) setView('guide');
-  }, [view, ready, starting, helperSkipped, skippedHelperId]);
+    if (!helperSkipped && !inPlaceHelperOp && skippedHelperId) setSkippedHelperId('');
+    if (!device) return;
+    if (view === 'live' && platform === 'android' && device.state === 'offline') {
+      if (device.connection === 'wifi') {
+        setAndroidMode('wifi');
+        setWifiStep('connect');
+        if (device.endpoint) setConnectAddr(device.endpoint);
+      }
+      setConnectedDevice(undefined);
+      setView('guide');
+      return;
+    }
+    if (view === 'guide' && workbenchReady) {
+      setPick(device.id);
+      if (ready) {
+        setConnectedDevice(current => current?.id === device.id ? current : device);
+        setSkippedHelperId('');
+      }
+      setView('live');
+      return;
+    }
+    if (view === 'live' && ready) {
+      setConnectedDevice(current => current?.id === device.id ? current : device);
+    }
+    if (view === 'live' && !workbenchReady && !helperSkipped && !inPlaceHelperOp && !starting) {
+      setConnectedDevice(undefined);
+      setView('guide');
+    }
+  }, [view, workbenchReady, ready, device, platform, starting, helperSkipped, inPlaceHelperOp, skippedHelperId]);
 
-  // 进入画面时打开操作日志，离开时关闭。
+  // 画面连接彻底失败后检查 iOS 准备状态：若 XwX Phone 被删除或配对已失效，自动切回对应引导步骤。
   React.useEffect(() => {
-    if (view !== 'live' || !deviceId || !expanded) return;
-    const d = devicesRef.current.find((x) => x.id === deviceId);
+    if (view !== 'live' || !active || !expanded || platform !== 'ios' || helperSkipped || link !== 'failed' || !deviceId) return;
+    let stale = false;
+    void api.deviceConsole('iosSetup', { device: deviceId }).then((step) => {
+      if (stale || typeof step !== 'string') return;
+      if (['no_disk_image', 'install_helper', 'update_helper', 'update_helper_required', 'usb_trust', 'trust', 'trust_record', 'developer_mode', 'passcode'].includes(step)) {
+        setConnectedDevice(undefined);
+        setProbe({ id: deviceId, step });
+        setSetupError('');
+        setView('guide');
+      }
+    }).catch(() => {});
+    return () => { stale = true; };
+  }, [active, api, deviceId, expanded, helperSkipped, link, platform, view]);
+
+  const sessionDevice = expanded ? connectedDevice : undefined;
+  const sessionDeviceId = sessionDevice?.id || '';
+  // 日志与助手占用跟随设备会话。
+  React.useEffect(() => {
+    if (!sessionDevice) return;
+    const d = sessionDevice;
     setRows([row('设备已连接', false, 'system')]);
     let session: string | undefined;
     const connectRun = actionQueue.current.then(async () => {
-      const result = await api.deviceConsole('connect', { device: deviceId, name: d?.name, model: d?.model, os: d?.os, platform: d?.platform }) as { session?: string } | null;
+      const result = await api.deviceConsole('connect', { device: d.id, name: d.name, model: d.model, os: d.os, platform: d.platform }) as { session?: string } | null;
       session = result?.session;
     });
     actionQueue.current = connectRun.catch(() => {});
@@ -619,103 +1215,124 @@ export function DeviceConsole({
         if (session) await api.deviceConsole('disconnect', { session });
       }).catch((e) => log(message(e), true, 'system'));
     };
-  }, [api, view, deviceId, expanded, log]);
+  }, [api, sessionDevice, log]);
 
   // 画面：经 Deck 本机中转连接设备服务的网页镜像，使用 WebCodecs 解码。
-  // 与进入画面使用同一个就绪条件。设备列表和原生检测不一致时，画面不能停在读取中。
-  const streaming = active && expanded && view === 'live' && ready && !!relay && !!deviceId;
+  // 窗口隐藏 30 秒自动暂停并在回到窗口时无感续连；前台 15 分钟无操作自动休眠。录制、回放、悬浮窗与 AI 操作期间不中断。
+  const streamDeviceId = sessionDeviceId || deviceId;
+  const isFloated = !!streamDeviceId && floatedDevice === streamDeviceId;
+  const keepAlive = recording || replaying || !!agent || !!installing || isFloated;
+  const [activityTick, bumpActivity] = React.useReducer((value: number) => value + 1, 0);
+  const lastActivityRef = React.useRef(0);
+  const markActivity = React.useCallback(() => {
+    const now = Date.now();
+    if (now - lastActivityRef.current < 2000) return;
+    lastActivityRef.current = now;
+    bumpActivity();
+  }, []);
   const [streamEpoch, reconnectStream] = React.useReducer((value: number) => value + 1, 0);
+  const resumeStream = React.useCallback(() => {
+    setPausedReason('');
+    lastActivityRef.current = Date.now();
+    bumpActivity();
+    reconnectStream();
+  }, []);
+  React.useEffect(() => {
+    if (view !== 'live' || !active || !expanded || !deviceId) {
+      setPausedReason('');
+      return;
+    }
+    if (pageVisible) {
+      setPausedReason((prev) => (prev === 'hidden' ? '' : prev));
+      return;
+    }
+    if (keepAlive || pausedReason) return;
+    const timer = window.setTimeout(() => {
+      setPausedReason('hidden');
+      log('窗口已隐藏，暂停设备连接', false, 'system');
+    }, deviceTimeouts().hiddenMs);
+    return () => window.clearTimeout(timer);
+  }, [view, active, expanded, deviceId, pageVisible, keepAlive, pausedReason, log]);
+  React.useEffect(() => {
+    if (view !== 'live' || !active || !expanded || !deviceId || !pageVisible || keepAlive || pausedReason) return;
+    const timer = window.setTimeout(() => {
+      setPausedReason('idle');
+      log('长时间未操作，已暂停设备连接', false, 'system');
+    }, deviceTimeouts().idleMs);
+    return () => window.clearTimeout(timer);
+  }, [view, active, expanded, deviceId, pageVisible, keepAlive, pausedReason, activityTick, log]);
+  // 与进入画面使用同一个就绪条件；返回设备列表时继续保持已连接会话的画面通道，弹出独立悬浮窗时由悬浮窗独占画面流。
+  const streaming = active && expanded && !!relay && !paused && !isFloated && (
+    view === 'live'
+      ? ready && !!streamDeviceId
+      : !!sessionDevice && (sessionDevice.platform === 'ios' || device?.state === 'online')
+  );
   const [stalled, setStalled] = React.useState(false);
   React.useEffect(() => {
+    setHasFrame(false);
+    setFrameSize({ width: 0, height: 0 });
+  }, [deviceId, view]);
+  React.useEffect(() => {
     setStalled(false);
-    if (!active || !expanded || view !== 'live' || helperSkipped || link === 'live') return;
-    const timer = window.setTimeout(() => setStalled(true), 12000);
+    if (!active || !expanded || view !== 'live' || helperSkipped || helperBlockedInWorkbench || paused || isFloated || link === 'live') return;
+    const timer = window.setTimeout(() => {
+      setStalled(true);
+      log('未收到手机画面，请确认手机已解锁并保持网络畅通', true, 'system');
+    }, deviceTimeouts().stallMs);
     return () => window.clearTimeout(timer);
-  }, [active, expanded, view, helperSkipped, link, deviceId, streamEpoch]);
+  }, [active, expanded, view, helperSkipped, helperBlockedInWorkbench, paused, isFloated, link, deviceId, streamEpoch, log]);
+  const winLegacyIos =
+    devicePlatform === 'ios' &&
+    windowsHost &&
+    (isWindowsLegacyIos(device) ||
+      ['install_helper', 'update_helper', 'update_helper_required', 'start_helper'].includes(
+        nativeStep || device?.setup || '',
+      ));
+  const winCoreDirect = devicePlatform === 'ios' && windowsHost && !winLegacyIos;
+  const winVideo = winCoreDirect && iosVideoOnWindows(device);
   // ---------- 手动输入 ----------
   React.useEffect(() => {
-    if (!streaming) return;
-    const canvas = canvasRef.current;
-    const ctx = canvas?.getContext('2d');
-    if (!canvas || !ctx) return;
-    let closed = false;
-    let socket: WebSocket;
-    let timer = 0;
-    let useVideo = platform === 'ios' && document.documentElement.dataset.platform === 'win32' && typeof VideoDecoder !== 'undefined';
-    let decoder: VideoDecoder | undefined;
-    function paint(image: CanvasImageSource, width: number, height: number) {
-      if (closed) return;
-      if (canvas!.width !== width || canvas!.height !== height) {
-        canvas!.width = width; canvas!.height = height;
-        setAspect(width / height);
-      }
-      ctx!.drawImage(image, 0, 0);
-      setControl(true); setLink('live'); setLinkNote('');
-    }
-    let latest: Blob | null = null;
-    let drawing = false;
-    async function draw() {
-      if (drawing) return;
-      drawing = true;
-      try {
-        while (latest && !closed) {
-          const frame = latest; latest = null;
-          const image = await createImageBitmap(frame);
-          paint(image, image.width, image.height);
-          image.close();
-        }
-      } catch (error) {
-        if (!closed) {setLink('failed'); setControl(false); setLinkNote(message(error));}
-      } finally { drawing = false; }
-    }
-    function connect() {
-      let reported = false;
-      setControl(false); setLink('connecting'); setLinkNote('');
-      socket = new WebSocket(relay + '&device=' + encodeURIComponent(deviceId) + (useVideo ? '&codec=h264' : ''));
-      if (useVideo) {
-        socket.binaryType = 'arraybuffer';
-        decoder = new VideoDecoder({
-          output(frame) {
-            try { paint(frame, frame.displayWidth, frame.displayHeight); } finally { frame.close(); }
-          },
-          error() { useVideo = false; socket.close(); },
-        });
-      }
-      socket.onmessage = event => {
-        if (typeof event.data === 'string') {
-          // 设备工具已说明画面中断的原因。等待用户选择恢复方式，不再反复重启手机上的服务。
-          reported = true;
-          setLinkNote(event.data); setLink('failed');
-          log(`画面中断：${event.data}`, true);
-          return;
-        }
-        if (event.data instanceof ArrayBuffer && decoder) {
-          const data = new Uint8Array(event.data);
-          const key = data.length > 7 && (data[4] & 31) === 7;
-          try {
-            if (key) {
-              const profile = Array.from(data.subarray(5, 8), n => n.toString(16).padStart(2, '0')).join('');
-              decoder.configure({ codec: 'avc1.' + profile, optimizeForLatency: true });
-            }
-            if (decoder.state === 'configured') decoder.decode(new EncodedVideoChunk({
-              type: key ? 'key' : 'delta', timestamp: Math.round(performance.now() * 1000), data,
-            }));
-          } catch { useVideo = false; socket.close(); }
-          return;
-        }
-        latest = event.data as Blob; void draw();
-      };
-      socket.onclose = () => {
-        if (decoder && decoder.state !== 'closed') decoder.close();
-        decoder = undefined;
-        if (closed) return;
-        setControl(false); setLink('failed');
-        if (!reported) timer = window.setTimeout(connect, 1800);
-      };
-    }
-    connect();
-    return () => {closed = true; latest=null; clearTimeout(timer); socket.close(); setControl(false);};
-  }, [streaming, relay, deviceId, device?.connection, streamEpoch, log, platform]);
+    if (!streaming || !streamDeviceId) return;
+    return startDeviceVideoStream({
+      canvas: () => canvasRef.current,
+      relay,
+      deviceId: streamDeviceId,
+      preferVideo: winVideo,
+      maxRetries: 3,
+      onConnecting: (resume) => {
+        setControl(false);
+        setLink('connecting');
+        if (!resume) setLinkNote('');
+      },
+      onLive: () => {
+        setHasFrame(true);
+        setControl(true);
+        setLink('live');
+        setLinkNote('');
+      },
+      onFrameSize: (width, height) => {
+        setFrameSize({ width, height });
+      },
+      onServerReason: (reason, raw) => {
+        // 设备工具已说明画面中断的原因。等待用户选择恢复方式，不再反复重启手机上的服务。
+        setLinkNote(reason || raw);
+        setLink('failed');
+        log(reason ? `画面中断：${reason}` : '画面中断', true);
+      },
+      onDecodeError: (error) => {
+        setLink('failed');
+        setControl(false);
+        setLinkNote(message(error));
+      },
+      onDisconnected: () => {
+        setControl(false);
+        setLink('failed');
+      },
+      onCleanup: () => {
+        setControl(false);
+      },
+    });
+  }, [streaming, relay, streamDeviceId, device?.connection, streamEpoch, log, platform, winVideo]);
 
   const actionQueue = React.useRef(Promise.resolve());
   const usbAction = (action: Record<string, unknown>, step?: number, total = 0) => {
@@ -728,7 +1345,8 @@ export function DeviceConsole({
       if (target !== deviceRef.current) throw Error('已切换设备');
       let receipt: ActionReceipt;
       try {
-        receipt = await api.deviceConsole(platform === 'android' ? 'androidAction' : 'iosAction', { ...action, source, step, totalSteps: step ? total : undefined, device: target }) as ActionReceipt;
+        const actionOp = devicePlatform === 'harmony' ? 'harmonyAction' : devicePlatform === 'android' ? 'androidAction' : 'iosAction';
+        receipt = await api.deviceConsole(actionOp, { ...action, source, step, totalSteps: step ? total : undefined, device: target }) as ActionReceipt;
       } catch (error) {
         throw Error(`${prefix}${describeUsbAction(action)}失败：${message(error)}`);
       }
@@ -740,12 +1358,12 @@ export function DeviceConsole({
     actionQueue.current = run.catch(() => {});
     return run;
   };
-  // 交还期间由用户操作手机，画面保持可控。
-  const blocked = !control || (!!agent && agent.ask?.kind !== 'handoff') || replaying || helperSkipped;
+  // 交还期间由用户操作手机，画面保持可控；弹出独立悬浮窗时由悬浮窗独占交互。
+  const blocked = !control || paused || isFloated || (!!agent && agent.ask?.kind !== 'handoff') || replaying || helperSkipped || helperBlockedInWorkbench;
   React.useEffect(() => {
     if ((blocked || !!agent) && panel === 'input') setPanel('');
   }, [blocked, agent, panel]);
-  const coreGestures = platform === 'ios' && document.documentElement.dataset.platform === 'win32';
+  const coreGestures = devicePlatform === 'ios' && windowsHost;
   const finger = React.useRef<{ id: number; from: Point; last: Point; t: number; moved: boolean; holdMs: number; zoom: boolean } | null>(null);
   const secondFinger = React.useRef<{ id: number; last: Point; distance: number; center: Point } | null>(null);
   React.useEffect(() => {
@@ -754,18 +1372,9 @@ export function DeviceConsole({
     window.clearTimeout(holdTimerRef.current);
     setActiveTouch(null);
   }, [deviceId, blocked, view]);
-  const at = (e: React.PointerEvent<HTMLCanvasElement>): Point => {
-    const r = e.currentTarget.getBoundingClientRect();
-    return {
-      x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
-      y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)),
-    };
-  };
+  const at = pointerToDevicePoint;
   const fail = (e: unknown) => { log(message(e), true); showToast(message(e), 'error'); };
-  const fingerDistance = (a: Point, b: Point, canvas: HTMLCanvasElement) => {
-    const bounds = canvas.getBoundingClientRect();
-    return Math.hypot((a.x - b.x) * bounds.width, (a.y - b.y) * bounds.height);
-  };
+  const fingerDistance = deviceFingerDistance;
   const lift = (p?: Point) => {
     const f = finger.current;
     finger.current = null;
@@ -858,7 +1467,7 @@ export function DeviceConsole({
     if (!value || sending || blocked) return;
     setSending(true);
     try {
-      await usbAction({ op: 'input', text: gm ? value + '\n' : value, submit: gm });
+      await usbAction({ op: 'input', text: value });
       inputHistoryRef.current = [value, ...inputHistoryRef.current.filter((item) => item !== value)].slice(0, 30);
       historyIndexRef.current = -1;
       historyDraftRef.current = '';
@@ -1064,23 +1673,42 @@ export function DeviceConsole({
         const folder = await api.chooseDirectory();
         if (!folder || deviceRef.current !== deviceId) return;
         await api.deviceConsole(op, { device: deviceId, folder });
+      } else if (op === 'retryHarmonyAuth') {
+        const res = (await api.deviceConsole('retryHarmonyAuth', { device: deviceId })) as { devices?: Device[] } | null;
+        if (deviceRef.current === deviceId && Array.isArray(res?.devices)) {
+          setDevices(res.devices);
+        }
+        return;
       } else {
-        await api.deviceConsole(op, { device: deviceId });
+        await api.deviceConsole(
+          op,
+          op === 'installHelper' && device?.name
+            ? { device: deviceId, name: device.name }
+            : { device: deviceId },
+        );
       }
       if (deviceRef.current === deviceId) {
         refreshProbe();
-        if (op === 'startHelper' || op === 'installHelper') setProbe({ id: deviceId, step: 'ready' });
+        if (op === 'startHelper' || op === 'installHelper') {
+          setProbe({ id: deviceId, step: 'ready' });
+          setSkippedHelperId('');
+          setDismissedUpdateId('');
+        }
       }
     } catch (e) {
-      if (deviceRef.current === deviceId) setSetupError(message(e));
+      if (deviceRef.current === deviceId) {
+        const err = message(e);
+        setSetupError(err);
+        if (view === 'live') log(err, true, 'system');
+      }
     } finally {
       setInstalling('');
     }
   };
-  // Start an installed helper once on entry. If iOS refuses, let the user retry after acting on the phone.
+  // 已配对设备进入工作台后自动尝试启动助手一次；若手机拒绝启动，留在工作台内提示重试。
   const attemptedStart = React.useRef('');
   React.useEffect(() => {
-    if (!shouldProbe || view !== 'guide' || nativeStep !== 'start_helper') {
+    if (!shouldProbe || view !== 'live' || nativeStep !== 'start_helper') {
       attemptedStart.current = '';
       return;
     }
@@ -1089,9 +1717,29 @@ export function DeviceConsole({
       void install('startHelper');
     }
   }, [deviceId, nativeStep, installing, setupError, view, shouldProbe]);
-  React.useEffect(() => { setSetupError(''); }, [deviceId]);
+  // 与 XwX Deck「自动更新」开关同步：开启时发现新版助手自动在工作台原位更新一次；失败不循环重试。
+  const attemptedAutoUpdate = React.useRef('');
+  const [wasAutoUpdating, setWasAutoUpdating] = React.useState(false);
+  React.useEffect(() => {
+    if (!shouldProbe || view !== 'live' || !helperNeedsUpdate || !automaticUpdates) {
+      attemptedAutoUpdate.current = '';
+      setWasAutoUpdating(false);
+      return;
+    }
+    if (!setupError && !installing && attemptedAutoUpdate.current !== deviceId && autoUpdateSettledId !== deviceId) {
+      attemptedAutoUpdate.current = deviceId;
+      setWasAutoUpdating(true);
+      void install('installHelper').then(() => {
+        if (deviceRef.current === deviceId) {
+          setAutoUpdateSettledId(deviceId);
+          setWasAutoUpdating(false);
+        }
+      });
+    }
+  }, [deviceId, helperNeedsUpdate, automaticUpdates, installing, setupError, view, shouldProbe, autoUpdateSettledId]);
+  React.useEffect(() => { setSetupError(''); setAutoUpdateSettledId(''); setWasAutoUpdating(false); }, [deviceId]);
 
-  const recoveryNote = (setupError || (installing && platform !== 'ios' && installing !== 'pairAndroid' && installing !== 'connectAndroid' && !installing.startsWith('qrAndroid'))) && (
+  const recoveryNote = (setupError || (installing && (setupLine || (devicePlatform !== 'ios' && installing !== 'pairAndroid' && installing !== 'connectAndroid' && installing !== 'connectHarmony' && !installing.startsWith('qrAndroid'))))) && (
     <p className="tp-step-detail" role={setupError ? 'alert' : 'status'}>
       {setupError || setupLine || '正在配置设备…'}
     </p>
@@ -1153,7 +1801,7 @@ export function DeviceConsole({
         mcp?: { command: string };
       };
       if (qrPairing.current !== pairing) return;
-      setActiveRelay({ platform: 'android', url: res.relay });
+      setRelays((prev) => ({ ...prev, android: res.relay }));
       if (res.mcp) setMcp(res.mcp);
       setDevices(res.devices || []);
       setExclude(null);
@@ -1194,7 +1842,34 @@ export function DeviceConsole({
         relay: string;
         mcp?: { command: string };
       };
-      setActiveRelay({ platform: 'android', url: res.relay });
+      setRelays((prev) => ({ ...prev, android: res.relay }));
+      if (res.mcp) setMcp(res.mcp);
+      setDevices(res.devices || []);
+      setExclude(null);
+      setPick(res.id);
+    } catch (e) {
+      setSetupError(message(e));
+    } finally {
+      setInstalling('');
+      setSetupLine('');
+    }
+  };
+
+  const submitHarmonyConnect = async () => {
+    const address = harmonyConnectAddr.trim();
+    if (!address || installing) return;
+    setInstalling('connectHarmony');
+    setSetupError('');
+    setSetupLine('');
+    try {
+      const res = (await api.deviceConsole('connectHarmony', { address })) as {
+        id: string;
+        devices: Device[];
+        relay: string;
+        relays?: Partial<Record<Platform, string>>;
+        mcp?: { command: string };
+      };
+      setRelays((prev) => ({ ...prev, ...(res.relays || {}), harmony: res.relay }));
       if (res.mcp) setMcp(res.mcp);
       setDevices(res.devices || []);
       setExclude(null);
@@ -1215,29 +1890,25 @@ export function DeviceConsole({
     }
   }, [exclude, fresh]);
 
-  // 重启手机后等它重新出现并能读到状态，再回到正常流程。
-  const rebootStarted = React.useRef(0);
-  React.useEffect(() => {
-    if (!rebooting) return;
-    if (!rebootStarted.current) rebootStarted.current = Date.now();
-    const elapsed = Date.now() - rebootStarted.current;
-    const back = probe?.id === rebooting && probe.step && probe.step !== 'unknown' && elapsed > 20000;
-    if (back || elapsed > 240000) {
-      rebootStarted.current = 0;
-      setRebooting('');
-      if (!back) setSetupError('手机重启后没有重新连接。请解锁手机并检查数据线，再从设备菜单选择这台手机。');
-    }
-  }, [rebooting, probe, devices]);
-
+  const deviceRootRef = React.useRef<HTMLDivElement>(null);
+  const viewTransitionRef = React.useRef<{
+    direction: 'forward' | 'back';
+    deviceId?: string;
+    titleRect: RectSnapshot | null;
+  } | null>(null);
+  const prevDisplayedViewRef = React.useRef<string>('choose');
   const goBack = () => {
     setPanel('');
+    setWaitingDeviceHub(false);
     if (view !== 'choose') {
+      const heading = deviceRootRef.current?.querySelector<HTMLElement>('.tp-switch span, .tp-head-title');
+      viewTransitionRef.current = { direction: 'back', deviceId: device?.id || pick || undefined, titleRect: captureRect(heading) };
       setExclude(null);
       setSetupError('');
-      setNotice('');
       setView('choose');
       return;
     }
+    setConnectedDevice(undefined);
     setExpanded(false);
   };
   const open = () => {
@@ -1247,23 +1918,49 @@ export function DeviceConsole({
     setSetupError('');
   };
   const ensureService = (p: Platform) => {
-    if (!relay || p !== platform) void start('start', p);
+    if (!relays[p]) void start('start', p);
   };
   const choosePlatform = (p: Platform) => {
+    viewTransitionRef.current = { direction: 'forward', titleRect: null };
     ensureService(p);
+    setConnectedDevice(undefined);
+    setWaitingDeviceHub(false);
     setPlatform(p);
+    if (p === 'ios') setIosMode('usb');
     if (p === 'android') setAndroidMode('usb');
+    if (p === 'harmony') setHarmonyMode('usb');
     setPick('');
     setExclude(null);
     setSetupError('');
     setView('guide');
   };
   const selectDevice = (d: Device) => {
-    const p: Platform = d.platform === 'android' ? 'android' : 'ios';
+    const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(d.id) : d.id;
+    const rowTitle = deviceRootRef.current?.querySelector<HTMLElement>(`[data-device-id="${safeId}"] .tp-known-name`);
+    viewTransitionRef.current = { direction: 'forward', deviceId: d.id, titleRect: captureRect(rowTitle) };
+    const p: Platform = d.platform === 'harmony' ? 'harmony' : d.platform === 'android' ? 'android' : 'ios';
     ensureService(p);
     setPanel('');
+    if (d.state === 'expired') {
+      setPlatform(p);
+      setPick('');
+      setExclude(devices.filter((item) => item.platform === p && item.id !== d.id).map((item) => item.id));
+      if (p === 'android') {
+        setAndroidMode('wifi');
+        setWifiStep('pair');
+        setConnectAddr('');
+      } else if (p === 'harmony') {
+        setHarmonyMode('wifi');
+        setHarmonyConnectAddr('');
+      }
+      setSetupError('');
+      setView('guide');
+      return;
+    }
     setExclude(null);
+    setWaitingDeviceHub(false);
     setPlatform(p);
+    if (p === 'ios') setIosMode(d.connection === 'wifi' ? 'wifi' : 'usb');
     if (p === 'android') {
       if (d.endpoint) setConnectAddr(d.endpoint);
       if (d.state !== 'online' && d.connection === 'wifi') {
@@ -1272,66 +1969,158 @@ export function DeviceConsole({
       } else {
         setAndroidMode('usb');
       }
+    } else if (p === 'harmony') {
+      if (d.endpoint) setHarmonyConnectAddr(d.endpoint);
+      if (d.state !== 'online' && d.connection === 'wifi') {
+        setHarmonyMode('wifi');
+      } else {
+        setHarmonyMode('usb');
+      }
     }
     setPick(d.id);
     setSetupError('');
-    setNotice('');
-    if (d.id !== deviceId || view === 'choose') setView('guide');
+    if (d.id === connectedDevice?.id && d.state !== 'offline' && link !== 'failed') {
+      setView('live');
+    } else if (d.id !== deviceId || view === 'choose' || d.state !== 'online') {
+      if (d.id !== connectedDevice?.id || d.state === 'offline' || link === 'failed') setConnectedDevice(undefined);
+      setProbe(null);
+      setView('guide');
+    }
   };
   const pairNew = (p: Platform) => {
     ensureService(p);
+    setConnectedDevice(undefined);
+    setWaitingDeviceHub(false);
     setPanel('');
     setPlatform(p);
+    if (p === 'ios') setIosMode('usb');
     if (p === 'android') {
       setAndroidMode('usb');
       setWifiStep('pair');
+    } else if (p === 'harmony') {
+      setHarmonyMode('usb');
     }
     setPick('');
-    setExclude(devices.filter((d) => d.platform === p).map((d) => d.id));
+    setExclude(
+      devices
+        .filter(
+          (d) =>
+            (p === 'harmony' ? d.platform === 'harmony' || d.osFamily === 'harmony' : d.platform === p) &&
+            d.state === 'online',
+        )
+        .map((d) => d.id),
+    );
     setSetupError('');
     setView('guide');
   };
   const restartPicture = async () => {
     if (!deviceId || installing) return;
-    if (platform === 'android') {
+    if (devicePlatform !== 'ios' || winCoreDirect) {
+      setStalled(false);
+      setLink('connecting');
+      setLinkNote('');
       reconnectStream();
       return;
     }
     setInstalling('restartHelper');
-    setNotice('');
     try {
       await api.deviceConsole('restartHelper', { device: deviceId });
       log('已重启 XwX Phone');
+      setStalled(false);
+      setLink('connecting');
+      setLinkNote('');
       reconnectStream();
     } catch (e) {
-      setNotice(message(e));
+      try {
+        const step = await api.deviceConsole('iosSetup', { device: deviceId });
+        if (typeof step === 'string' && ['install_helper', 'update_helper', 'update_helper_required', 'usb_trust', 'trust', 'trust_record', 'developer_mode', 'passcode'].includes(step)) {
+          setConnectedDevice(undefined);
+          setProbe({ id: deviceId, step });
+          setSetupError('');
+          setView('guide');
+          return;
+        }
+      } catch {
+        /* 无法读取设备状态时保留原始报错 */
+      }
       log(message(e), true);
     } finally {
       setInstalling('');
     }
   };
-  const rebootPhone = async () => {
-    if (!deviceId || installing) return;
-    setInstalling('rebootDevice');
-    setNotice('');
-    try {
-      await api.deviceConsole('rebootDevice', { device: deviceId });
-      rebootStarted.current = 0;
-      setPick(deviceId);
-      setRebooting(deviceId);
+
+  const disconnect = () => {
+    setConnectedDevice(undefined);
+    setPanel('');
+    setView('choose');
+  };
+  const switchIosMode = (next: 'usb' | 'wifi') => {
+    setSetupError('');
+    setIosMode(next);
+    if (next === 'wifi') {
+      setPick('');
       setProbe(null);
-      setView('guide');
-    } catch (e) {
-      setNotice(message(e));
-    } finally {
-      setInstalling('');
+      setExclude(candidates.filter(d => d.connection === 'wifi' && d.state !== 'offline').map(d => d.id));
+      setWaitingDeviceHub(false);
+      void checkDeviceHub();
+    } else {
+      setWaitingDeviceHub(false);
+      setExclude(null);
     }
   };
+  const openApplePairing = async () => {
+    setSetupError('');
+    setWaitingDeviceHub(true);
+    try {
+      await api.deviceConsole('openDeviceHub');
+    } catch (error) {
+      setWaitingDeviceHub(false);
+      setSetupError(message(error));
+    }
+  };
+  const [nowSec, setNowSec] = React.useState(() => Math.floor(Date.now() / 1000));
+  const hasExpiringWireless = devices.some((d) => d.connection === 'wifi' && typeof d.wirelessExpiresAt === 'number' && d.wirelessExpiresAt > 0);
+  React.useEffect(() => {
+    if (!expanded || view !== 'choose' || !hasExpiringWireless) return;
+    setNowSec(Math.floor(Date.now() / 1000));
+    const timer = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 60_000);
+    return () => window.clearInterval(timer);
+  }, [expanded, view, hasExpiringWireless]);
 
   // ---------- 渲染 ----------
+  const displayedView = view === 'choose' || view === 'guide' || !device ? view : 'live';
+  React.useLayoutEffect(() => {
+    if (!expanded) {
+      prevDisplayedViewRef.current = 'choose';
+      viewTransitionRef.current = null;
+      return;
+    }
+    const prev = prevDisplayedViewRef.current;
+    prevDisplayedViewRef.current = displayedView;
+    const root = deviceRootRef.current;
+    if (!root || prev === displayedView) return;
+    const pending = viewTransitionRef.current;
+    viewTransitionRef.current = null;
+    if (displayedView === 'choose') {
+      if (pending?.deviceId) {
+        const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(pending.deviceId) : pending.deviceId;
+        const rowItem = root.querySelector<HTMLElement>(`[data-device-id="${safeId}"]`);
+        const nameEl = rowItem?.querySelector<HTMLElement>('.tp-known-name');
+        animateFlipRect(nameEl, pending.titleRect, { duration: 200, scale: 'uniform' });
+        rowItem?.querySelector<HTMLButtonElement>('.tp-known-row')?.focus({ preventScroll: true });
+      }
+      animateSurfaceEnter(root.querySelector<HTMLElement>('.tp-choose'), { x: -8, duration: 160 });
+    } else {
+      const heading = root.querySelector<HTMLElement>('.tp-switch span, .tp-head-title');
+      if (pending?.titleRect) animateFlipRect(heading, pending.titleRect, { duration: 220, scale: 'uniform' });
+      const body = root.querySelector<HTMLElement>(displayedView === 'live' ? '.tp-device' : '.tp-guide');
+      animateSurfaceEnter(body, { x: 10, delay: pending?.titleRect ? 45 : 0, duration: 180 });
+    }
+  }, [expanded, displayedView]);
+
   if (!expanded)
     return (
-      <button type="button" className="tp-card" onClick={open}>
+      <button type="button" className="tp-card" data-tool="device" onClick={open}>
         <span className="tp-art" aria-hidden="true">
           <i className="monitor" />
           <i className="handheld" />
@@ -1348,25 +2137,54 @@ export function DeviceConsole({
       <ChevronLeft />
     </button>
   );
+  const missingAppleDriver = windowsHost && platform === 'ios' && /Apple 的驱动|Apple 设备|iTunes/.test(serviceError);
+  const windowsLowIos = windowsHost && platform === 'ios' && !serviceError && (nativeStep === 'update' || device?.setup === 'update');
+  const openAppleDriver = async (kind: 'apple-devices' | 'itunes') => {
+    try {
+      await api.deviceConsole('openAppleDriver', { kind });
+    } catch (e) {
+      showToast(message(e), 'error');
+    }
+  };
   const serviceErrorNote = serviceError && (
-    <div className="tp-service" data-error="true" role="alert">
-      <span>{serviceError}</span>
-      <button type="button" className="tp-mini" onClick={() => void start(relay ? 'restart' : 'start', platform)}>
-        <RotateCw />
-        重试
-      </button>
-    </div>
+    <InlineErrorNotice
+      className="tp-service"
+      message={serviceError}
+      source={`device-console:${platform}`}
+      errorCode="device_service_error"
+      actionLabel="重试"
+      onAction={() => void start(relay ? 'restart' : 'start', platform)}
+    />
   );
 
   // 左上角设备名：在引导页或画面页中可随时切换设备或配对新设备。
   const known = devices
-    .filter((d) => d.platform === 'ios' || d.platform === 'android')
+    .filter((d) => d.platform === 'ios' || d.platform === 'android' || d.platform === 'harmony')
     .sort((a, b) => {
-      const rank = (s: string) => (s === 'online' ? 0 : s === 'offline' || s === 'disconnected' ? 2 : 1);
+      const rank = (s: string) => (s === 'online' ? 0 : s === 'expired' ? 3 : s === 'offline' || s === 'disconnected' ? 2 : 1);
       return rank(a.state) - rank(b.state);
     });
   const hasDevices = known.length > 0;
-  const title = view === 'choose' ? '真机调试' : exclude ? '配对新设备' : device ? device.name || device.model : platform === 'ios' ? '连接 Apple 设备' : '连接 Android 设备';
+  const title = view === 'choose'
+    ? '真机调试'
+    : exclude
+      ? '配对新设备'
+      : device
+        ? displayNameOf(device)
+        : platform === 'ios'
+          ? '连接 Apple 设备'
+          : platform === 'harmony'
+            ? '连接鸿蒙设备'
+            : '连接 Android 设备';
+  const renameModal = (
+    <RenameDeviceDialog
+      open={renameTarget !== null}
+      device={renameTarget}
+      customName={renameTarget ? customNames[renameTarget.id] || '' : ''}
+      onClose={() => setRenameTarget(null)}
+      onSave={(nextName) => { if (renameTarget) updateDeviceName(renameTarget, nextName); }}
+    />
+  );
   const switcher = (
     <Menu.Root onOpenChange={(open) => open && relay && void refreshDevices().catch(() => {})}>
       <Menu.Trigger type="button" className="tp-switch" aria-label="切换设备">
@@ -1383,7 +2201,7 @@ export function DeviceConsole({
                   <Menu.Item key={d.id} className="tp-switch-item" onClick={() => selectDevice(d)}>
                     {d.platform === 'ios' ? <TabletSmartphone /> : <Smartphone />}
                     <span className="tp-switch-text">
-                      <b>{d.name || d.model}</b>
+                      <b>{displayNameOf(d)}</b>
                       <small>{deviceStatus(d)}</small>
                     </span>
                     {d.id === deviceId && view !== 'choose' && !exclude && <Check className="tp-switch-check" />}
@@ -1399,6 +2217,10 @@ export function DeviceConsole({
               <Plus />
               <span className="tp-switch-text"><b>连接新的 Android 设备</b></span>
             </Menu.Item>
+            <Menu.Item className="tp-switch-item" onClick={() => pairNew('harmony')}>
+              <Plus />
+              <span className="tp-switch-text"><b>连接新的鸿蒙设备</b></span>
+            </Menu.Item>
           </Menu.Popup>
         </Menu.Positioner>
       </Menu.Portal>
@@ -1407,7 +2229,11 @@ export function DeviceConsole({
 
   if (view === 'choose' || view === 'guide' || !device) {
     const hasPairedFor = (p: Platform) =>
-      known.some((d) => d.platform === p && (d.state === 'online' || d.state === 'offline'));
+      known.some(
+        (d) =>
+          (p === 'harmony' ? d.platform === 'harmony' || d.osFamily === 'harmony' : d.platform === p) &&
+          (d.state === 'online' || d.state === 'offline'),
+      );
     const options = (
       <div className="tp-options">
         <button
@@ -1431,6 +2257,16 @@ export function DeviceConsole({
             <AndroidGlyph />
           </span>
           <b>Android</b>
+        </button>
+        <button
+          type="button"
+          className="tp-option"
+          onClick={() => (hasPairedFor('harmony') ? pairNew('harmony') : choosePlatform('harmony'))}
+        >
+          <span className="tp-option-icon" aria-hidden="true">
+            <HarmonyGlyph />
+          </span>
+          <b>鸿蒙</b>
         </button>
       </div>
     );
@@ -1457,13 +2293,20 @@ export function DeviceConsole({
                 <span className="tp-add-item-ic"><AndroidGlyph /></span>
                 <span>Android</span>
               </Menu.Item>
+              <Menu.Item
+                className="conversation-header-menu-item tp-add-item"
+                onClick={() => (hasPairedFor('harmony') ? pairNew('harmony') : choosePlatform('harmony'))}
+              >
+                <span className="tp-add-item-ic"><HarmonyGlyph /></span>
+                <span>鸿蒙</span>
+              </Menu.Item>
             </Menu.Popup>
           </Menu.Positioner>
         </Menu.Portal>
       </Menu.Root>
     );
     return (
-      <div className="tp-root" data-view={view}>
+      <div ref={deviceRootRef} className="tp-root" data-view={view}>
         <header className="tp-head">
           {back}
           {view === 'choose' ? <h1 className="tp-head-title">真机调试</h1> : switcher}
@@ -1473,55 +2316,88 @@ export function DeviceConsole({
           <div className="tp-choose" data-has-devices={hasDevices ? 'true' : undefined}>
             {hasDevices ? (
               <section className="tp-known" aria-label="已发现的设备">
-                <div className="tp-known-list">
-                  {known.map((d) => {
-                    const sub = deviceSubtitle(d);
-                    const status = deviceStatus(d);
-                    const online = d.state === 'online';
-                    return (
-                      <div key={d.id} className="tp-known-item" data-online={online ? 'true' : undefined}>
-                        <button type="button" className="tp-known-row" onClick={() => selectDevice(d)}>
-                          <span className="tp-known-icon" aria-hidden="true">
-                            {d.platform === 'ios' ? <TabletSmartphone /> : <Smartphone />}
-                          </span>
-                          <span className="tp-known-main">
-                            <b className="tp-known-name">{d.name || d.model}</b>
-                            {(sub.os || sub.detail) && (
-                              <span className="tp-known-meta">
-                                {sub.os && <span>{sub.os}</span>}
-                                {sub.detail && (
-                                  <span className={sub.mono ? 'tp-known-endpoint' : undefined}>{sub.detail}</span>
-                                )}
-                              </span>
-                            )}
-                          </span>
-                          {online && (
-                            <span className="tp-known-signal" title={status} aria-label={status}>
-                              <SignalGlyph connection={d.connection} />
+                <Tooltip.Provider delay={150}>
+                  <div className="tp-known-list">
+                    {known.map((d) => {
+                      const shownName = displayNameOf(d);
+                      const sub = deviceSubtitle(d, customNames[d.id]);
+                      const status = deviceStatus(d);
+                      const expiry = wirelessExpiryOf(d, nowSec);
+                      const expired = expiry?.kind === 'expired';
+                      const online = d.state === 'online' && !expired;
+                      return (
+                        <div
+                          key={d.id}
+                          className="tp-known-item"
+                          data-device-id={d.id}
+                          data-online={online ? 'true' : undefined}
+                          data-expired={expired ? 'true' : undefined}
+                        >
+                          <button type="button" className="tp-known-row" onClick={() => selectDevice(d)}>
+                            <span className="tp-known-icon" aria-hidden="true">
+                              {d.platform === 'ios' ? <TabletSmartphone /> : <Smartphone />}
                             </span>
-                          )}
-                        </button>
-                        {canRemove(d) && (
-                          <Menu.Root>
-                            <Menu.Trigger type="button" className="tp-known-more" aria-label={`${d.name || d.model} 的更多操作`}
-                              disabled={!!removing || !!installing}>
-                              {removing === d.id ? <LoaderCircle className="tp-spin" /> : <Ellipsis />}
-                            </Menu.Trigger>
-                            <Menu.Portal>
-                              <Menu.Positioner className="conversation-header-menu-positioner" align="end" sideOffset={4}>
-                                <Menu.Popup className="conversation-header-menu provider-menu">
-                                  <Menu.Item className="conversation-header-menu-item tp-remove-item" onClick={() => void removeDevice(d)}>
-                                    <Trash2 size={15} aria-hidden="true" />移除设备
-                                  </Menu.Item>
-                                </Menu.Popup>
-                              </Menu.Positioner>
-                            </Menu.Portal>
-                          </Menu.Root>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                            <span className="tp-known-main">
+                              <b className="tp-known-name">{shownName}</b>
+                              {(sub.os || sub.detail) && (
+                                <span className="tp-known-meta">
+                                  {sub.os && <span>{sub.os}</span>}
+                                  {sub.detail && (
+                                    <span className={sub.mono ? 'tp-known-endpoint' : undefined}>{sub.detail}</span>
+                                  )}
+                                </span>
+                              )}
+                            </span>
+                          </button>
+                          <div className="tp-known-end">
+                            {expiry ? (
+                              <HoverTip content={expiry.help} side="top" align="end" sideOffset={8} delay={150}>
+                                <span
+                                  className="tp-known-signal"
+                                  data-expiry={expiry.kind}
+                                  data-offline={!online && expiry.kind !== 'expired' ? 'true' : undefined}
+                                  tabIndex={0}
+                                  aria-label={expiry.kind === 'expired' ? '无线配对已过期' : expiry.kind === 'warning' ? '无线配对即将过期' : status}
+                                >
+                                  <WirelessSignalIcon expiry={expiry} />
+                                </span>
+                              </HoverTip>
+                            ) : online ? (
+                              <span className="tp-known-signal" title={status} aria-label={status}>
+                                <SignalGlyph connection={d.connection} />
+                              </span>
+                            ) : null}
+                            <Menu.Root>
+                              <Menu.Trigger type="button" className="tp-known-more" aria-label={`${shownName} 的更多操作`}
+                                disabled={removing === d.id}>
+                                {removing === d.id ? <LoaderCircle className="tp-spin" /> : <Ellipsis />}
+                              </Menu.Trigger>
+                              <Menu.Portal>
+                                <Menu.Positioner className="conversation-header-menu-positioner" align="end" sideOffset={4}>
+                                  <Menu.Popup className="conversation-header-menu provider-menu">
+                                    <Menu.Item className="conversation-header-menu-item tp-rename-item" onClick={() => setRenameTarget(d)}>
+                                      重命名设备
+                                    </Menu.Item>
+                                    {d.id === sessionDeviceId && (
+                                      <Menu.Item className="conversation-header-menu-item" data-danger="true" onClick={disconnect}>
+                                        断开连接
+                                      </Menu.Item>
+                                    )}
+                                    {canRemove(d) && (
+                                      <Menu.Item className="conversation-header-menu-item tp-remove-item" data-danger="true" onClick={() => void removeDevice(d)}>
+                                        移除设备
+                                      </Menu.Item>
+                                    )}
+                                  </Menu.Popup>
+                                </Menu.Positioner>
+                              </Menu.Portal>
+                            </Menu.Root>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </Tooltip.Provider>
               </section>
             ) : (
               <div className="tp-empty">
@@ -1531,7 +2407,41 @@ export function DeviceConsole({
             {serviceErrorNote}
           </div>
         ) : (
-          <section className="tp-guide" aria-label={platform === 'ios' ? '连接 Apple 设备' : '连接 Android 设备'}>
+          <section className="tp-guide" aria-label={platform === 'ios' ? '连接 Apple 设备' : platform === 'harmony' ? '连接鸿蒙设备' : '连接 Android 设备'}>
+            {platform === 'ios' && !windowsHost && !serviceError && (!device || guide.now <= 1) && (
+              <div className="tp-guide-mode">
+                <SegmentedControl
+                  label="Apple 设备连接方式"
+                  value={iosMode}
+                  disabled={!!installing}
+                  options={[
+                    { value: 'usb', label: 'USB 连接' },
+                    { value: 'wifi', label: '无线配对' },
+                  ]}
+                  onValueChange={switchIosMode}
+                />
+              </div>
+            )}
+            {platform === 'harmony' && !serviceError && (
+              <div className="tp-guide-mode">
+                <SegmentedControl
+                  label="鸿蒙连接方式"
+                  value={harmonyMode}
+                  disabled={!!installing}
+                  options={[
+                    { value: 'usb', label: 'USB 连接' },
+                    { value: 'wifi', label: '无线调试' },
+                  ]}
+                  onValueChange={(next) => {
+                    setSetupError('');
+                    setHarmonyMode(next);
+                    if (next === 'wifi' && device?.endpoint && !harmonyConnectAddr) {
+                      setHarmonyConnectAddr(device.endpoint);
+                    }
+                  }}
+                />
+              </div>
+            )}
             {platform === 'android' && !serviceError && (
               <div className="tp-guide-mode">
                 <SegmentedControl
@@ -1564,14 +2474,30 @@ export function DeviceConsole({
                   !trustError &&
                   (starting ||
                     checking ||
+                    (iosWireless && !device && waitingDeviceHub) ||
+                    installing === 'mountDiskImage' ||
+                    installing === 'mountLocalDiskImage' ||
+                    installing === 'installHelper' ||
+                    installing === 'startHelper' ||
                     installing === 'pairAndroid' ||
                     installing === 'connectAndroid' ||
+                    installing === 'connectHarmony' ||
+                    installing === 'retryHarmonyAuth' ||
                     installing === 'qrAndroidStart' ||
                     installing === 'qrAndroidWait' ||
                     (!installing &&
                       (guide.action === 'requestUsbTrust' ||
-                        ['preparing', 'no_disk_image', 'disk_image'].includes(nativeStep))));
-                const hintText = starting && !serviceError && !device && (platform !== 'android' || androidMode === 'usb') ? setupLine || '正在准备设备连接…' : guide.hint;
+                        device?.setup === 'harmony_usb_trust' ||
+                        ['preparing', 'disk_image'].includes(nativeStep) ||
+                        (!windowsHost && nativeStep === 'no_disk_image'))));
+                const hintText =
+                  starting &&
+                  !serviceError &&
+                  !device &&
+                  !iosWireless &&
+                  (platform === 'ios' || (platform === 'android' && androidMode === 'usb') || (platform === 'harmony' && harmonyMode === 'usb'))
+                    ? setupLine || '正在准备设备连接…'
+                    : guide.hint;
                 return (
                   <li key={name} data-state={state} data-busy={stepLoading ? 'true' : undefined} aria-current={state === 'now' ? 'step' : undefined}>
                     <span className="dot">
@@ -1585,18 +2511,121 @@ export function DeviceConsole({
                             ? '在手机的「无线调试」页选择「使用二维码配对设备」。'
                             : hintText}
                         </p>
+                        {iosWireless && !device && !serviceError && (
+                          <>
+                            {deviceHubAvailable && !waitingDeviceHub && (
+                              <ol className="tp-wireless-steps">
+                                <li>点击下方「打开 Device Hub」，点「+」选择「配对附近的设备」。</li>
+                                <li>在手机上打开「设置 → 隐私与安全性 → 开发者模式」并保持解锁亮屏。</li>
+                                <li>在手机上输入电脑显示的配对码，完成后设备会自动出现在这里。</li>
+                              </ol>
+                            )}
+                            <div className="tp-guide-actions">
+                              {!deviceHubAvailable ? (
+                                <>
+                                  <Button type="button" variant="default" size="sm" onClick={() => switchIosMode('usb')}>
+                                    改用 USB 连接
+                                  </Button>
+                                  <Button type="button" variant="outline" size="sm" onClick={() => void checkDeviceHub()}>
+                                    重新检测
+                                  </Button>
+                                </>
+                              ) : waitingDeviceHub ? (
+                                <>
+                                  <Button type="button" variant="outline" size="sm" onClick={() => void openApplePairing()}>
+                                    重新打开 Device Hub
+                                  </Button>
+                                  <Button type="button" variant="ghost" size="sm" onClick={() => switchIosMode('usb')}>
+                                    改用 USB 连接
+                                  </Button>
+                                </>
+                              ) : (
+                                <>
+                                  <Button type="button" variant="default" size="sm" onClick={() => void openApplePairing()}>
+                                    打开 Device Hub
+                                  </Button>
+                                  <Button type="button" variant="ghost" size="sm" onClick={() => switchIosMode('usb')}>
+                                    改用 USB 连接
+                                  </Button>
+                                </>
+                              )}
+                            </div>
+                          </>
+                        )}
+                        {platform === 'harmony' && harmonyMode === 'usb' && guide.now === 0 && (
+                          <details className="tp-pair-help">
+                            <summary>找不到开发者选项？</summary>
+                            <p>新旧版本鸿蒙均支持。按系统版本打开「USB 调试」后插上数据线即可自动识别。</p>
+                            <dl>
+                              {HARMONY_DEV_PATHS.map(([ver, path]) => (
+                                <React.Fragment key={ver}><dt>{ver}</dt><dd>{path}</dd></React.Fragment>
+                              ))}
+                            </dl>
+                          </details>
+                        )}
+                        {platform === 'harmony' && harmonyMode === 'wifi' && !serviceError && (
+                          <>
+                            <details className="tp-pair-help">
+                              <summary>找不到「无线调试」？</summary>
+                              <p>手机和电脑需连接同一 Wi-Fi。在 HarmonyOS 5 / 6 / 7 的「设置 → 系统 → 开发者选项」中打开「无线调试」，即可看到 IP 地址和端口。</p>
+                              <p className="tp-pair-help-foot">旧版 HarmonyOS 2 / 3 / 4 建议先使用「USB 连接」，或从 Android 入口进行无线配对。</p>
+                            </details>
+                            <div className="tp-wifi-fields">
+                              <label className="tp-wifi-field tp-wifi-addr">
+                                <span>连接地址</span>
+                                <input
+                                  type="text"
+                                  className="txt-input tp-wifi-input"
+                                  value={harmonyConnectAddr}
+                                  placeholder="如 192.168.1.20:5555"
+                                  aria-label="鸿蒙连接地址"
+                                  disabled={!!installing}
+                                  onChange={(e) => setHarmonyConnectAddr(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void submitHarmonyConnect();
+                                    }
+                                  }}
+                                />
+                              </label>
+                            </div>
+                          </>
+                        )}
                         {platform === 'android' && androidMode === 'usb' && guide.now === 0 && (
                           <details className="tp-pair-help">
                             <summary>找不到开发者选项？</summary>
                             <p>在设置中打开下列项目，连续轻点版本号 7 次，再搜索「USB 调试」。不同系统版本的菜单名称可能略有差异。</p>
                             <dl>
-                              <dt>小米 / Redmi</dt><dd>我的设备 → OS 版本或 MIUI 版本</dd>
-                              <dt>OPPO / 一加 / realme</dt><dd>关于本机 → 版本信息 → 版本号</dd>
-                              <dt>vivo / iQOO</dt><dd>关于手机 → 软件信息 → 软件版本号</dd>
-                              <dt>华为 / 荣耀</dt><dd>关于手机 → 版本号</dd>
-                              <dt>三星</dt><dd>关于手机 → 软件信息 → 编译编号</dd>
-                              <dt>Pixel 及其他</dt><dd>关于手机 → 版本号</dd>
+                              {ANDROID_DEV_PATHS.map(([brand, path]) => (
+                                <React.Fragment key={brand}><dt>{brand}</dt><dd>{path}</dd></React.Fragment>
+                              ))}
                             </dl>
+                          </details>
+                        )}
+                        {platform === 'android' && androidMode === 'wifi' && !serviceError && (
+                          <details className="tp-pair-help">
+                            <summary>找不到「无线调试」？</summary>
+                            {qrSupported ? (
+                              <>
+                                <p>手机和电脑需连接同一 Wi-Fi。在设置中打开下列项目，连续轻点版本号 7 次开启「开发者选项」，再搜索进入「无线调试」（Android 11 及以上支持）。</p>
+                                <dl>
+                                  {ANDROID_DEV_PATHS.map(([brand, path]) => (
+                                    <React.Fragment key={brand}><dt>{brand}</dt><dd>{path}</dd></React.Fragment>
+                                  ))}
+                                </dl>
+                                <p className="tp-pair-help-foot">打开「无线调试」开关后，点击文字进入详情页即可找到二维码配对、配对码和 IP 端口。</p>
+                              </>
+                            ) : (
+                              <>
+                                <p>Android 10 及更早版本没有系统「无线调试」页面，建议切换「USB 连接」。升级至 Android 11 及以上后，可按下表连续轻点版本号 7 次开启「开发者选项」，再搜索进入「无线调试」。</p>
+                                <dl>
+                                  {ANDROID_DEV_PATHS.map(([brand, path]) => (
+                                    <React.Fragment key={brand}><dt>{brand}</dt><dd>{path}</dd></React.Fragment>
+                                  ))}
+                                </dl>
+                              </>
+                            )}
                           </details>
                         )}
                         {platform === 'android' && androidMode === 'wifi' && !serviceError && (
@@ -1685,9 +2714,40 @@ export function DeviceConsole({
                         {recoveryNote}
                         <div className="tp-guide-actions">
                           {serviceError && (
-                            <Button type="button" variant="default" size="sm" onClick={() => void start(relay ? 'restart' : 'start', platform)}>
-                              <RotateCw />
-                              重试
+                            missingAppleDriver ? (
+                              <>
+                                <Button type="button" variant="default" size="sm" onClick={() => void openAppleDriver('apple-devices')}>
+                                  <Download />
+                                  下载「Apple 设备」
+                                </Button>
+                                <Button type="button" variant="outline" size="sm" onClick={() => void openAppleDriver('itunes')}>
+                                  <Download />
+                                  下载 iTunes
+                                </Button>
+                                <Button type="button" variant="ghost" size="sm" onClick={() => void start(relay ? 'restart' : 'start', platform)}>
+                                  <RotateCw />
+                                  重试
+                                </Button>
+                              </>
+                            ) : (
+                              <Button type="button" variant="default" size="sm" onClick={() => void start(relay ? 'restart' : 'start', platform)}>
+                                <RotateCw />
+                                重试
+                              </Button>
+                            )
+                          )}
+                          {!serviceError && platform === 'harmony' && harmonyMode === 'wifi' && (
+                            <Button
+                              type="button"
+                              variant="default"
+                              size="sm"
+                              reserveLabel="正在连接"
+                              disabled={!!installing || !harmonyConnectAddr.trim()}
+                              focusableWhenDisabled={installing === 'connectHarmony'}
+                              aria-busy={installing === 'connectHarmony' || undefined}
+                              onClick={() => void submitHarmonyConnect()}
+                            >
+                              {installing === 'connectHarmony' ? '正在连接' : pick && device?.state === 'offline' ? '重新连接' : '连接设备'}
                             </Button>
                           )}
                           {!serviceError && platform === 'android' && androidMode === 'wifi' && wifiStep === 'pair' && (
@@ -1709,7 +2769,10 @@ export function DeviceConsole({
                                   type="button"
                                   variant="default"
                                   size="sm"
+                                  reserveLabel="正在配对"
                                   disabled={!!installing || !pairAddr.trim() || !pairCode.trim()}
+                                  focusableWhenDisabled={installing === 'pairAndroid'}
+                                  aria-busy={installing === 'pairAndroid' || undefined}
                                   onClick={() => void submitAndroidPair()}
                                 >
                                   {installing === 'pairAndroid' ? '正在配对' : '配对'}
@@ -1744,7 +2807,10 @@ export function DeviceConsole({
                                 type="button"
                                 variant="default"
                                 size="sm"
+                                reserveLabel="正在连接"
                                 disabled={!!installing || !connectAddr.trim()}
+                                focusableWhenDisabled={installing === 'connectAndroid'}
+                                aria-busy={installing === 'connectAndroid' || undefined}
                                 onClick={() => void submitAndroidConnect()}
                               >
                                 {installing === 'connectAndroid' ? '正在连接' : pick && device?.state === 'offline' ? '重新连接' : '连接设备'}
@@ -1767,32 +2833,42 @@ export function DeviceConsole({
                           {!serviceError && guide.action && guide.action !== 'requestUsbTrust' && (
                             <>
                               {guide.action === 'mountDiskImage' && (
-                                <Button type="button" variant="outline" size="sm" disabled={!!installing} onClick={() => void install('mountLocalDiskImage')}>
+                                <Button type="button" variant="outline" size="sm" reserveLabel="正在挂载"
+                                  disabled={!!installing}
+                                  focusableWhenDisabled={installing === 'mountLocalDiskImage'}
+                                  aria-busy={installing === 'mountLocalDiskImage' || undefined}
+                                  onClick={() => void install('mountLocalDiskImage')}>
                                   {installing === 'mountLocalDiskImage' ? '正在挂载' : '选择本机文件夹'}
                                 </Button>
                               )}
-                              <Button type="button" variant="default" size="sm" disabled={!!installing} onClick={() => void install(guide.action)}>
-                                {installing === guide.action ? <LoaderCircle className="tp-spin" /> : null}
+                              <Button
+                                type="button"
+                                variant={guide.action === 'retryHarmonyAuth' && device?.setup !== 'harmony_usb_denied' ? 'outline' : 'default'}
+                                size="sm"
+                                reserveLabel={guideActions[guide.action]?.[1]}
+                                disabled={!!installing}
+                                focusableWhenDisabled={installing === guide.action}
+                                aria-busy={installing === guide.action || undefined}
+                                onClick={() => void install(guide.action)}
+                              >
                                 {guideActions[guide.action]?.[installing === guide.action ? 1 : 0]}
                               </Button>
+                              {windowsLowIos && (
+                                <Button type="button" variant="ghost" size="sm" onClick={goBack}>
+                                  返回设备列表
+                                </Button>
+                              )}
                             </>
                           )}
                           {!serviceError && requestingTrust && trustError && (
                             <Button type="button" variant="default" size="sm" onClick={retryTrust}>重试连接</Button>
                           )}
-                          {!serviceError && platform === 'ios' && !!deviceId && guide.action === 'startHelper' && !!setupError && (
-                            <Button type="button" variant="outline" size="sm" disabled={!!installing} onClick={() => void rebootPhone()}>
-                              {installing === 'rebootDevice' ? <LoaderCircle className="tp-spin" /> : <RotateCw />}
-                              重启手机
-                            </Button>
-                          )}
-                          {!serviceError && canSkipHelper && (
+                          {!serviceError && canSkipHelper && !installing && (
                             <Button
                               type="button"
                               variant="ghost"
                               size="sm"
                               className="tp-skip-helper"
-                              disabled={!!installing}
                               onClick={() => {
                                 setPick(deviceId);
                                 setSkippedHelperId(deviceId);
@@ -1809,130 +2885,394 @@ export function DeviceConsole({
                 );
               })}
             </ol>
+            {iosWireless && !device && !serviceError && deviceHubAvailable && (
+              <details className="tp-pair-help tp-guide-foot">
+                <summary>局域网搜不到设备或没弹出配对码？</summary>
+                <ul>
+                  <li>无线配对依赖局域网广播发现，路由器或企业 Wi-Fi 若存在设备隔离、跨网段或组播拦截，将无法发现设备。</li>
+                  <li>建议切回「USB 连接」完成首次信任，Deck 会自动开启无线连接并记录设备地址，之后拔线即可无线使用。</li>
+                  <li>继续使用无线配对时，请确认系统为 iOS 27 或 iPadOS 27 及以上，且手机停留在「设置 → 隐私与安全性 → 开发者模式」页面。</li>
+                </ul>
+              </details>
+            )}
           </section>
         )}
+        {renameModal}
       </div>
     );
   }
 
-  const landscape = aspect > 1;
-  const pictureFailed = !helperSkipped && (link === 'failed' || stalled);
+  const screenW = frameSize.width > 0 ? frameSize.width : 393;
+  const screenH = frameSize.height > 0 ? frameSize.height : 852;
+  const frameAspect = screenW / screenH;
+  const frameGeometry = resolveDeviceFrame({
+    platform: devicePlatform,
+    model: device.model,
+    productType: device.productType,
+    name: device.name,
+    brand: device.brand,
+    screenWidth: screenW,
+    screenHeight: screenH,
+    displayMetrics,
+  });
+  const fitScreenSize = computeFitScreenSize(
+    frameGeometry,
+    frameAspect,
+    stageViewport.width,
+    stageViewport.height,
+  );
+  const scaledScreenW = Math.max(120, Math.round(fitScreenSize.width * stageScale));
+  const scaledScreenH = Math.max(120, Math.round(fitScreenSize.height * stageScale));
+  const effectiveLogCollapsed = logCollapsed && !agent?.ask;
+  const toggleLogSidebar = () => {
+    const next = !effectiveLogCollapsed;
+    setLogCollapsed(next);
+    saveLogCollapsed(next);
+  };
+  const openOrFocusFloat = async () => {
+    if (floatBusy || !device || !relay) return;
+    setFloatBusy(true);
+    try {
+      if (isFloated) {
+        const res = (await api.deviceConsole('focusFloat')) as { open?: boolean } | null;
+        if (!res?.open) {
+          setFloatedDevice('');
+        }
+        return;
+      }
+      await api.deviceConsole('openFloat', {
+        device,
+        displayName: displayNameOf(device),
+        relay,
+        alwaysOnTop: true,
+        aspect: frameAspect,
+      });
+      setFloatedDevice(device.id);
+    } catch (e) {
+      showToast(message(e), 'error');
+      log(message(e), true, 'system');
+    } finally {
+      setFloatBusy(false);
+    }
+  };
+  const closeFloatWindow = async () => {
+    if (floatBusy) return;
+    setFloatBusy(true);
+    try {
+      await api.deviceConsole('closeFloat');
+      setFloatedDevice('');
+    } catch (e) {
+      showToast(message(e), 'error');
+    } finally {
+      setFloatBusy(false);
+    }
+  };
+  const onStageWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    const step = e.deltaY < 0 ? 0.08 : -0.08;
+    setStageScale((prev) => {
+      let next = Math.min(MAX_STAGE_SCALE, Math.max(MIN_STAGE_SCALE, prev + step));
+      if (Math.abs(next - 1) < 0.03) next = 1;
+      next = Math.round(next * 100) / 100;
+      saveStageScale(next);
+      return next;
+    });
+  };
+  const helperOverlay =
+    inPlaceHelperOp ||
+    helperSkipped ||
+    helperAutoUpdating ||
+    helperUpdateRequired ||
+    (devicePlatform === 'ios' && (nativeStep === 'start_helper' || (helperUpdateOptional && !!setupError)));
+  const pictureFailed = !helperOverlay && !paused && !isFloated && (link === 'failed' || stalled);
+  const helperOverlayFailed = !inPlaceHelperOp && !!setupError;
+  const screenReason = cleanDeviceReason(linkNote);
+  const screenRestarting = pictureFailed && installing === 'restartHelper';
+  const screenBusy =
+    !isFloated &&
+    (inPlaceHelperOp ||
+      helperAutoUpdating ||
+      screenRestarting ||
+      (devicePlatform === 'ios' && nativeStep === 'start_helper' && !setupError) ||
+      (!helperOverlay && !paused && !!relay && !pictureFailed));
+  const showUpdateBanner =
+    helperUpdateOptional &&
+    !helperAutoUpdating &&
+    !inPlaceHelperOp &&
+    !setupError &&
+    dismissedUpdateId !== deviceId;
   return (
-    <div className="tp-root" data-view="live">
+    <div
+      ref={deviceRootRef}
+      className="tp-root"
+      data-view="live"
+      onPointerDown={markActivity}
+      onKeyDown={markActivity}
+      onWheel={markActivity}
+    >
       <header className="tp-head">
         {back}
         {switcher}
         <span className="tp-head-sub">
           <span>{device.connection === 'wifi' ? '无线' : 'USB'}</span>
-          {device.os && <span>{platform === 'ios' ? 'iOS' : 'Android'} {device.os}</span>}
+          {formatDeviceOs(device) && <span>{formatDeviceOs(device)}</span>}
         </span>
         <div className="tp-head-actions">
           <Button ref={clientTriggerRef} type="button" variant="ghost" size="sm" aria-haspopup="dialog" aria-expanded={sheet} onClick={() => setSheet(true)} disabled={!mcp}>
             <Link />
             接入客户端
           </Button>
+          {isDesktop() && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="tp-head-icon-btn"
+              aria-label={isFloated ? '切到独立悬浮窗' : '独立悬浮窗'}
+              title={isFloated ? '切到独立悬浮窗' : '在独立悬浮窗中打开'}
+              aria-pressed={isFloated}
+              disabled={floatBusy || !relay || helperOverlay}
+              onClick={() => void openOrFocusFloat()}
+            >
+              <PictureInPicture2 />
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="tp-head-icon-btn"
+            aria-label={effectiveLogCollapsed ? '展开操作日志' : '收起操作日志'}
+            title={effectiveLogCollapsed ? '展开操作日志' : '收起操作日志'}
+            aria-pressed={!effectiveLogCollapsed}
+            onClick={toggleLogSidebar}
+          >
+            {effectiveLogCollapsed ? <PanelRightOpen /> : <PanelRightClose />}
+          </Button>
         </div>
       </header>
       {serviceErrorNote}
-      {recoveryNote}
-      <div className="tp-device" data-mode="live">
+      {!helperOverlay && recoveryNote}
+      <div className="tp-device" data-mode="live" data-log-collapsed={effectiveLogCollapsed ? 'true' : undefined}>
         <div className="tp-stage">
+          {showUpdateBanner && (
+            <div className="tp-update-banner" role="status">
+              <Download aria-hidden="true" />
+              <span>发现新版 XwX Phone</span>
+              <button
+                type="button"
+                className="tp-mini"
+                data-primary="true"
+                disabled={!!installing}
+                onClick={() => void install('installHelper')}
+              >
+                立即更新
+              </button>
+              <button
+                type="button"
+                className="tp-update-close"
+                aria-label="稍后更新"
+                title="稍后更新"
+                onClick={() => setDismissedUpdateId(deviceId)}
+              >
+                <X />
+              </button>
+            </div>
+          )}
           {agent && (
             <div className="tp-agent" role="status">
               <Bot />
               <span>
                 {agent.agent} 正在操作{agent.title ? `：${agent.title}` : ''}
               </span>
-              <button type="button" className="tp-mini" data-danger="true" onClick={() => void stopAgent()}>
+              <Button variant="danger-ghost" size="sm" type="button" onClick={() => void stopAgent()}>
                 停止 AI
-              </button>
+              </Button>
             </div>
           )}
-          <div className="tp-phone" data-landscape={landscape ? 'true' : undefined}>
-            <div className="tp-screen" style={aspect ? { aspectRatio: String(aspect) } : undefined} data-blocked={blocked ? 'true' : undefined}>
-              <canvas
-                ref={canvasRef}
-                aria-label="设备画面"
-                title={coreGestures ? '双指缩放，或按住 Alt 上下拖动。长按后移动可拖放。' : undefined}
-                onPointerDown={onDown}
-                onPointerMove={onMove}
-                onPointerUp={onUp}
-                onPointerCancel={onUp}
-                onLostPointerCapture={onUp}
-                onContextMenu={(e) => e.preventDefault()}
-              />
-              <div className="tp-touch-layer" aria-hidden="true">
-                {activeTouch && activeTouch.moved && (
-                  <svg className="tp-touch-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
-                    <line
-                      x1={activeTouch.from.x * 100}
-                      y1={activeTouch.from.y * 100}
-                      x2={activeTouch.current.x * 100}
-                      y2={activeTouch.current.y * 100}
-                    />
-                  </svg>
-                )}
-                {activeTouch && (
-                  <span
-                    className="tp-touch-ring"
-                    data-state={activeTouch.held ? 'held' : 'active'}
-                    style={{ left: `${activeTouch.current.x * 100}%`, top: `${activeTouch.current.y * 100}%` }}
+          <div className="tp-stage-viewport" ref={stageViewportRef} onWheel={onStageWheel}>
+            <div className="tp-phone-anchor">
+              <DevicePhoneFrame
+                geometry={frameGeometry}
+                screenWidth={scaledScreenW}
+                screenHeight={scaledScreenH}
+                fitWidth={fitScreenSize.width}
+                fitHeight={fitScreenSize.height}
+                scale={stageScale}
+                resizable
+                viewportRef={stageViewportRef}
+                onScaleChange={(next) => setStageScale(next)}
+                onScaleCommit={(next) => saveStageScale(next)}
+                onResetScale={() => {
+                  setStageScale(1);
+                  saveStageScale(1);
+                }}
+              >
+                <div className="tp-screen" data-blocked={blocked ? 'true' : undefined}>
+                  <canvas
+                    ref={canvasRef}
+                    aria-label="设备画面"
+                    title={coreGestures ? '双指缩放，或按住 Alt 上下拖动。长按后移动可拖放。' : undefined}
+                    onPointerDown={onDown}
+                    onPointerMove={onMove}
+                    onPointerUp={onUp}
+                    onPointerCancel={onUp}
+                    onLostPointerCapture={onUp}
+                    onContextMenu={(e) => e.preventDefault()}
                   />
-                )}
-                {touchCues.map((cue) => (
-                  <React.Fragment key={cue.id}>
-                    {cue.kind === 'swipe' && cue.to && (
-                      <svg className="tp-touch-svg" data-status={cue.status} viewBox="0 0 100 100" preserveAspectRatio="none">
-                        <line x1={cue.from.x * 100} y1={cue.from.y * 100} x2={cue.to.x * 100} y2={cue.to.y * 100} />
+                  <div className="tp-touch-layer" aria-hidden="true">
+                    {activeTouch && activeTouch.moved && (
+                      <svg className="tp-touch-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+                        <line
+                          x1={activeTouch.from.x * 100}
+                          y1={activeTouch.from.y * 100}
+                          x2={activeTouch.current.x * 100}
+                          y2={activeTouch.current.y * 100}
+                        />
                       </svg>
                     )}
-                    <span
-                      className="tp-touch-ring"
-                      data-kind={cue.kind}
-                      data-status={cue.status}
-                      style={{
-                        left: `${(cue.to ?? cue.from).x * 100}%`,
-                        top: `${(cue.to ?? cue.from).y * 100}%`,
-                      }}
-                    />
-                  </React.Fragment>
-                ))}
-              </div>
-              {(helperSkipped || link !== 'live') && (
-                <div className="tp-screen-note" data-failed={pictureFailed ? 'true' : undefined}>
-                  {!!relay && !helperSkipped && !pictureFailed && <LoaderCircle className="tp-spin" />}
-                  <span>
-                    {helperSkipped
-                      ? nativeStep === 'update_helper' ? '更新 XwX Phone 后即可控制设备' : '安装 XwX Phone 后即可控制设备'
-                      : !relay ? '镜像未连接，可继续配置设备和接入客户端。'
-                      : pictureFailed ? linkNote || '手机长时间没有发送画面。'
-                      : linkNote || '正在读取画面'}
-                  </span>
-                  {notice && <span className="tp-screen-error" role="alert">{notice}</span>}
-                  {helperSkipped && (
-                    <button type="button" className="tp-primary" onClick={() => {
-                      setSkippedHelperId('');
-                      setView('guide');
-                      void install('installHelper');
-                    }}>{nativeStep === 'update_helper' ? '继续更新' : '继续安装'}</button>
-                  )}
-                  {pictureFailed && (
-                    <div className="tp-screen-actions">
-                      <button type="button" className="tp-primary" disabled={!!installing} onClick={() => void restartPicture()}>
-                        {installing === 'restartHelper' ? <LoaderCircle className="tp-spin" /> : null}
-                        {platform === 'android' ? '重试画面' : '重启 XwX Phone'}
-                      </button>
-                      {platform === 'ios' && (
-                        <button type="button" className="tp-ghost" disabled={!!installing} onClick={() => void rebootPhone()}>
-                          {installing === 'rebootDevice' ? '正在重启' : '重启手机'}
-                        </button>
+                    {activeTouch && (
+                      <span
+                        className="tp-touch-ring"
+                        data-state={activeTouch.held ? 'held' : 'active'}
+                        style={{ left: `${activeTouch.current.x * 100}%`, top: `${activeTouch.current.y * 100}%` }}
+                      />
+                    )}
+                    {touchCues.map((cue) => (
+                      <React.Fragment key={cue.id}>
+                        {cue.kind === 'swipe' && cue.to && (
+                          <svg className="tp-touch-svg" data-status={cue.status} viewBox="0 0 100 100" preserveAspectRatio="none">
+                            <line x1={cue.from.x * 100} y1={cue.from.y * 100} x2={cue.to.x * 100} y2={cue.to.y * 100} />
+                          </svg>
+                        )}
+                        <span
+                          className="tp-touch-ring"
+                          data-kind={cue.kind}
+                          data-status={cue.status}
+                          style={{
+                            left: `${(cue.to ?? cue.from).x * 100}%`,
+                            top: `${(cue.to ?? cue.from).y * 100}%`,
+                          }}
+                        />
+                      </React.Fragment>
+                    ))}
+                  </div>
+                  {(helperOverlay || paused || isFloated || link !== 'live') && (
+                    <div
+                      className="tp-screen-note"
+                      data-failed={pictureFailed || helperOverlayFailed ? 'true' : undefined}
+                      data-has-frame={hasFrame && !isFloated ? 'true' : undefined}
+                    >
+                      {isFloated ? (
+                        <PictureInPicture2 className="tp-screen-icon" aria-hidden="true" />
+                      ) : screenBusy ? (
+                        <LoaderCircle className="tp-spin tp-screen-icon" aria-hidden="true" />
+                      ) : pictureFailed ? (
+                        <WifiOff className="tp-screen-icon" aria-hidden="true" />
+                      ) : paused && !helperOverlay ? (
+                        <Pause className="tp-screen-icon" aria-hidden="true" />
+                      ) : null}
+                      <span className="tp-screen-title">
+                        {isFloated
+                          ? '已在独立悬浮窗中显示'
+                          : inPlaceHelperOp
+                            ? installing === 'startHelper'
+                              ? '正在启动 XwX Phone'
+                              : helperNeedsUpdate
+                                ? wasAutoUpdating ? '正在自动更新 XwX Phone' : '正在更新 XwX Phone'
+                                : '正在安装 XwX Phone'
+                          : helperAutoUpdating
+                            ? '正在自动更新 XwX Phone'
+                          : devicePlatform === 'ios' && nativeStep === 'start_helper'
+                            ? setupError ? '未能启动 XwX Phone' : '正在启动 XwX Phone'
+                          : helperNeedsUpdate && setupError
+                            ? '更新 XwX Phone 失败'
+                          : helperUpdateRequired
+                            ? '需要更新 XwX Phone'
+                          : helperSkipped
+                            ? setupError ? '安装 XwX Phone 失败' : '安装 XwX Phone 后即可控制设备'
+                          : paused
+                            ? pausedReason === 'idle'
+                              ? '长时间未操作，已暂停连接'
+                              : '窗口已隐藏，已暂停连接'
+                          : !relay ? '镜像未连接'
+                          : screenRestarting ? '正在重新连接'
+                          : pictureFailed ? (stalled && !screenReason ? '未收到手机画面' : '画面已中断')
+                          : screenReason || '正在读取画面'}
+                      </span>
+                      {isFloated && (
+                        <div className="tp-screen-actions">
+                          <button type="button" className="tp-primary" disabled={floatBusy} onClick={() => void openOrFocusFloat()}>
+                            切到悬浮窗
+                          </button>
+                          <button type="button" className="tp-screen-link" disabled={floatBusy} onClick={() => void closeFloatWindow()}>
+                            收回到主窗口
+                          </button>
+                        </div>
+                      )}
+                      {!isFloated && helperSkipped && !inPlaceHelperOp && (
+                        <div className="tp-screen-actions">
+                          <button type="button" className="tp-primary" onClick={() => void install('installHelper')}>
+                            {setupError ? '重试安装' : '继续安装'}
+                          </button>
+                        </div>
+                      )}
+                      {!isFloated && helperUpdateRequired && !helperAutoUpdating && !setupError && !inPlaceHelperOp && (
+                        <div className="tp-screen-actions">
+                          <button type="button" className="tp-primary" disabled={!!installing} onClick={() => void install('installHelper')}>
+                            立即更新
+                          </button>
+                        </div>
+                      )}
+                      {!isFloated && devicePlatform === 'ios' && nativeStep === 'start_helper' && !!setupError && !inPlaceHelperOp && (
+                        <div className="tp-screen-actions">
+                          <button type="button" className="tp-primary" disabled={!!installing} onClick={() => void install('startHelper')}>
+                            重试启动
+                          </button>
+                        </div>
+                      )}
+                      {!isFloated && helperNeedsUpdate && !!setupError && !inPlaceHelperOp && (
+                        <div className="tp-screen-actions">
+                          <button type="button" className="tp-primary" disabled={!!installing} onClick={() => void install('installHelper')}>
+                            重试更新
+                          </button>
+                          {!helperUpdateRequired && (
+                            <button
+                              type="button"
+                              className="tp-screen-link"
+                              disabled={!!installing}
+                              onClick={() => {
+                                setAutoUpdateSettledId(deviceId);
+                                setSetupError('');
+                              }}
+                            >
+                              继续使用当前版本
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {!isFloated && paused && !helperOverlay && (
+                        <div className="tp-screen-actions">
+                          <button type="button" className="tp-primary" onClick={resumeStream}>
+                            重新连接
+                          </button>
+                        </div>
+                      )}
+                      {!isFloated && pictureFailed && (
+                        <div className="tp-screen-actions">
+                          <button type="button" className="tp-primary" disabled={!!installing} onClick={() => void restartPicture()}>
+                            {screenRestarting ? '正在重连' : '重新连接'}
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}
                 </div>
-              )}
+              </DevicePhoneFrame>
             </div>
           </div>
+          <div className="tp-stage-footer">
           <div className="tp-stage-row" ref={stageRowRef}>
             <div className="tp-controls">
               <button type="button" title="主屏幕" aria-label="主屏幕" disabled={blocked} onClick={home}>
@@ -1944,7 +3284,7 @@ export function DeviceConsole({
                 title="文本输入"
                 aria-label="文本输入"
                 aria-expanded={panel === 'input'}
-                disabled={!!agent || helperSkipped || replaying}
+                disabled={!!agent || helperOverlay || replaying}
                 onClick={() => setPanel((p) => (p === 'input' ? '' : 'input'))}
               >
                 <Keyboard />
@@ -1955,12 +3295,12 @@ export function DeviceConsole({
                 aria-label={recording ? '停止录制' : '操作录制'}
                 aria-pressed={recording}
                 data-recording={recording ? 'true' : undefined}
-                disabled={replaying || helperSkipped}
+                disabled={replaying || helperOverlay}
                 onClick={() => void toggleRecording()}
               >
                 {recording ? <Square /> : <Circle />}
               </button>
-              <button type="button" title="截图" aria-label="截图" disabled={link !== 'live'} onClick={() => void shot()}>
+              <button type="button" title="截图" aria-label="截图" disabled={link !== 'live' || paused} onClick={() => void shot()}>
                 <Camera />
               </button>
               <button
@@ -1994,15 +3334,25 @@ export function DeviceConsole({
                     {sending ? '发送中' : '发送'}
                   </button>
                 </form>
-                <label className="tp-check">
-                  <input type="checkbox" checked={gm} onChange={(e) => setGm(e.target.checked)} />
-                  GM 模式，发送时附加回车
-                </label>
               </div>
             )}
             {panel === 'more' && (
               <div className="tp-pop tp-pop-menu" role="menu" aria-label="更多操作">
                 <div className="tp-menu">
+                  {helperNeedsUpdate && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!!installing}
+                      onClick={() => {
+                        setPanel('');
+                        void install('installHelper');
+                      }}
+                    >
+                      <Download />
+                      更新 XwX Phone
+                    </button>
+                  )}
                   <button
                     type="button"
                     role="menuitem"
@@ -2018,10 +3368,7 @@ export function DeviceConsole({
                     type="button"
                     role="menuitem"
                     data-danger="true"
-                    onClick={() => {
-                      setPanel('');
-                      setView('choose');
-                    }}
+                    onClick={disconnect}
                   >
                     <Unlink />
                     断开连接
@@ -2052,19 +3399,19 @@ export function DeviceConsole({
                 <>
                   <span className="tp-take-dot" aria-hidden="true" />
                   <span className="tp-take-text">录制中<em>{recordSteps} 步</em><em>{seconds(recordElapsed)}</em></span>
-                  <button type="button" className="tp-take-main" onClick={() => void toggleRecording()}>
-                    <Square />
+                  <Button variant="danger-ghost" size="sm" type="button" className="tp-take-stop" onClick={() => void toggleRecording()}>
+                    <Square aria-hidden="true" />
                     完成录制
-                  </button>
+                  </Button>
                 </>
               ) : replaying ? (
                 <>
                   <LoaderCircle className="tp-spin" />
                   <span className="tp-take-text">正在回放<em>{playing?.name}</em><em>{replayStep}/{steps} 步</em></span>
-                  <button type="button" className="tp-take-main" onClick={() => { stopReplay(); log('已停止回放'); }}>
-                    <Square />
+                  <Button variant="danger-ghost" size="sm" type="button" className="tp-take-stop" onClick={() => { stopReplay(); log('已停止回放'); }}>
+                    <Square aria-hidden="true" />
                     停止
-                  </button>
+                  </Button>
                 </>
               ) : (
                 <>
@@ -2078,7 +3425,9 @@ export function DeviceConsole({
             </div>
           )}
           </div>
+          </div>
         </div>
+        {!effectiveLogCollapsed && (
         <aside className="tp-log">
           {agent && ask && (
             <div className="tp-ask" role="alertdialog" aria-label={ask.kind === 'handoff' ? 'AI 请你操作手机' : 'AI 请求确认'}>
@@ -2115,7 +3464,7 @@ export function DeviceConsole({
                 <strong>录制</strong>
                 <span>{takes.length} 段</span>
               </div>
-              <ul>
+              <ul ref={takesScrollFadeRef}>
                 {takes.map((t) => (
                   <li key={t.id} data-selected={t.id === current?.id ? 'true' : undefined}>
                     <button
@@ -2153,6 +3502,7 @@ export function DeviceConsole({
                     <button
                       type="button"
                       className="tp-take-tool"
+                      data-danger="true"
                       title="删除"
                       aria-label={`删除${t.name}`}
                       disabled={replaying && playing?.id === t.id}
@@ -2181,6 +3531,7 @@ export function DeviceConsole({
                 <button
                   type="button"
                   className="tp-log-action"
+                  data-danger="true"
                   aria-label="清空日志"
                   title="清空当前日志视图"
                   onClick={() => setRows([])}
@@ -2191,9 +3542,9 @@ export function DeviceConsole({
             </div>
           </div>
           {rows.length ? (
-            <ol>
+            <ol ref={logScrollFadeRef}>
               {rows.map((r) => (
-                <li key={r.id} data-failed={r.failed ? 'true' : undefined} data-kind={r.kind || 'action'}>
+                <li key={r.id} role={r.failed ? 'alert' : undefined} data-failed={r.failed ? 'true' : undefined} data-kind={r.kind || 'action'}>
                   <time>{r.time}</time>
                   {r.failed ? (
                     <button
@@ -2219,133 +3570,313 @@ export function DeviceConsole({
             <p className="tp-log-empty">操作会记录在这里。</p>
           )}
         </aside>
+        )}
       </div>
-      {sheet && mcp && (
-        <ClientLinks
-          platform={platform}
-          device={deviceId}
-          deviceName={device.name || device.model || '当前设备'}
-          onClose={() => {
-            setSheet(false);
-            requestAnimationFrame(() => clientTriggerRef.current?.focus());
-          }}
-          onLinked={(label, linked) => log(linked ? `已接入 ${label}` : `已从 ${label} 移除`, false, 'system')}
-        />
-      )}
+      <ClientLinks
+        open={sheet && !!mcp}
+        platform={devicePlatform}
+        device={deviceId}
+        deviceName={displayNameOf(device) || '当前设备'}
+        finalFocus={clientTriggerRef}
+        onClose={() => setSheet(false)}
+        onLinked={(label, linked) => log(linked ? `已接入 ${label}` : `已从 ${label} 移除`, false, 'system')}
+      />
+      {renameModal}
     </div>
   );
 }
 
-/** 「接入客户端」：每个客户端一个开关，开启即写入它自己的 MCP 配置和使用说明。 */
+/** 「自定义设备名称」：按设备 ID 仅保存于本机显示，不修改手机系统设置。 */
+function RenameDeviceDialog(props: {
+  open: boolean;
+  device: Device | null;
+  customName: string;
+  onClose: () => void;
+  onSave: (name: string) => void;
+}) {
+  const { open, device, customName, onClose, onSave } = props;
+  const lastDeviceRef = React.useRef<Device | null>(device);
+  if (device) lastDeviceRef.current = device;
+  const shownDevice = device ?? lastDeviceRef.current;
+  const original = shownDevice ? shownDevice.name || shownDevice.model : '';
+  const [draft, setDraft] = React.useState(customName || original);
+  const inputRef = React.useRef<HTMLInputElement>(null);
+  React.useEffect(() => {
+    if (!open || !device) return;
+    const orig = device.name || device.model;
+    setDraft(customName || orig);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.select();
+      }
+    });
+  }, [open, device, customName]);
+  const submit = (event: React.FormEvent) => {
+    event.preventDefault();
+    onSave(draft);
+  };
+  return (
+    <Dialog.Root open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="tp-sheet-layer" />
+        <Dialog.Popup className="tp-sheet tp-rename-sheet" aria-label="自定义设备名称" initialFocus={inputRef}>
+          <div className="tp-sheet-head">
+            <Dialog.Title>自定义设备名称</Dialog.Title>
+            <Button type="button" variant="ghost" size="icon" className="tp-sheet-close" aria-label="关闭" onClick={onClose}>
+              <X size={18} strokeWidth={1.6} aria-hidden="true" />
+            </Button>
+          </div>
+          <p>仅在当前电脑显示，不会修改手机本身的名称。</p>
+          <form className="tp-rename-form" onSubmit={submit}>
+            <input
+              ref={inputRef}
+              type="text"
+              className="tp-rename-input"
+              value={draft}
+              maxLength={40}
+              placeholder={original || '输入设备名称'}
+              aria-label="设备名称"
+              onChange={(e) => setDraft(e.target.value)}
+            />
+            {original && <div className="tp-rename-hint">默认名称：{original}</div>}
+            <div className="tp-rename-actions">
+              {customName && (
+                <Button type="button" variant="ghost" size="sm" onClick={() => onSave('')}>
+                  恢复默认
+                </Button>
+              )}
+              <div className="tp-rename-actions-end">
+                <Button type="button" variant="outline" size="sm" onClick={onClose}>
+                  取消
+                </Button>
+                <Button type="submit" variant="default" size="sm">
+                  保存
+                </Button>
+              </div>
+            </div>
+          </form>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+const LEGACY_IOS_MAC_ONLY_RE = /iPhone\s*\/\s*iPad\s*客户端接入需在\s*Mac\s*上使用/;
+
+function isLegacyIosMacOnlyError(error: unknown): boolean {
+  return LEGACY_IOS_MAC_ONLY_RE.test(message(error));
+}
+
+/** 「接入客户端」：复用统一的客户端分发弹窗，支持按需发现本机客户端、手动配置文件与批量应用。 */
 function ClientLinks(props: {
+  open: boolean;
   platform: Platform;
   device: string;
   deviceName: string;
+  finalFocus: React.RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   onLinked: (label: string, linked: boolean) => void;
 }) {
-  const { platform, device, deviceName, onClose, onLinked } = props;
+  const { open, platform, device, deviceName, finalFocus, onClose, onLinked } = props;
   const { api, modelClients } = useBridge();
   const [rows, setRows] = React.useState<ClientLink[] | null>(null);
+  const [launch, setLaunch] = React.useState<McpLaunchInfo | null>(null);
   const [error, setError] = React.useState('');
-  const [busy, setBusy] = React.useState('');
-  // 每行最多一句话：失败原因或刚完成时的生效提示。
-  const [notes, setNotes] = React.useState<Record<string, { text: string; failed?: boolean }>>({});
-  React.useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
+
+  const loadClients = React.useCallback(async () => {
+    const [list, info] = await Promise.all([
+      api.deviceConsole('clientLinks', { platform, device }),
+      api.deviceConsole('mcpLaunch', { platform, device }).catch(() => null),
+    ]);
+    return {
+      clients: (Array.isArray(list) ? list : []) as ClientLink[],
+      launch:
+        info &&
+        typeof info === 'object' &&
+        typeof (info as McpLaunchInfo).command === 'string' &&
+        Array.isArray((info as McpLaunchInfo).args)
+          ? (info as McpLaunchInfo)
+          : null,
     };
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => document.removeEventListener('keydown', onKeyDown, true);
-  }, [onClose]);
+  }, [api, platform, device]);
+
   React.useEffect(() => {
+    if (!open) return;
     let closed = false;
-    api
-      .deviceConsole('clientLinks', { platform, device })
-      .then((list) => !closed && setRows(list as ClientLink[]))
+    setRows(null);
+    setLaunch(null);
+    setError('');
+    loadClients()
+      .then((res) => {
+        if (closed) return;
+        setRows(res.clients);
+        setLaunch(res.launch);
+      })
       .catch((e) => !closed && setError(message(e)));
     return () => {
       closed = true;
     };
-  }, [api, platform, device]);
-  // 「客户端管理」中已添加的客户端排在前面。
-  const managed = new Set<string>(modelClients || []);
-  const list = (rows || []).slice().sort((a, b) => Number(!managed.has(a.client)) - Number(!managed.has(b.client)));
-  const shown = list.filter((r) => r.found || r.state !== 'none');
-  const toggle = async (row: ClientLink, linked: boolean) => {
-    setBusy(row.id);
-    setNotes((n) => ({ ...n, [row.id]: { text: '' } }));
-    try {
-      const result = (await api.deviceConsole('linkClient', { client: row.id, platform, device, linked })) as {
-        hint: string;
-        clients: ClientLink[];
-      };
-      setRows(result.clients);
-      setNotes((n) => ({ ...n, [row.id]: { text: linked ? result.hint : '已移除' } }));
-      onLinked(row.label, linked);
-    } catch (e) {
-      setNotes((n) => ({ ...n, [row.id]: { text: message(e), failed: true } }));
-    } finally {
-      setBusy('');
-    }
-  };
-  const line = (row: ClientLink) => {
-    const note = notes[row.id];
-    if (note?.text) return note;
-    if (row.state === 'other' || row.state === 'broken') return { text: row.note, failed: row.state === 'broken' };
-    return null;
-  };
-  const item = (row: ClientLink) => {
-    const note = line(row);
-    return (
-      <li key={row.id} data-state={row.state}>
-        <span className="tp-link-icon">
-          <ProviderIcon kind={row.icon as ProviderIconKind} />
-        </span>
-        <span className="tp-link-text">
-          <b>{row.label}</b>
-          {note && (
-            <small data-failed={note.failed ? 'true' : undefined} title={row.settings}>
-              {note.text}
-            </small>
-          )}
-        </span>
-        {busy === row.id && <LoaderCircle className="tp-spin tp-link-busy" />}
-        <Switch
-          aria-label={`接入 ${row.label}`}
-          checked={row.state === 'linked'}
-          disabled={!!busy || row.state === 'broken'}
-          onCheckedChange={(on) => void toggle(row, on || row.state === 'other')}
-        />
-      </li>
+  }, [open, loadClients]);
+
+  const items = React.useMemo<ClientDistributionItem[] | null>(() => {
+    if (!rows) return null;
+    const managed = new Set((modelClients || []).map(canonicalManagedClient));
+    return rows.map((r) => ({
+      id: r.id,
+      label: r.label,
+      icon: r.icon,
+      managed: r.client ? managed.has(canonicalManagedClient(r.client)) : false,
+      found: r.found,
+      state: r.state,
+      note: r.note,
+      hint: r.hint,
+      settings: r.settings,
+      custom: r.custom,
+    }));
+  }, [rows, modelClients]);
+
+  const snippet = React.useMemo(() => {
+    const entry = launch?.entry || 'xwx-phone';
+    const command = launch?.command || 'XwX Deck';
+    const args = launch?.args || ['--device-mcp', platform, device];
+    return JSON.stringify(
+      {
+        mcpServers: {
+          [entry]: { command, args },
+        },
+      },
+      null,
+      2,
     );
-  };
-  // 页面容器带有 contain: paint，弹层放到 body 下才能覆盖整个窗口。
-  return createPortal(
-    <div className="tp-sheet-layer" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="tp-sheet" role="dialog" aria-modal="true" aria-label="接入客户端">
-        <div className="tp-sheet-head">
-          <h2>接入客户端</h2>
-          <Button type="button" variant="ghost" size="icon" className="tp-sheet-close" aria-label="关闭" onClick={onClose}>
-            <X size={18} strokeWidth={1.6} aria-hidden="true" />
-          </Button>
-        </div>
-        <p>打开开关后，客户端里的 AI 可以操作「{deviceName}」。</p>
-        {error ? (
-          <p className="tp-links-error" role="alert">{error}</p>
-        ) : !rows ? (
-          <p className="tp-links-empty"><LoaderCircle className="tp-spin" />正在检查本机客户端</p>
-        ) : (
-          <ul className="tp-links">
-            {shown.length === 0 && <li className="tp-links-empty">本机未找到支持的客户端。</li>}
-            {shown.map(item)}
-          </ul>
-        )}
-      </div>
-    </div>,
-    document.body,
+  }, [launch, platform, device]);
+
+  const handleApplyChanges = React.useCallback(
+    async (
+      changes: readonly ClientDistributionChange[],
+    ): Promise<readonly ClientDistributionApplyResult[]> => {
+      const results: ClientDistributionApplyResult[] = [];
+      for (const change of changes) {
+        try {
+          let result: {
+            hint?: string;
+            clients?: ClientLink[];
+          };
+          result = (await api.deviceConsole('linkClient', {
+            client: change.item.id,
+            platform,
+            device,
+            linked: change.checked,
+          })) as {
+            hint?: string;
+            clients?: ClientLink[];
+          };
+          if (Array.isArray(result?.clients)) {
+            setRows(result.clients);
+          }
+          onLinked(change.item.label, change.checked);
+          results.push({
+            id: change.item.id,
+            ok: true,
+            hint: change.checked ? result?.hint || change.item.hint || '已接入' : '已移除',
+          });
+        } catch (e) {
+          results.push({
+            id: change.item.id,
+            ok: false,
+            error: message(e),
+          });
+        }
+      }
+      return results;
+    },
+    [api, platform, device, onLinked],
+  );
+
+  const handleRescan = React.useCallback(async () => {
+    setError('');
+    try {
+      const res = await loadClients();
+      setRows(res.clients);
+      if (res.launch) setLaunch(res.launch);
+    } catch (e) {
+      setError(message(e));
+    }
+  }, [loadClients]);
+
+  const handleBrowseFile = React.useCallback(async () => {
+    const picked = await api.deviceConsole('chooseClientConfigFile');
+    return typeof picked === 'string' && picked ? picked : null;
+  }, [api]);
+
+  const handleAddCustomFile = React.useCallback(
+    async (filePath: string) => {
+      const result = (await api.deviceConsole('linkCustomClient', {
+        path: filePath,
+        platform,
+        device,
+        linked: true,
+      })) as {
+        id?: string;
+        label?: string;
+        hint?: string;
+        clients?: ClientLink[];
+      };
+      if (Array.isArray(result?.clients)) {
+        setRows(result.clients);
+      }
+      onLinked(result?.label || filePath, true);
+      return { id: result?.id, hint: result?.hint };
+    },
+    [api, platform, device, onLinked],
+  );
+
+  const handleCopySnippet = React.useCallback(
+    async (text: string) => {
+      if (api.copyText) {
+        await api.copyText(text);
+      } else {
+        await navigator.clipboard?.writeText(text);
+      }
+    },
+    [api],
+  );
+
+  return (
+    <ClientDistributionDialog
+      open={open}
+      title="接入客户端"
+      subject={deviceName}
+      ariaLabel="接入客户端"
+      finalFocus={finalFocus}
+      onClose={onClose}
+      items={items}
+      error={error}
+      errorSource="device-console:client-links"
+      errorCode="device_client_links_failed"
+      onRescan={handleRescan}
+      onApplyChanges={handleApplyChanges}
+      manualConfig={{
+        pathLabel: '配置文件路径',
+        pathPlaceholder: '选择或粘贴 JSON / TOML / YAML 配置文件路径',
+        snippetLabel: '标准配置片段',
+        snippet,
+        onBrowseFile: handleBrowseFile,
+        onAddCustomFile: handleAddCustomFile,
+        onCopySnippet: handleCopySnippet,
+      }}
+      emptyFallbackAction={
+        api.previewConfigurationImport
+          ? {
+              label: '导入配置',
+              onClick: (trigger) => {
+                onClose();
+                openConfiguration(trigger, 'import');
+              },
+            }
+          : undefined
+      }
+    />
   );
 }

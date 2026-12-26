@@ -49,11 +49,8 @@ impl Pilot {
         if let Some(ref error) = self.settings_problem {
             return Err(error.clone());
         }
-        let expected = self.settings_source.lock().map_err(err)?.clone();
         let settings_path = self.root.join("settings.json");
-        if read(&settings_path)? != expected {
-            return Err("设置已被外部修改，未修复应用缓存；请重启读取最新设置后继续".into());
-        }
+        let current_disk = read(&settings_path)?;
         let mut paths = ["pricing-cache", "model-capabilities-cache.json"]
             .map(|name| self.root.join(name))
             .to_vec();
@@ -91,19 +88,19 @@ impl Pilot {
         let changed = ["maxSessions", "maxStorageMB"]
             .iter()
             .any(|key| self.settings.other.get(*key) != Some(&json!(0)));
-        let mut settings = self.settings.clone();
-        for key in ["maxSessions", "maxStorageMB"] {
-            settings.other.insert(key.into(), json!(0));
-        }
-        let source = Self::settings_document(&settings)?;
-        let backup = if changed && expected.is_some() {
-            Some(self.save_backup("settings-backup", "json", expected.as_deref().unwrap_or(""))?)
+        let backup = if changed {
+            let backup = current_disk
+                .as_deref()
+                .map(|raw| self.save_backup("settings-backup", "json", raw))
+                .transpose()?;
+            for key in ["maxSessions", "maxStorageMB"] {
+                self.settings.other.insert(key.into(), json!(0));
+            }
+            self.persist()?;
+            backup
         } else {
             None
         };
-        write_checked(&settings_path, expected.as_deref().unwrap_or(""), &source)?;
-        self.settings = settings;
-        *self.settings_source.lock().map_err(err)? = Some(source);
         let mut count = 0;
         let mut bytes = 0;
         let updates = self.updates.clear_idle_cache()?;
@@ -120,7 +117,7 @@ impl Pilot {
             }
         }
         let mut store = self.store.lock().map_err(err)?;
-        store.prices = storage::load_prices(&self.root);
+        store.set_prices(storage::load_prices(&self.root));
         // Apply the explicit current storage policy without deleting records.
         store.limit = (self.settings.trace_warning_gb * 1024.0f64.powi(3)) as u64;
         store.auto_cleanup = self.settings.trace_auto_cleanup;

@@ -18,6 +18,7 @@ const APP_FILE: &str = "XwX Deck.exe";
 extern "system" {
     fn GetSystemDirectoryW(path: *mut u16, length: u32) -> u32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn WaitForSingleObject(handle: *mut c_void, timeout: u32) -> u32;
     fn GetLastError() -> u32;
@@ -303,23 +304,66 @@ fn check_unregistered_target(target: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn check_target(target: &Path, uninstall: bool) -> Result<()> {
+const RUNNING: &str = "XwX Deck 仍在运行，请退出后重试。";
+
+fn check_target(
+    target: &Path,
+    uninstall: bool,
+    legacy: bool,
+    previous_install: bool,
+    confirmed: bool,
+) -> Result<()> {
     if !target.is_absolute() || target.file_name().and_then(|s| s.to_str()) != Some(APP_FILE) {
         return Err("无效安装目标".into());
     }
-    if other_instance(target) {
-        return Err(
-            "此目录中的 XwX Deck 仍在运行，请从托盘退出后再次点击安装；配置和数据保留。".into(),
-        );
-    }
     if uninstall {
         registered_target(target)?;
+    } else if legacy {
+        legacy_product(target)?;
+    } else if previous_install {
+        if !target.exists() || check_unregistered_target(target).is_err() {
+            return Ok(());
+        }
     } else {
-        // Manual Setup replaces the selected program files regardless of the
-        // installed version or stale registration. User data is never removed.
         check_unregistered_target(target)?;
     }
+    let running = instances(target)?;
+    if running.is_empty() {
+        return Ok(());
+    }
+    if uninstall || !confirmed {
+        return Err(RUNNING.into());
+    }
+    for pid in running {
+        stop_instance(pid, target)?;
+    }
+    if !instances(target)?.is_empty() {
+        return Err(RUNNING.into());
+    }
     Ok(())
+}
+
+fn write_utf16le(path: &str, text: &str) -> std::io::Result<()> {
+    let bytes = text
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    fs::write(path, bytes)
+}
+
+fn target_display_version(target: &Path) -> Option<String> {
+    let raw = version_field(target, "ProductVersion").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 fn finish_uninstall(target: &Path) -> Result<()> {
     registered_target(target)?;
@@ -358,6 +402,102 @@ fn finish_uninstall(target: &Path) -> Result<()> {
         let _ = owned_shortcut(target, true, slot, true)?;
     }
     Ok(())
+}
+fn remove_dir_contents_safe(dir: &Path) -> Result<()> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("无法读取目录 {}：{e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            if meta.is_dir() {
+                fs::remove_dir(&path).map_err(|e| e.to_string())?;
+            } else {
+                fs::remove_file(&path).map_err(|e| e.to_string())?;
+            }
+        } else if meta.is_dir() {
+            remove_dir_contents_safe(&path)?;
+            fs::remove_dir(&path).map_err(|e| e.to_string())?;
+        } else {
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+fn remove_owned_directory(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("无法检查目录 {}：{error}", path.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!("跳过非目录或符号链接：{}", path.display()));
+            }
+        }
+    }
+    remove_dir_contents_safe(path)?;
+    fs::remove_dir(path).map_err(|e| format!("无法删除目录 {}：{e}", path.display()))
+}
+fn purge_setup_data_at(
+    install_dir: &Path,
+    data_roots: &[PathBuf],
+    local_app_data: Option<&Path>,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    let mut try_remove = |path: &Path| {
+        if let Err(error) = remove_owned_directory(path) {
+            errors.push(error);
+        }
+    };
+    try_remove(&install_dir.join("XwXTrace"));
+    for root in data_roots {
+        try_remove(root);
+    }
+    if let Some(local) = local_app_data {
+        let app_local = local.join("XwX Deck");
+        for sub in ["tool-cache", "device-tool", "EBWebView"] {
+            try_remove(&app_local.join(sub));
+        }
+        if app_local.is_dir()
+            && fs::symlink_metadata(&app_local).is_ok_and(|m| !m.file_type().is_symlink())
+        {
+            let _ = fs::remove_dir(&app_local);
+        }
+        let webview_local = local.join("app.xwxdeck.desktop");
+        try_remove(&webview_local.join("EBWebView"));
+        if webview_local.is_dir()
+            && fs::symlink_metadata(&webview_local).is_ok_and(|m| !m.file_type().is_symlink())
+        {
+            let _ = fs::remove_dir(&webview_local);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
+    }
+}
+fn purge_setup_data(target: &Path) -> Result<()> {
+    if !target.is_absolute() || target.file_name().and_then(|s| s.to_str()) != Some(APP_FILE) {
+        return Err("无效卸载目标".into());
+    }
+    if other_instance(target) {
+        return Err("程序仍在运行，未删除配置与数据".into());
+    }
+    let install_dir = target.parent().ok_or("无效安装目录")?;
+    let mut data_roots = Vec::new();
+    if let Ok((active_root, _)) = crate::edition::default_data_root() {
+        data_roots.push(active_root);
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        let canonical_data = PathBuf::from(appdata).join(crate::edition::config::DATA_DIRECTORY);
+        if !data_roots.iter().any(|p| same_path(p, &canonical_data)) {
+            data_roots.push(canonical_data);
+        }
+    }
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    purge_setup_data_at(install_dir, &data_roots, local_app_data.as_deref())
 }
 #[derive(Clone, Copy)]
 enum ShortcutSlot {
@@ -478,7 +618,7 @@ fn hash(path: &Path) -> Result<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
-pub fn spawn(source: &Path, expected: &str, version: &str) -> Result<()> {
+pub fn spawn(source: &Path, expected: &str, version: &str, launch_hidden: bool) -> Result<()> {
     let installed = installation().ok_or("当前程序不是已登记的 Setup 安装，未自动安装")?;
     validate(source, version)?;
     if hash(source)? != expected {
@@ -501,6 +641,9 @@ pub fn spawn(source: &Path, expected: &str, version: &str) -> Result<()> {
         .arg(version)
         .arg("--parent-pid")
         .arg(std::process::id().to_string());
+    if launch_hidden {
+        command.arg("--launch-hidden");
+    }
     // Resolve before changing working directories; preserve the caller's root.
     if let Some((flag, root)) = launch_root()? {
         command.arg(flag).arg(root);
@@ -537,42 +680,87 @@ fn wait_parent(pid: u32) -> Result<()> {
     }
 }
 fn other_instance(target: &Path) -> bool {
+    instances(target).map_or(true, |pids| !pids.is_empty())
+}
+
+fn matches_image(handle: *mut c_void, target: &Path) -> bool {
+    let mut name = vec![0u16; 32768];
+    let mut size = name.len() as u32;
+    let result = unsafe { QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut size) };
+    result != 0
+        && same_path(
+            &PathBuf::from(String::from_utf16_lossy(&name[..size as usize])),
+            target,
+        )
+}
+
+fn instances(target: &Path) -> Result<Vec<u32>> {
     let mut pids = vec![0u32; 32768];
     let mut needed = 0;
     if unsafe { K32EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut needed) } == 0 {
-        return true;
+        return Err(format!(
+            "无法检查运行中的程序：{}",
+            std::io::Error::last_os_error()
+        ));
     }
-    for pid in pids
-        .into_iter()
-        .take(needed as usize / 4)
-        .filter(|p| *p != std::process::id())
-    {
+    pids.truncate(needed as usize / 4);
+    pids.retain(|&pid| {
+        if pid == std::process::id() {
+            return false;
+        }
         let handle = unsafe { OpenProcess(0x1000, 0, pid) };
         if handle.is_null() {
-            continue;
+            return false;
         }
-        let mut name = vec![0u16; 32768];
-        let mut size = name.len() as u32;
-        let result = unsafe { QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut size) };
+        let matched = matches_image(handle, target);
         unsafe {
             CloseHandle(handle);
         }
-        if result != 0
-            && same_path(
-                &PathBuf::from(String::from_utf16_lossy(&name[..size as usize])),
-                target,
-            )
-        {
-            return true;
+        matched
+    });
+    Ok(pids)
+}
+
+fn stop_instance(pid: u32, target: &Path) -> Result<()> {
+    // Recheck the path on the termination handle in case Windows reused the PID.
+    let handle = unsafe { OpenProcess(0x1000 | 0x00100000 | 1, 0, pid) };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(87) {
+            return Ok(());
         }
+        return Err(format!("无法关闭 XwX Deck：{error}。请从托盘退出后重试。"));
     }
-    false
+    let result = if !matches_image(handle, target) {
+        Ok(())
+    } else if unsafe { TerminateProcess(handle, 1) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if unsafe { WaitForSingleObject(handle, 0) } == 0 {
+            Ok(())
+        } else {
+            Err(format!("无法关闭 XwX Deck：{error}。请从托盘退出后重试。"))
+        }
+    } else {
+        match unsafe { WaitForSingleObject(handle, 10000) } {
+            0 => Ok(()),
+            258 => Err("等待 XwX Deck 退出超时，请重试。".into()),
+            _ => Err(format!(
+                "等待 XwX Deck 退出失败：{}",
+                std::io::Error::last_os_error()
+            )),
+        }
+    };
+    unsafe {
+        CloseHandle(handle);
+    }
+    result
 }
 pub fn worker() -> Option<i32> {
     for flag in [
         "--check-setup-target",
         "--check-setup-uninstall",
         "--finish-setup-uninstall",
+        "--purge-setup-data",
         "--check-setup-shortcut",
         "--check-setup-alternate-shortcut",
         "--check-setup-desktop-shortcut",
@@ -588,6 +776,8 @@ pub fn worker() -> Option<i32> {
                 remove_legacy(&target)
             } else if flag == "--finish-setup-uninstall" {
                 finish_uninstall(&target)
+            } else if flag == "--purge-setup-data" {
+                purge_setup_data(&target)
             } else if flag == "--check-setup-payload" {
                 std::env::current_exe()
                     .map_err(|e| e.to_string())
@@ -619,29 +809,47 @@ pub fn worker() -> Option<i32> {
                     }
                 })
             } else {
-                check_target(&target, flag == "--check-setup-uninstall")
+                check_target(
+                    &target,
+                    flag == "--check-setup-uninstall",
+                    std::env::args().any(|a| a == "--legacy-msi"),
+                    std::env::args().any(|a| a == "--previous-install"),
+                    std::env::args().any(|a| a == "--setup-close-confirmed"),
+                )
             };
             return Some(match result {
                 Ok(()) => 0,
                 Err(e) => {
                     if flag == "--check-setup-target" {
                         if let Some(path) = crate::argument("--setup-error-file") {
-                            let bytes = e
-                                .encode_utf16()
-                                .flat_map(u16::to_le_bytes)
-                                .collect::<Vec<_>>();
-                            if let Err(error) = fs::write(path, bytes) {
+                            if let Err(error) = write_utf16le(&path, &e) {
                                 eprintln!("无法记录安装检查结果：{error}");
+                            }
+                        }
+                        if e == RUNNING {
+                            if let Some(path) = crate::argument("--setup-version-file") {
+                                if let Some(version) = target_display_version(&target) {
+                                    if let Err(error) = write_utf16le(&path, &version) {
+                                        eprintln!("无法记录运行中版本：{error}");
+                                    }
+                                }
                             }
                         }
                     }
                     eprintln!("{e}");
-                    1
+                    if flag == "--check-setup-target" && e == RUNNING {
+                        3
+                    } else {
+                        1
+                    }
                 }
             });
         }
     }
     let source = crate::argument("--install-setup-update")?;
+    let mut parent_exited = false;
+    let mut installed = false;
+    let mut original_target: Option<(PathBuf, String)> = None;
     let result = (|| -> Result<Value> {
         let source = PathBuf::from(source);
         let target = PathBuf::from(crate::argument("--replace-executable").ok_or("缺少更新目标")?);
@@ -664,14 +872,24 @@ pub fn worker() -> Option<i32> {
         // Helpers run outside INSTALLDIR, so verify its registered target directly.
         registered_target(&target)?;
         wait_parent(pid)?;
-        if other_instance(&target) {
-            return Err("旧程序仍运行，未执行 Setup 更新".into());
+        parent_exited = true;
+        // Brief settle wait so short-lived CLI helpers (e.g. --native-auth-token)
+        // finish exiting instead of aborting the unattended Setup upgrade.
+        for attempt in 0..25 {
+            if !other_instance(&target) {
+                break;
+            }
+            if attempt == 24 {
+                return Err("旧程序仍运行，未执行 Setup 更新".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
+        let previous_hash = hash(&target)?;
+        original_target = Some((target.clone(), previous_hash.clone()));
         validate(&source, &version)?;
         if hash(&source)? != expected {
             return Err("Setup 安装包已被修改".into());
         }
-        let previous_hash = hash(&target)?;
         let backup = target.with_extension(format!("exe.previous-{}", &previous_hash[..16]));
         // Preserve the executable before NSIS removes its temporary rollback files.
         // Never replace an existing recovery copy or automatically launch an old version.
@@ -714,6 +932,7 @@ pub fn worker() -> Option<i32> {
         {
             return Err("Setup 更新后版本或程序文件不匹配".into());
         }
+        installed = true;
         let backup = target.with_extension(format!("exe.previous-{}", &previous_hash[..16]));
         if hash(&backup)? != previous_hash {
             return Err("安装前恢复备份校验失败".into());
@@ -728,12 +947,44 @@ pub fn worker() -> Option<i32> {
         Err(e) => json!({"status":"error","error":e}),
     };
     save_result(&value);
+    if result.is_err() && parent_exited && !installed {
+        if let Some((target, expected_old)) = original_target {
+            if !other_instance(&target) && hash(&target).as_deref() == Ok(expected_old.as_str()) {
+                let mut command = Command::new(&target);
+                if let Some(parent) = target.parent() {
+                    command.current_dir(parent);
+                }
+                if std::env::args().any(|a| a == "--launch-hidden") {
+                    command.arg("--launch-hidden");
+                }
+                if let Ok(Some((flag, root))) = launch_root() {
+                    if flag != "--pilot-root"
+                        || fs::read_to_string(root.join(".xwx-rust-pilot"))
+                            .ok()
+                            .as_deref()
+                            == Some("isolated-rust-pilot-v1\n")
+                    {
+                        command.arg(flag).arg(root);
+                    }
+                }
+                let _ = command
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(0x08000000)
+                    .spawn();
+            }
+        }
+    }
     Some(if result.is_ok() { 0 } else { 1 })
 }
 
 fn restart(target: &Path) -> Result<u32> {
     let mut command = Command::new(target);
     command.current_dir(target.parent().ok_or("无效安装目录")?);
+    if std::env::args().any(|a| a == "--launch-hidden") {
+        command.arg("--launch-hidden");
+    }
     if let Some((flag, root)) = launch_root()? {
         if flag == "--pilot-root"
             && fs::read_to_string(root.join(".xwx-rust-pilot"))
@@ -894,5 +1145,114 @@ mod legacy_tests {
         ] {
             assert!(!super::valid_product_code(code));
         }
+    }
+
+    #[test]
+    fn purge_setup_data_removes_only_owned_directories_and_preserves_unrelated_files() {
+        let root = std::env::temp_dir().join(format!(
+            "xwx-purge-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let install_dir = root.join("install");
+        let trace_dir = install_dir.join("XwXTrace").join("traces");
+        let unrelated_in_install = install_dir.join("user-notes.txt");
+        let data_root = root.join("roaming").join("xwxdeck");
+        let local_root = root.join("local");
+        let local_app = local_root.join("XwX Deck");
+        let preserved_local = local_app.join("unrelated-local-file.key");
+        let tool_cache = local_app.join("tool-cache").join("abc");
+        let device_tool = local_app.join("device-tool");
+        let local_webview = local_app.join("EBWebView");
+        let appid_webview = local_root.join("app.xwxdeck.desktop").join("EBWebView");
+
+        for dir in [
+            &trace_dir,
+            &data_root,
+            &tool_cache,
+            &device_tool,
+            &local_webview,
+            &appid_webview,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(trace_dir.join("session.jsonl"), b"{}").unwrap();
+        fs::write(&unrelated_in_install, b"keep-me").unwrap();
+        fs::write(data_root.join("settings.json"), b"{}").unwrap();
+        fs::write(&preserved_local, b"keep-unrelated-local-file").unwrap();
+        fs::write(tool_cache.join("xwx-device.exe"), b"bin").unwrap();
+        fs::write(device_tool.join("adb.exe"), b"bin").unwrap();
+        fs::write(local_webview.join("cache.dat"), b"cache").unwrap();
+        fs::write(appid_webview.join("cache.dat"), b"cache").unwrap();
+
+        purge_setup_data_at(
+            &install_dir,
+            std::slice::from_ref(&data_root),
+            Some(&local_root),
+        )
+        .unwrap();
+
+        assert!(!install_dir.join("XwXTrace").exists());
+        assert!(!data_root.exists());
+        assert!(!local_app.join("tool-cache").exists());
+        assert!(!local_app.join("device-tool").exists());
+        assert!(!local_app.join("EBWebView").exists());
+        assert!(!local_root.join("app.xwxdeck.desktop").exists());
+        // Unrelated files in install dir and LOCALAPPDATA container must survive.
+        assert_eq!(fs::read(&unrelated_in_install).unwrap(), b"keep-me");
+        assert_eq!(
+            fs::read(&preserved_local).unwrap(),
+            b"keep-unrelated-local-file"
+        );
+
+        // When no unrelated file remains in LOCALAPPDATA\XwX Deck, the empty container is removed.
+        fs::remove_file(&preserved_local).unwrap();
+        purge_setup_data_at(&install_dir, &[data_root], Some(&local_root)).unwrap();
+        assert!(!local_app.exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn purge_setup_data_refuses_symlink_or_non_directory_target() {
+        let root = std::env::temp_dir().join(format!(
+            "xwx-purge-file-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let install_dir = root.join("install");
+        fs::create_dir_all(&install_dir).unwrap();
+        // A regular file named XwXTrace is refused rather than silently deleted.
+        let non_dir = install_dir.join("XwXTrace");
+        fs::write(&non_dir, b"not-a-directory").unwrap();
+        let err = purge_setup_data_at(&install_dir, &[], None).unwrap_err();
+        assert!(err.contains("跳过非目录或符号链接"));
+        assert_eq!(fs::read(&non_dir).unwrap(), b"not-a-directory");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn previous_install_check_ignores_missing_or_foreign_files() {
+        let root = std::env::temp_dir().join(format!(
+            "xwx-prev-check-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join(APP_FILE);
+        assert!(check_target(&target, false, false, true, false).is_ok());
+        fs::write(&target, b"unrelated executable bytes").unwrap();
+        assert!(check_target(&target, false, false, true, false).is_ok());
+        assert!(check_target(&target, false, false, false, false).is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 }

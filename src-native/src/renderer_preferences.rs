@@ -342,6 +342,15 @@ pub async fn load(root: &Path, keys: &[String]) -> Result<Value> {
             .retain(|k, _| keys.contains(k));
         return Ok(report);
     }
+    let source = root.join("Local Storage/leveldb");
+    physical(&source)?;
+    match fs::symlink_metadata(&source) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({"version":1,"status":"absent","values":{}}));
+        }
+        Err(_) => return Err("无法检查旧版界面偏好目录".into()),
+    }
     let encoded = base64::engine::general_purpose::STANDARD
         .encode(serde_json::to_vec(keys).map_err(|_| "无法准备偏好迁移")?);
     let mut command =
@@ -352,7 +361,7 @@ pub async fn load(root: &Path, keys: &[String]) -> Result<Value> {
     command.arg("--pilot-root").arg(root);
     let mut child = command
         .arg("--legacy-renderer-worker")
-        .arg(root.join("Local Storage/leveldb"))
+        .arg(&source)
         .arg("--renderer-keys")
         .arg(encoded)
         .stdin(std::process::Stdio::null())

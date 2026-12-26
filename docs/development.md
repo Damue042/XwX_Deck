@@ -54,12 +54,12 @@ macOS 使用 `npm run build:native:mac:signed` 构建签名候选。
 
 ## 独立运行边界
 
-- 当前源码版本：`1.0.1`。
+- 当前源码版本：`1.1.0`。
 - 应用 ID：`app.xwxdeck.desktop`。
 - 数据目录命名空间：`xwx-deck`。
 - Gateway 固定地址：`127.0.0.1:45233`；隔离验收使用临时端口。
 - 更新渠道：独立 GitHub Releases。
 
-客户端配置同步从用户选择的目录读取指令、技能和代理。工具页提供 Excel 转 Markdown 和 Android、iOS 真机调试。ChatGPT 对话诊断仍未开放。
+客户端配置同步从用户选择的目录读取指令、技能和代理，支持 Claude、Codex、Antigravity 和 Kiro 的同步、差异预览与模型映射。工具页内置文档转 Markdown（Excel / CSV 与自建飞书应用导出）、Android / iOS / 鸿蒙真机调试（含悬浮窗与客户端 MCP 接入）以及自填个人密钥的 HeroSMS。诊断与修复提供本地环境检查（Doctor）。ChatGPT 对话诊断仍未开放。
 应用身份与数据目录保持稳定。
 维护范围见 [仓库边界](repository-boundary.md)。

@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 #[derive(Clone)]
 pub(crate) struct Updates {
     inner: Arc<std::sync::Mutex<Update>>,
+    events: tokio::sync::watch::Sender<Value>,
     root: PathBuf,
 }
 struct Update {
@@ -14,6 +15,7 @@ struct Update {
     manifest: Value,
     generation: u64,
     installing: bool,
+    declined_version: Option<String>,
 }
 #[cfg(target_os = "macos")]
 pub(crate) struct InstallLease(Updates);
@@ -49,6 +51,53 @@ fn validate_url(value: &str) -> Result<reqwest::Url> {
 }
 fn windows_installer(name: &str) -> bool {
     name == "XwX Deck Setup.exe" || name.ends_with("-setup.exe")
+}
+fn current_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+fn current_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    }
+}
+fn artifact_identity(manifest: &Value, portable: bool) -> Option<Value> {
+    if !source::release_supported(manifest) {
+        return None;
+    }
+    let platform = current_platform();
+    let arch = current_arch();
+    let artifact = manifest["files"].as_array()?.iter().find(|f| {
+        f["platform"] == platform
+            && f["arch"] == arch
+            && artifact_extension_matches(text(f, "name"), platform, portable)
+    })?;
+    let parsed = reqwest::Url::parse(text(artifact, "url")).ok()?;
+    Some(json!({
+        "version": manifest["version"],
+        "name": artifact["name"],
+        "size": artifact["size"],
+        "sha256": artifact["sha256"].as_str().map(str::to_lowercase),
+        "fileId": artifact["fileId"],
+        "path": parsed.path(),
+        "query": parsed.query(),
+    }))
+}
+fn same_selected_artifact(latest: &Value, selected: &Value, portable: bool) -> bool {
+    match (
+        artifact_identity(latest, portable),
+        artifact_identity(selected, portable),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 fn artifact_extension_matches(name: &str, platform: &str, portable: bool) -> bool {
     if platform == "windows" {
@@ -112,9 +161,12 @@ impl Updates {
         #[cfg(target_os = "windows")]
         let state = {
             let mut state = state;
-            if let Some(error) = crate::windows_setup::previous_error(&root) {
+            if let Some(error) = crate::windows_setup::previous_error(&root)
+                .or_else(|| crate::portable_update::previous_error(&root))
+            {
                 state["status"] = json!("error");
                 state["error"] = json!(error);
+                state["lastInstallError"] = json!(error);
             }
             state
         };
@@ -136,19 +188,57 @@ impl Updates {
                 }
             }
         }
+        let declined_version = read(&root.join("declined-update.json"))
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["version"].as_str().map(str::to_owned));
+        let (events, _) = tokio::sync::watch::channel(state.clone());
         Self {
             root,
+            events,
             inner: Arc::new(std::sync::Mutex::new(Update {
                 state,
                 artifact: Value::Null,
                 manifest: Value::Null,
                 generation: 0,
                 installing: false,
+                declined_version,
             })),
         }
     }
     pub fn state(&self) -> Value {
         self.inner.lock().unwrap().state.clone()
+    }
+    pub fn is_declined(&self, version: &str) -> bool {
+        !version.is_empty()
+            && self
+                .inner
+                .lock()
+                .ok()
+                .and_then(|inner| inner.declined_version.clone())
+                .as_deref()
+                == Some(version)
+    }
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<Value> {
+        self.events.subscribe()
+    }
+    fn notify(&self, state: &Value) {
+        if state["status"] == "error" {
+            let msg = state["error"].as_str().unwrap_or("更新流程发生错误");
+            let _ = crate::core::app_diagnostics::Log::new(self.root.clone()).record(
+                "updates",
+                "update_error",
+                "error",
+                &crate::core::app_diagnostics::redact_text(msg),
+                json!({
+                    "channel": state["channel"],
+                    "targetVersion": state["latestVersion"],
+                    "installMode": state["installMode"],
+                }),
+            );
+        }
+        let _ = self.events.send(state.clone());
     }
     #[cfg(target_os = "macos")]
     pub fn claim_install(&self) -> Result<InstallLease> {
@@ -205,6 +295,53 @@ impl Updates {
     pub async fn check_background(&self) -> Result<Value> {
         self.check_inner(true).await
     }
+    /// Used only after automatic install retries for the current `ready`
+    /// artifact are exhausted: checks whether a newer/replaced release has been
+    /// published without disturbing a valid matching `ready` download.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub async fn check_newer_if_ready(&self) -> Result<Value> {
+        let (selected, portable, generation) = {
+            let inner = self.inner.lock().unwrap();
+            if inner.installing || inner.state["status"] != "ready" {
+                return Ok(inner.state.clone());
+            }
+            (
+                inner.manifest.clone(),
+                inner.state["portable"] == true,
+                inner.generation,
+            )
+        };
+        let Ok(latest) = self.manifest().await else {
+            return Ok(self.state());
+        };
+        if same_selected_artifact(&latest, &selected, portable) {
+            return Ok(self.state());
+        }
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.installing
+                || inner.generation != generation
+                || inner.state["status"] != "ready"
+            {
+                return Ok(inner.state.clone());
+            }
+        }
+        self.check_inner(false).await
+    }
+    fn clear_download_fields(state: &mut Value) {
+        if let Some(obj) = state.as_object_mut() {
+            for key in [
+                "downloadPath",
+                "percent",
+                "transferred",
+                "total",
+                "bytesPerSecond",
+                "background",
+            ] {
+                obj.remove(key);
+            }
+        }
+    }
     async fn check_inner(&self, background: bool) -> Result<Value> {
         let Some(generation) = self.begin_check(background) else {
             return Ok(self.state());
@@ -220,22 +357,16 @@ impl Updates {
                 inner.state["status"] = json!("error");
                 inner.state["error"] = json!(e);
                 inner.state["updateAvailable"] = json!(false);
+                Self::clear_download_fields(&mut inner.state);
                 inner.artifact = Value::Null;
-                return Ok(inner.state.clone());
+                let next = inner.state.clone();
+                drop(inner);
+                self.notify(&next);
+                return Ok(next);
             }
         };
-        let platform = if cfg!(target_os = "macos") {
-            "darwin"
-        } else if cfg!(target_os = "windows") {
-            "windows"
-        } else {
-            "linux"
-        };
-        let arch = if cfg!(target_arch = "aarch64") {
-            "arm64"
-        } else {
-            "x64"
-        };
+        let platform = current_platform();
+        let arch = current_arch();
         let newer = source::release_supported(&manifest)
             && version(text(&manifest, "version")) > version(text(&inner.state, "currentVersion"));
         let artifact = manifest["files"]
@@ -272,7 +403,11 @@ impl Updates {
         {
             inner.state["status"] = json!("error");
             inner.state["error"] = json!("缺少当前平台可校验的制品");
-            return Ok(inner.state.clone());
+            Self::clear_download_fields(&mut inner.state);
+            let next = inner.state.clone();
+            drop(inner);
+            self.notify(&next);
+            return Ok(next);
         }
         inner.state["status"] = json!(if newer { "available" } else { "up-to-date" });
         inner.state["updateAvailable"] = json!(newer);
@@ -282,10 +417,13 @@ impl Updates {
         inner.state["size"] = artifact["size"].clone();
         inner.state["sha256"] = artifact["sha256"].clone();
         inner.state.as_object_mut().unwrap().remove("error");
-        inner.state.as_object_mut().unwrap().remove("background");
+        Self::clear_download_fields(&mut inner.state);
         inner.artifact = artifact;
         inner.manifest = manifest;
-        Ok(inner.state.clone())
+        let next = inner.state.clone();
+        drop(inner);
+        self.notify(&next);
+        Ok(next)
     }
     pub fn cancel(&self) -> Result<Value> {
         let mut inner = self.inner.lock().unwrap();
@@ -298,14 +436,17 @@ impl Updates {
             &self.root.join("declined-update.json"),
             &json!({"version":declined}).to_string(),
         )?;
+        inner.declined_version = declined.as_str().map(str::to_owned);
         inner.state["status"] = json!(if inner.state["updateAvailable"] == true {
             "available"
         } else {
             "idle"
         });
-        inner.state.as_object_mut().unwrap().remove("percent");
-        inner.state.as_object_mut().unwrap().remove("background");
-        Ok(inner.state.clone())
+        Self::clear_download_fields(&mut inner.state);
+        let next = inner.state.clone();
+        drop(inner);
+        self.notify(&next);
+        Ok(next)
     }
     pub fn download(&self) -> Result<Value> {
         self.download_with(false)
@@ -335,6 +476,10 @@ impl Updates {
                 inner.state["background"] = json!(true);
             } else {
                 inner.state.as_object_mut().unwrap().remove("background");
+                if inner.declined_version.as_deref() == Some(text(&inner.state, "targetVersion")) {
+                    inner.declined_version = None;
+                    let _ = fs::remove_file(self.root.join("declined-update.json"));
+                }
             }
             (
                 inner.artifact.clone(),
@@ -344,11 +489,14 @@ impl Updates {
             )
         };
         let this = self.clone();
+        this.notify(&this.state());
+        let portable = this.state()["portable"] == true;
         tokio::spawn(async move {
             let directory = this.root.join("updates");
             let temp = directory.join(format!("download-{generation}.part"));
             let result = async {
-                if this.manifest().await? != selected {
+                let latest = this.manifest().await?;
+                if !same_selected_artifact(&latest, &selected, portable) {
                     return Err("更新源或版本已更改，请重新检查；未继续下载".into());
                 }
                 if this.inner.lock().unwrap().generation != generation {
@@ -378,6 +526,7 @@ impl Updates {
                 let mut size = 0u64;
                 let expected = artifact["size"].as_u64().ok_or("无效更新大小")?;
                 let start = millis();
+                let mut last_notify = 0u128;
                 while let Some(chunk) = stream.next().await {
                     let chunk = chunk.map_err(|_| "更新下载中断".to_string())?;
                     if this.inner.lock().unwrap().generation != generation {
@@ -390,13 +539,21 @@ impl Updates {
                     use std::io::Write;
                     file.write_all(&chunk).map_err(err)?;
                     hash.update(&chunk);
-                    let mut inner = this.inner.lock().unwrap();
-                    inner.state["transferred"] = json!(size);
-                    inner.state["total"] = json!(expected);
-                    inner.state["percent"] = json!(100.0 * size as f64 / expected as f64);
-                    inner.state["bytesPerSecond"] = json!(
-                        size as f64 / (millis().saturating_sub(start).max(1) as f64 / 1000.0)
-                    );
+                    let now = millis();
+                    let snapshot = {
+                        let mut inner = this.inner.lock().unwrap();
+                        inner.state["transferred"] = json!(size);
+                        inner.state["total"] = json!(expected);
+                        inner.state["percent"] = json!(100.0 * size as f64 / expected as f64);
+                        inner.state["bytesPerSecond"] =
+                            json!(size as f64 / (now.saturating_sub(start).max(1) as f64 / 1000.0));
+                        (now.saturating_sub(last_notify) >= 150 || size == expected)
+                            .then(|| inner.state.clone())
+                    };
+                    if let Some(snapshot) = snapshot {
+                        last_notify = now;
+                        this.notify(&snapshot);
+                    }
                 }
                 let digest = format!("{:x}", hash.finalize());
                 if size != expected || digest != text(&artifact, "sha256").to_lowercase() {
@@ -414,29 +571,56 @@ impl Updates {
                         ".exe"
                     }
                 ));
-                let mut inner = this.inner.lock().unwrap();
-                if inner.generation != generation {
-                    return Err("下载已取消".into());
-                }
-                fs::rename(&temp, &path).map_err(err)?;
-                inner.state["status"] = json!("ready");
-                inner.state["downloadPath"] = json!(path);
+                let next = {
+                    let mut inner = this.inner.lock().unwrap();
+                    if inner.generation != generation {
+                        return Err("下载已取消".into());
+                    }
+                    fs::rename(&temp, &path).map_err(err)?;
+                    inner.state["status"] = json!("ready");
+                    inner.state["downloadPath"] = json!(path);
+                    inner.state.clone()
+                };
+                this.notify(&next);
                 Ok::<_, String>(())
             }
             .await;
             if let Err(e) = result {
                 let _ = fs::remove_file(&temp);
-                let mut inner = this.inner.lock().unwrap();
-                if inner.generation == generation {
-                    inner.state["status"] = json!("error");
-                    inner.state["error"] = json!(e);
+                let next = {
+                    let mut inner = this.inner.lock().unwrap();
+                    if inner.generation == generation {
+                        inner.state["status"] = json!("error");
+                        inner.state["error"] = json!(e);
+                        Some(inner.state.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(next) = next {
+                    this.notify(&next);
                 }
             }
         });
         Ok(self.state())
     }
+    /// Resets a broken/quarantined local `ready` download back to `available`
+    /// so automatic updates can cleanly re-download on the next retry.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub fn reset_ready_to_available(&self) {
+        let next = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.installing || inner.state["status"] != "ready" {
+                return;
+            }
+            inner.state["status"] = json!("available");
+            Self::clear_download_fields(&mut inner.state);
+            inner.state.clone()
+        };
+        self.notify(&next);
+    }
     pub async fn installer(&self) -> Result<PathBuf> {
-        let (path, selected) = {
+        let (path, selected, artifact, portable) = {
             let inner = self.inner.lock().unwrap();
             if inner.state["status"] != "ready" {
                 return Err("请先下载并校验更新".into());
@@ -444,41 +628,52 @@ impl Updates {
             (
                 PathBuf::from(text(&inner.state, "downloadPath")),
                 inner.manifest.clone(),
+                inner.artifact.clone(),
+                inner.state["portable"] == true,
             )
         };
         let latest = self.manifest().await?;
-        if latest != selected {
+        if !same_selected_artifact(&latest, &selected, portable) {
             self.check().await?;
             return Err("更新版本已变化，请重新确认并下载".into());
         }
-        if path.parent() != Some(self.root.join("updates").as_path()) {
-            return Err("安装包路径不匹配".into());
-        }
-        let metadata = fs::symlink_metadata(&path).map_err(err)?;
-        if metadata.file_type().is_symlink() {
-            return Err("安装包不允许符号链接".into());
-        }
-        let artifact = self.inner.lock().unwrap().artifact.clone();
-        let mut hash = Sha256::new();
-        use std::io::Read;
-        let mut file = fs::File::open(&path).map_err(err)?;
-        let mut buffer = [0u8; 65536];
-        loop {
-            let n = file.read(&mut buffer).map_err(err)?;
-            if n == 0 {
-                break;
+        let updates_dir = self.root.join("updates");
+        let expected_sha = text(&artifact, "sha256").to_lowercase();
+        let expected_size = artifact["size"].as_u64().unwrap_or(0);
+        let expected_version = text(&selected, "version").to_owned();
+        let verified_path = path.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if verified_path.parent() != Some(updates_dir.as_path()) {
+                return Err("安装包路径不匹配".into());
             }
-            hash.update(&buffer[..n]);
-        }
-        if format!("{:x}", hash.finalize()) != text(&artifact, "sha256").to_lowercase()
-            || metadata.len() != artifact["size"].as_u64().unwrap_or(0)
-        {
-            return Err("安装包已被修改，未打开".into());
-        }
-        #[cfg(target_os = "windows")]
-        if self.state()["portable"] != true {
-            crate::windows_setup::validate(&path, text(&selected, "version"))?;
-        }
+            let metadata = fs::symlink_metadata(&verified_path).map_err(err)?;
+            if metadata.file_type().is_symlink() {
+                return Err("安装包不允许符号链接".into());
+            }
+            let mut hash = Sha256::new();
+            use std::io::Read;
+            let mut file = fs::File::open(&verified_path).map_err(err)?;
+            let mut buffer = [0u8; 65536];
+            loop {
+                let n = file.read(&mut buffer).map_err(err)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buffer[..n]);
+            }
+            if format!("{:x}", hash.finalize()) != expected_sha || metadata.len() != expected_size {
+                return Err("安装包已被修改，未打开".into());
+            }
+            #[cfg(target_os = "windows")]
+            if !portable {
+                crate::windows_setup::validate(&verified_path, &expected_version)?;
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = expected_version;
+            Ok(())
+        })
+        .await
+        .map_err(err)??;
         Ok(path)
     }
 }

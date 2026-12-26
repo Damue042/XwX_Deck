@@ -5,28 +5,42 @@ import { join } from 'node:path';
 
 const files = new Set(['docs/shared-core-sync.json', 'package.json', 'package-lock.json', 'tsconfig.json', 'tools/build/esbuild.config.mjs', 'esbuild.config.mjs', 'THIRD_PARTY_NOTICES.md', 'release-contract.json', 'LICENSE', 'NOTICE', 'docs/licenses/third-party-notices.md', 'tools/icons/generate-macos-dmg-background.swift']);
 const prefixes = ['src/', 'src-native/', 'assets/', 'tools/', 'web/site/', 'docs/licenses/'];
+async function mapConcurrent(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function runner() {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await worker(items[index], index);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runner));
+  return results;
+}
+
 export async function sourceFingerprint(root) {
   const paths = [...new Set(execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).split('\0').filter(path => path && (files.has(path) || prefixes.some(prefix => path.startsWith(prefix)))))].sort();
-  const entries = [];
-  const checkedDirectories = new Set();
+  // Git may enumerate files through a Windows junction as ordinary paths.
+  // Check ancestors as well as the leaf so such inputs cannot escape root.
+  const directories = new Set();
   for (const path of paths) {
-    // Git may enumerate files through a Windows junction as ordinary paths.
-    // Check ancestors as well as the leaf so such inputs cannot escape root.
     const segments = path.split('/');
     for (let depth = 1; depth < segments.length; depth++) {
-      const directory = segments.slice(0, depth).join('/');
-      if (checkedDirectories.has(directory)) continue;
-      const meta = await lstat(join(root, directory)).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-      if (meta?.isSymbolicLink()) throw Error('原生构建输入不是普通文件：' + path);
-      checkedDirectories.add(directory);
+      directories.add(segments.slice(0, depth).join('/'));
     }
+  }
+  await mapConcurrent([...directories], 64, async directory => {
+    const meta = await lstat(join(root, directory)).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+    if (meta?.isSymbolicLink()) throw Error('原生构建输入不是普通文件：' + directory);
+  });
+  const entries = await mapConcurrent(paths, 64, async path => {
     const absolute = join(root, path);
     let meta;
-    try { meta = await lstat(absolute); } catch (error) { if (error.code === 'ENOENT') { entries.push({ path, deleted: true }); continue; } throw error; }
+    try { meta = await lstat(absolute); } catch (error) { if (error.code === 'ENOENT') return { path, deleted: true }; throw error; }
     if (!meta.isFile() || meta.isSymbolicLink()) throw Error('原生构建输入不是普通文件：' + path);
     const bytes = await readFile(absolute);
-    entries.push({ path, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
-  }
+    return { path, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  });
   return { sha256: createHash('sha256').update(JSON.stringify(entries)).digest('hex'), fileCount: entries.length };
 }
 
@@ -58,16 +72,20 @@ export async function verifyCandidate({ root, report, binary, allowManualAccepta
 }
 
 export async function directoryFingerprint(root) {
-  const entries = [];
+  const discovered = [];
   async function scan(directory, relative = '') {
     for (const name of (await readdir(directory)).sort()) {
       const path = join(directory, name), local = relative ? relative + '/' + name : name, meta = await lstat(path);
       if (meta.isSymbolicLink()) throw Error('嵌入资源经过符号链接：' + local);
       if (meta.isDirectory()) await scan(path, local);
-      else if (meta.isFile()) entries.push({ path: local, sha256: createHash('sha256').update(await readFile(path)).digest('hex') });
+      else if (meta.isFile()) discovered.push({ path, local });
       else throw Error('嵌入资源不是普通文件：' + local);
     }
   }
   await scan(root);
+  const entries = await mapConcurrent(discovered, 64, async ({ path, local }) => ({
+    path: local,
+    sha256: createHash('sha256').update(await readFile(path)).digest('hex'),
+  }));
   return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }

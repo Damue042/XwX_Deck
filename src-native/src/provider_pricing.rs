@@ -75,18 +75,7 @@ pub(super) fn parse(row: &Value, model: &str) -> Option<Value> {
 }
 
 pub(super) fn snapshot(root: &Path, p: &Provider, model: &str) -> Option<Value> {
-    let cache = root.join(format!(
-        "provider-{}-models.json",
-        &storage::digest(p.id.as_bytes())[..24]
-    ));
-    let value: Value = serde_json::from_str(&read(&cache).ok()??).ok()?;
-    if value["connectionId"] != catalog::identity(p) || value["adapter"] != p.adapter {
-        return None;
-    }
-    value["entries"]
-        .as_array()?
-        .iter()
-        .find(|r| r["id"] == model)?
+    catalog::cached_provider_entry(root, p, model, true)?
         .get("providerPrice")
         .cloned()
 }

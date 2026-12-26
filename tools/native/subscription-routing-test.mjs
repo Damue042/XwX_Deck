@@ -18,6 +18,7 @@ const server=createServer(async(req,res)=>{
  if(mode==='quota'&&id==='a'||mode==='fixed-quota'){res.writeHead(429,{'content-type':'application/json','retry-after':'120'});res.end(JSON.stringify({error:{code:'usage_limit_reached',message:'quota exhausted'}}));return;}
  if(mode==='auth'&&id==='a'){res.writeHead(401,{'content-type':'application/json'});res.end('{"error":{"message":"invalid token"}}');return;}
  if(mode==='model-error'&&id==='a'){res.writeHead(403,{'content-type':'application/json'});res.end('{"error":{"code":"model_not_supported"}}');return;}
+ if(mode==='model-not-found'){res.writeHead(400,{'content-type':'application/json'});res.end('{"error":{"code":"model_not_found","message":"Model is not in the accessible catalog"}}');return;}
  if(mode==='server-error'){res.writeHead(503);res.end('{"error":{"message":"temporary upstream failure"}}');return;}
  const response={id:`response-${attempts.length}`,object:'response',status:'completed',model:'model',output:[{type:'message',id:'message',role:'assistant',content:[{type:'output_text',text:id}]}]};
  res.writeHead(200,{'content-type':'text/event-stream'});
@@ -61,6 +62,20 @@ try{
  await policy();mode='server-error';at=attempts.length;response=await send('network');assert.equal(response.status,503);await response.text();assert.equal(attempts.length,at+1);pass('ambiguous server failure does not repeat a possibly accepted task');
  await policy('fixed','a');mode='ok';await (await send('seed-auth-account')).text();await policy();mode='auth';at=attempts.length;response=await send('auth');assert.equal(response.status,200);await response.text();assert.deepEqual(attempts.slice(at).map(a=>a.id),['a','b']);pass('definite authentication rejection excludes the failed account before fallback');
  await rpc('connectSubscriptionAccount','a');await policy('fixed','a');mode='ok';await (await send('seed-model-account')).text();await policy();mode='model-error';at=attempts.length;response=await send('model-capability');assert.equal(response.status,200);await response.text();assert.deepEqual(attempts.slice(at).map(a=>a.id),['a','b']);pass('explicit unsupported-model rejection tries another account without changing the requested model');
+ await policy('exhaust','',['b','c']);
+ at=attempts.length;
+ mode='model-not-found';
+ for(const session of ['denied-model','denied-model','another-session']){
+   response=await send(session);
+   assert.equal(response.status,400);
+   assert.equal((await response.json()).error.code,'model_not_found');
+ }
+ mode='ok';
+ response=await send('denied-model');
+ assert.equal(response.status,200);
+ assert.equal((await response.json()).output[0].content[0].text,'a');
+ assert.deepEqual(attempts.slice(at).map(a=>a.id),['a','a','a','a']);
+ pass('a model rejection is scoped to one request and a later request can recover without re-login');
  await rpc('connectSubscriptionAccount','a');await policy('fixed','b');mode='ok';response=await send('');const previousId=(await response.json()).id;
  await policy('balanced');at=attempts.length;response=await send('',[{role:'user',content:'continue'}]);await response.text();
  at=attempts.length;response=await fetch(runtime.localBaseUrl+'/v1/responses',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'model',previous_response_id:previousId,input:'continued'})});assert.equal(response.status,200);await response.text();assert.equal(attempts[at].id,'b');pass('previous_response_id keeps account affinity without a client session header');
@@ -79,7 +94,7 @@ try{
  const policyPath=join(root,'subscription-routing.json'),backup=policyPath+'.fixture-backup';await rename(policyPath,backup);await mkdir(policyPath);
  await assert.rejects(policy('balanced'));assert.deepEqual((await rpc('getSubscriptionAccounts')).routing.chatgpt,beforePolicy);await rmdir(policyPath);await rename(backup,policyPath);pass('failed policy persistence keeps the previous routing choice and original file');
  const savedText=await readFile(policyPath,'utf8'),external=JSON.parse(savedText);external.chatgpt.strategy='balanced';external.chatgpt.externalMetadata='preserve-external';const externalText=JSON.stringify(external);await writeFile(policyPath,externalText);
- await assert.rejects(policy('fixed','b'),/外部修改/);assert.equal(await readFile(policyPath,'utf8'),externalText);assert.deepEqual((await rpc('getSubscriptionAccounts')).routing.chatgpt,beforePolicy);await writeFile(policyPath,savedText);pass('external policy edits are preserved and require reloading instead of being silently overwritten');
+ await policy('fixed','b');assert.equal(JSON.parse(await readFile(policyPath,'utf8')).chatgpt.externalMetadata,'preserve-external');assert.equal((await rpc('getSubscriptionAccounts')).routing.chatgpt.strategy,'fixed');pass('external policy edits do not reject explicit saves and preserve unknown metadata');
  await writeFile(policyPath,externalText);await stop();start();assert.equal((await rpc('getSubscriptionAccounts')).routing.chatgpt.strategy,'balanced');await policy('fixed','b');assert.equal(JSON.parse(await readFile(policyPath,'utf8')).chatgpt.externalMetadata,'preserve-external');pass('reloading adopts external policy and later changes preserve unknown metadata');
  await stop();console.log(JSON.stringify({ok:true,checks,httpRequests:attempts.length,root}));
 }finally{if(child?.exitCode===null)child.kill('SIGTERM');server.closeAllConnections();server.close();}

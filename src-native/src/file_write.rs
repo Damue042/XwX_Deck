@@ -173,14 +173,20 @@ pub(super) fn publish_live_configs(backup: impl Fn(&str, &str) -> Result<()>) ->
 }
 
 pub(super) fn retry_external_edit<T>(mut action: impl FnMut() -> Result<T>) -> Result<T> {
-    loop {
+    const MAX_RETRIES: usize = 8;
+    for attempt in 0..=MAX_RETRIES {
         match action() {
-            Err(error) if error.starts_with("配置在") && error.contains("其他软件修改") => {
-                std::thread::yield_now();
+            Err(error)
+                if attempt < MAX_RETRIES
+                    && error.starts_with("配置在")
+                    && error.contains("其他软件修改") =>
+            {
+                std::thread::sleep(Duration::from_millis((attempt as u64 + 1) * 10));
             }
             result => return result,
         }
     }
+    unreachable!()
 }
 
 pub(super) fn write(path: &Path, content: &str) -> Result<()> {

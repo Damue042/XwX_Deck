@@ -5,9 +5,11 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {createHash} from 'node:crypto';
 import {startNativeRpc} from './rpc-test-session.mjs';
+import {createFinderTestWindowScope} from './finder-test-windows.mjs';
 import {trackWindowsFolderWindows} from './windows-folder-windows.mjs';
 import {nativeTestBinary} from './test-support.mjs';
 const root=await mkdtemp(join(await realpath(tmpdir()),'deck-dashboard-api-'));
+const finderWindows=process.argv.includes('--reveal')?await createFinderTestWindowScope(root):null;
 let app=startNativeRpc(root);await app.rpc('getState');await app.stop();
 const folderWindows=await trackWindowsFolderWindows(root);
 const traceRoot=join(root,'traces');await mkdir(traceRoot,{recursive:true});
@@ -44,6 +46,12 @@ try{
  const first=await get('api/session/large?limit=200&before='+previous.offset);assert.deepEqual(first.traces.map(t=>t.turn),[1]);
  const forward=await get('api/session/large?limit=200&offset=1');assert.equal(forward.offset,1);assert.deepEqual(forward.traces.map(t=>t.turn),[2,3]);
  checks.push('actual native HTTP pages retain newest records and contiguous ordinals across the 24 MiB budget in both directions');
+ const searchFound=await get('api/session/small/search?q=small%20fixture');
+ assert.equal(searchFound.hits.length,1);
+ assert.equal(searchFound.hits[0].id,'small-request');
+ assert.equal(searchFound.hits[0].section,'messages');
+ assert.equal((await fetch(url+'api/session/not-a-session/search?q=fixture')).status,404);
+ checks.push('actual native HTTP session search scans full decoded records and rejects unknown sessions with 404');
  for(const language of ['en','zh-TW','ja','ko','fr','de','es','pt-BR','zh-CN']){
   assert.equal((await app.rpc('setLanguage',language)).language,language);
   assert.equal((await get('api/state')).language,language);
@@ -62,11 +70,12 @@ try{
  await mkdir(resolve('test-results'),{recursive:true});await writeFile(resolve('test-results/trace-dashboard-api-summary.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify(report));passed=true;
 }finally{
  try{await app.stop();}finally{
+  const finderWindowCleanup=await finderWindows?.cleanup();
   const cleanup=await folderWindows.close();
   if(cleanup.passed===false)passed=false;
   const reportPath=resolve('test-results/trace-dashboard-api-summary.json');
   const report=await readFile(reportPath,'utf8').then(JSON.parse,()=>({passed:false}));
-  await writeFile(reportPath,JSON.stringify({...report,passed:passed&&report.passed,folderWindows:cleanup},null,2)+'\n');
+  await writeFile(reportPath,JSON.stringify({...report,passed:passed&&report.passed,folderWindows:cleanup,finderWindowCleanup},null,2)+'\n');
   if(cleanup.passed===false)throw Error('Test folder windows remain open');
  }
  if(passed)await rm(root,{recursive:true,force:true});else console.log('Retained failed synthetic fixture: '+root);

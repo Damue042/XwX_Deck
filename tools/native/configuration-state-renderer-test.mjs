@@ -30,7 +30,7 @@ const bundled=await esbuild.build({stdin:{contents:"export {AddConfigurationDial
   build.onResolve({filter:/^\.\/confirm-dialog$/},()=>({path:'@/components/ui/confirm-dialog',namespace:'fixture'}));
   build.onResolve({filter:/^\.\/(EnhancementsPanel|ImportConfigurations)$/},args=>args.importer===entry?{path:args.path,namespace:'empty'}:undefined);
   build.onLoad({filter:/.*/,namespace:'empty'},args=>({contents:`export const ${args.path.slice(2)}=()=>null;`}));
-  build.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:args.path.endsWith('store')?'export const useBridge=()=>globalThis.__configurationStateFixture':args.path.endsWith('i18n')?'export const t=s=>s;export const getLanguage=()=>"zh-CN";export const useLanguage=()=>{}':args.path.endsWith('confirm-dialog')?'export const useConfirm=()=>globalThis.__configurationStateFixture.confirm || (async()=>false)':'export const showToast=()=>{};export const showErrorToast=()=>{};'}));
+  build.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:args.path.endsWith('store')?'export const useBridge=()=>globalThis.__configurationStateFixture':args.path.endsWith('i18n')?'export const t=(s,...a)=>s.replace(/\\{(\\d+)\\}/g,(_,n)=>a[n]??_);export const getLanguage=()=>"zh-CN";export const useLanguage=()=>{}':args.path.endsWith('confirm-dialog')?'export const useConfirm=()=>globalThis.__configurationStateFixture.confirm || (async()=>false)':'export const showToast=()=>{};export const showErrorToast=()=>{};export const openConfiguration=()=>{};export const openDiagnosticFeedback=()=>{};'}));
 }}]});
 const mod={exports:{}};new Function('require','module','exports',bundled.outputFiles[0].text)(require,mod,mod.exports);
 const {AddConfigurationDialog,SubscriptionAccountsPanel,StorageMigrationPrompt}=mod.exports;
@@ -85,11 +85,12 @@ try{
   const choosePath=async()=>{
     if(document.querySelector('.configuration-client-location'))return click('.configuration-client-location');
     await click('#configuration-clients .provider-menu-trigger');await flush();
-    const item=[...document.querySelectorAll('[role="menuitem"]')].find(item=>item.textContent==='更换安装路径');assert.ok(item);await act(async()=>item.click());await flush();
+    const item=[...document.querySelectorAll('[role="menuitem"]')].find(item=>item.textContent==='重新定位目录');assert.ok(item);await act(async()=>item.click());await flush();
   };
   assert.equal(primary().disabled,true);
+  assert.equal(document.querySelector('.configuration-client-location').textContent,'定位已装目录');
   await click('.configuration-client-location');assert.equal(primary().disabled,false);
-  assert.equal(document.querySelector('.configuration-client-location'),null,'selected path leaves no manual action in the body');
+  assert.deepEqual([...document.querySelectorAll('.configuration-client-location')].map(el=>el.textContent),['重新定位目录','恢复自动检测'],'selected path replaces initial manual selection with relocate/reset location actions');
   assert.ok(!document.querySelector('#configuration-clients .configuration-detail').textContent.includes(pickerResult),'installation path stays out of the card body');
   assert.equal(muted('[data-client-download="deepseek-harness"]'),true,'read-only inspection cannot enroll or color the card');assert.equal(additions.length,0);
   await act(async()=>dialogState.setOpen(false));await flush();await act(async()=>dialogState.setOpen(true));await flush();
@@ -99,7 +100,7 @@ try{
   inspectionFailure=false;await click('.configuration-client-location');await click('.configuration-client-actions .btn.primary');await flush();
   assert.deepEqual(additions,[['deepseek-harness','E:/isolated/custom Harness']]);
   await act(async()=>dialogState.setOpen(true));await flush();await click('[data-client-download="deepseek-harness"]');assert.equal(muted('[data-client-download="deepseek-harness"]'),false);
-  await choosePath();assert.equal(primary().textContent,'保存安装位置');await click('.configuration-client-actions .btn.primary');await flush();assert.equal(additions.length,2);
+  await choosePath();assert.equal(primary().textContent,'保存目录');await click('.configuration-client-actions .btn.primary');await flush();assert.equal(additions.length,2);
   await act(async()=>dialogState.setOpen(true));await flush();await click('[data-client-download="trae"]');assert.equal(document.querySelector('.configuration-client-location'),null,'download-only has no manual enrollment escape');assert.equal(primary(),null);
   await click('[data-client-download="deepseek-harness"]');
   let finishInspection;pendingInspection=new Promise(resolve=>{finishInspection=resolve;});
@@ -110,9 +111,66 @@ try{
   console.log('PASS manual location: inspect without enrollment, cancel/reopen, native cancel, wrong product, atomic confirm, existing enrollment update and stale picker result');
 
   await act(async()=>root.unmount());root=createRoot(document.getElementById('root'));
-  const renderPanel=async visible=>{await act(async()=>root.render(React.createElement(SubscriptionAccountsPanel,{visible,open:true})));await flush();};
-  await renderPanel(false);assert.equal(muted('[data-subscription-service="grok"]'),false,'unread snapshot is unknown');
-  await renderPanel(true);
+  fixture.modelClients=[];installation={available:true,clients:[{id:'trae',installed:true}]};
+  const clientSequence=()=>[...document.querySelectorAll('[data-client-download]')].map(node=>node.dataset.clientDownload).join(',');
+  const renderClients=async open=>{await act(async()=>root.render(React.createElement(AddConfigurationDialog,{open,busy:false,selected:null,onSelect(){},onBack(){},onOpenChange(){},finalFocus:{current:null},editor:null,manageClients:true,clientsOnly:true})));await flush();};
+  await renderClients(true);
+  const openedClientOrder=clientSequence();
+  installation={available:true,clients:[{id:'windsurf',installed:true}]};
+  await act(async()=>window.dispatchEvent(new Event('focus')));await flush();
+  assert.equal(clientSequence(),openedClientOrder,'client detection cannot reorder tiles that are already on screen');
+  await renderClients(false);await renderClients(true);
+  assert.equal(clientSequence().split(',')[0],'windsurf','a fresh visit ranks installed clients first');
+  await act(async()=>root.unmount());root=createRoot(document.getElementById('root'));
+  installation={available:true,clients:[{id:'windsurf',installed:true}]};
+  await act(async()=>root.render(React.createElement(AddConfigurationDialog,{open:true,busy:false,selected:null,onSelect(){},onBack(){},onOpenChange(){},finalFocus:{current:null},editor:null,manageClients:true,initialTab:'services'})));await flush();
+  await click('#configuration-clients-tab');await flush();
+  assert.equal(clientSequence().split(',')[0],'windsurf','a hidden client list is ranked before the tab opens');
+  console.log('PASS client management keeps the first painted order while detection completes, ranks hidden lists before opening and re-ranks on the next visit');
+
+  await act(async()=>root.unmount());root=createRoot(document.getElementById('root'));
+  const serviceSequence=()=>[...document.querySelectorAll('#configuration-services [data-service]')].map(node=>node.dataset.service).join(',');
+  await act(async()=>root.render(React.createElement(Harness,{saved:[]})));await flush();
+  const openedServiceOrder=serviceSequence();
+  await act(async()=>root.render(React.createElement(Harness,{saved:connections})));await flush();
+  assert.equal(serviceSequence(),openedServiceOrder,'saved connections arriving later do not reorder the open API list');
+  await click('#configuration-clients-tab');await flush();await click('#configuration-services-tab');await flush();
+  assert.notEqual(serviceSequence(),openedServiceOrder,'a fresh visit ranks configured API services first');
+  await act(async()=>root.unmount());root=createRoot(document.getElementById('root'));
+  await act(async()=>root.render(React.createElement(Harness,{saved:[]})));await flush();
+  await click('#configuration-clients-tab');await flush();
+  await act(async()=>root.render(React.createElement(Harness,{saved:connections})));await flush();
+  await click('#configuration-services-tab');await flush();
+  assert.equal(serviceSequence().split(',').slice(0,2).join(','),'deepseek,zhipu-coding','a hidden API list is ranked before the tab opens');
+  console.log('PASS API services keeps the first painted order when connections load, ranks hidden lists before opening and re-ranks on the next visit');
+
+  await act(async()=>root.unmount());root=createRoot(document.getElementById('root'));
+  const sharedFixture=globalThis.__configurationStateFixture;
+  let finishAccounts;
+  const pendingAccounts=new Promise(resolve=>{finishAccounts=resolve;});
+  globalThis.__configurationStateFixture={...fixture,api:{...fixture.api,getSubscriptionAccounts:()=>pendingAccounts},providers:{connections:[],active:{}},patch(){}};
+  const renderStablePanel=async visible=>{await act(async()=>root.render(React.createElement(SubscriptionAccountsPanel,{visible,open:true})));await flush();};
+  const subscriptionSequence=()=>[...document.querySelectorAll('[data-subscription-service]')].map(node=>node.dataset.subscriptionService).join(',');
+  await renderStablePanel(true);
+  const openedSubscriptionOrder=subscriptionSequence();
+  await act(async()=>finishAccounts({supported:true,accounts:[{id:'cursor-late',platform:'cursor',status:'connected'}]}));await flush();
+  assert.equal(subscriptionSequence(),openedSubscriptionOrder,'account reads cannot reorder the open subscription list');
+  await renderStablePanel(false);await renderStablePanel(true);
+  assert.equal(subscriptionSequence().split(',')[0],'cursor','a fresh visit ranks configured subscriptions first');
+  await act(async()=>root.unmount());root=createRoot(document.getElementById('root'));
+  globalThis.__configurationStateFixture={...fixture,api:{...fixture.api,getSubscriptionAccounts:async()=>({supported:true,accounts:[{id:'cursor-prefetched',platform:'cursor',status:'connected'}]})},providers:{connections:[],active:{}},patch(){}};
+  const renderPrefetchPanel=async(visible,open)=>{await act(async()=>root.render(React.createElement(SubscriptionAccountsPanel,{visible,open})));await flush();};
+  await renderPrefetchPanel(false,true);
+  await renderPrefetchPanel(true,true);
+  assert.equal(subscriptionSequence().split(',')[0],'cursor','a hidden subscription list is ranked before the tab opens');
+  globalThis.__configurationStateFixture=sharedFixture;
+  console.log('PASS subscription accounts keeps the first painted order while the snapshot loads, ranks hidden lists before opening and re-ranks on the next visit');
+
+  await act(async()=>root.unmount());root=createRoot(document.getElementById('root'));
+  globalThis.__configurationStateFixture={...fixture,api:{...fixture.api},providers:{connections:[],active:{}},patch(){}};
+  const renderPanel=async(visible,open)=>{await act(async()=>root.render(React.createElement(SubscriptionAccountsPanel,{visible,open})));await flush();};
+  await renderPanel(false,false);assert.equal(muted('[data-subscription-service="grok"]'),false,'unread snapshot is unknown');
+  await renderPanel(true,true);
   assert.equal(muted('[data-subscription-service="chatgpt"]'),false,'quota error is not sign-out');
   assert.equal(muted('[data-subscription-service="grok"]'),true);
   assert.equal(muted('[data-subscription-service="claude"]'),false,'source read failure is unknown');
@@ -140,6 +198,7 @@ try{
   assert.equal(muted('[data-subscription-service="chatgpt"]'),false,'another connected account keeps its service configured');
   console.log('PASS typed imported source expiry, read failure and recovery; localized source messages do not decide readiness and confirmed expired cards stay selectable');
 
+  globalThis.__configurationStateFixture=sharedFixture;
   let migrateCalls=0,confirmCalls=0,agree=false,finishMigration;
   fixture.booted=true;
   fixture.api.inspectStorageMigration=async()=>({destination:'E:/Deck/XwXTrace'});

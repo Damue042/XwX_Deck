@@ -5,6 +5,7 @@ import { Check } from 'lucide-react';
 import { SearchInput } from '@/components/ui/search-input';
 import { t, useLanguage } from '@/lib/i18n';
 import { useBridge } from '@/bridge/store';
+import { useScrollFadeRef } from '@/lib/usePageScroll';
 import { showToast } from '@/lib/toast';
 import { modelCatalogFailureMessage } from '../../../shared/modelCatalogError';
 import type { ProviderConnection, ProviderValidationResult } from '../../../shared/providers';
@@ -47,6 +48,7 @@ export function ProviderConnectionChecks({ provider, disabled, draftChanged }: {
   const testGeneration = React.useRef(0);
   const testLock = React.useRef(false);
   const catalogLock = React.useRef(false);
+  const listScrollRef = useScrollFadeRef('y');
   const loadModels = React.useCallback(async (refresh = true) => {
     if (catalogLock.current) return;
     const generation = ++catalogGeneration.current;
@@ -101,13 +103,13 @@ export function ProviderConnectionChecks({ provider, disabled, draftChanged }: {
     </div>
     {catalogError && <p className="provider-models-notice" role="status">{catalogError}</p>}
     {filterEnabled && <SearchInput className="provider-models-filter" label={t('筛选模型')} value={query} onChange={event => setQuery(event.target.value)} />}
-    <ul className="provider-models-list" aria-label={t('模型列表')} aria-busy={loading}>
+    <ul ref={listScrollRef} className="provider-models-list" aria-label={t('模型列表')} aria-busy={loading}>
       {filteredModels.map(model => {
         const result = results[model];
         const valid = result?.status === 'valid';
         return <li key={model} className="provider-model-row">
           <div className="provider-model-identity"><span className="provider-model-name">{model}</span>{model === retainedModel && !loading && <span className="provider-model-retained">{t('不在目录')}</span>}{result && !valid && <span className="provider-model-error" role="status">{validationMessage(result)}</span>}</div>
-          <div className="provider-model-action">{valid && <span className="provider-model-passed" role="status" title={t('模型请求通过')}><Check size={14} aria-hidden="true" />{t('可用')}</span>}<Button variant="ghost" size="sm" type="button" className="provider-text-action" aria-label={t('测试模型 {0}', model)} title={t('测试模型不会改变默认模型')} disabled={disabled || pendingModel !== null} onClick={() => void test(model)}>{t(pendingModel === model ? '测试中…' : '测试')}</Button></div>
+          <div className="provider-model-action">{valid && <span className="provider-model-passed" role="status" title={t('模型请求通过')}><Check size={14} aria-hidden="true" />{t('可用')}</span>}<Button variant="ghost" size="sm" type="button" className="provider-text-action" reserveLabel={t('测试中…')} aria-label={t('测试模型 {0}', model)} title={t('测试模型不会改变默认模型')} disabled={disabled || pendingModel !== null} onClick={() => void test(model)}>{t(pendingModel === model ? '测试中…' : '测试')}</Button></div>
         </li>;
       })}
       {!loading && !filteredModels.length && <li className="provider-models-empty">{effectiveQuery ? t('没有匹配的模型') : catalogError ? null : t('此服务未公开模型列表')}</li>}

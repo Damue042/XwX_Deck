@@ -1,5 +1,5 @@
 //! Reach a previously USB-paired iPhone at a known IP when Bonjour does not cross the router.
-use crate::ios_control::{self, Result, CONTROL_PORT, IMAGE_PORT};
+use crate::ios_control::{self, Result, BUNDLE, CONTROL_PORT, IMAGE_PORT};
 use idevice::{
     core_device::AppServiceClient, core_device_proxy::CoreDeviceProxy, provider::RsdProvider,
     rsd::RsdHandshake, tcp::handle::AdapterHandle, Idevice, RsdService,
@@ -22,6 +22,7 @@ use tokio::{
 use tokio_openssl::SslStream;
 
 const PROXY: &str = "com.apple.internal.devicecompute.CoreDeviceProxy";
+const WIRELESS_PAIRING_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const VERIFY: u16 = 1;
 const LAUNCH: u16 = 2;
 const CLOSE: u16 = 3;
@@ -29,7 +30,7 @@ const STOP: u16 = 4;
 
 fn directory() -> Result<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("HOME").ok_or("无法确定设备目录")?)
-        .join(".xwx-deck/ios-wifi");
+        .join(".xwxdeck/ios-wifi");
     Ok(dir)
 }
 
@@ -39,7 +40,19 @@ fn address_path(device: &str) -> Result<PathBuf> {
 }
 
 pub fn address(device: &str) -> Result<Option<IpAddr>> {
-    match fs::read_to_string(address_path(device)?) {
+    let path = address_path(device)?;
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= WIRELESS_PAIRING_TTL)
+        {
+            let _ = fs::remove_file(&path);
+            return Ok(None);
+        }
+    }
+    match fs::read_to_string(&path) {
         Ok(text) => Ok(Some(text.trim().parse()?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
@@ -153,7 +166,11 @@ impl Tunnel {
     async fn open(device: &str, ip: IpAddr) -> Result<Self> {
         let record = ios_control::pair_record(device)?.ok_or("请先通过 USB 信任这台电脑")?;
         let identity = Identity::new(&record)?;
-        let mut plain = TcpStream::connect((ip, 62078)).await?;
+        let mut plain = timeout(Duration::from_secs(4), TcpStream::connect((ip, 62078)))
+            .await
+            .map_err(|_| {
+                "连接已保存的 iPhone 无线地址超时。请检查手机的 Wi-Fi，或用 USB 刷新地址。"
+            })??;
         let mut start: Dictionary = [("Request", "StartSession")].into_iter().collect();
         for key in ["HostID", "SystemBUID"] {
             start.insert(
@@ -214,7 +231,7 @@ impl Tunnel {
         Ok(AppServiceClient::connect_rsd(&mut self.handle, &mut rsd).await?)
     }
 
-    async fn stop(&mut self, device: &str) -> Result<()> {
+    async fn stop(&mut self) -> Result<()> {
         let mut apps = self.apps().await?;
         let procs = apps.list_processes().await?;
         let candidates: Vec<_> = procs
@@ -222,7 +239,8 @@ impl Tunnel {
             .filter_map(|p| {
                 let url = &p.executable_url.as_ref()?.relative;
                 std::path::Path::new(url)
-                    .ends_with("WebDriverAgentRunner-Runner")
+                    .file_name()
+                    .is_some_and(|name| name == "WebDriverAgentRunner-Runner")
                     .then_some((p.pid, url))
             })
             .collect();
@@ -231,23 +249,43 @@ impl Tunnel {
         }
         use futures_util::TryStreamExt;
         let mut stream = std::pin::pin!(apps.stream_apps(false, true, false, false, false));
+        let mut matched_paths = Vec::new();
         while let Some(app) = stream.try_next().await? {
-            if app.bundle_identifier == ios_control::bundle_id(device)? {
-                let mut control = self.apps().await?;
-                for (pid, exe) in candidates {
-                    if ios_control::runner_in(&app.path, exe) {
-                        control.send_signal(pid, 15).await?;
-                    }
+            if ios_control::is_helper_bundle(&app.bundle_identifier) {
+                matched_paths.push(app.path);
+            }
+        }
+        if !matched_paths.is_empty() {
+            let mut control = self.apps().await?;
+            for (pid, exe) in candidates {
+                if matched_paths
+                    .iter()
+                    .any(|path| ios_control::runner_in(path, exe))
+                {
+                    control.send_signal(pid, 15).await?;
                 }
-                return Ok(());
             }
         }
         Ok(())
     }
 
-    async fn launch(&mut self, device: &str) -> Result<()> {
+    async fn launch(&mut self) -> Result<()> {
+        use futures_util::TryStreamExt;
+        let mut installed = Vec::new();
+        {
+            let mut apps = self.apps().await?;
+            let mut stream = std::pin::pin!(apps.stream_apps(false, true, false, false, false));
+            while let Some(app) = stream.try_next().await? {
+                if ios_control::is_helper_bundle(&app.bundle_identifier) {
+                    installed.push(app.bundle_identifier);
+                }
+            }
+        }
+        let bundle = ios_control::select_helper_bundle(installed.iter().map(String::as_str))
+            .map(str::to_owned)
+            .or_else(ios_control::configured_bundle)
+            .unwrap_or_else(|| BUNDLE.to_owned());
         let mut apps = self.apps().await?;
-        let bundle = ios_control::bundle_id(device)?;
         let env = ios_control::runner_environment(&self.handle.peer_ip().to_string(), &bundle);
         let env: Dictionary = plist::from_value(&plist::to_value(&env)?)?;
         let options = [("ActivateSuspended", Value::Boolean(true))]
@@ -374,6 +412,13 @@ pub async fn channel(device: &str, ip: IpAddr, op: u16) -> Result<UnixStream> {
         local.read_exact(&mut error).await?;
         return Err(String::from_utf8_lossy(&error).into_owned().into());
     }
+    if op != STOP {
+        if let Ok(ip_file) = address_path(device) {
+            if ip_file.exists() {
+                let _ = fs::write(ip_file, format!("{ip}\n"));
+            }
+        }
+    }
     Ok(local)
 }
 
@@ -423,11 +468,11 @@ pub async fn serve(device: &str, ip: IpAddr) -> Result<()> {
             match op {
                 VERIFY => Ok(None),
                 STOP => {
-                    active.stop(device).await?;
+                    active.stop().await?;
                     Ok(None)
                 }
                 LAUNCH => {
-                    active.launch(device).await?;
+                    active.launch().await?;
                     Ok(None)
                 }
                 CONTROL_PORT | IMAGE_PORT => Ok(Some(active.handle.connect(op).await?)),

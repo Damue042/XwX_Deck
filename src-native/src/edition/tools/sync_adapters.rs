@@ -60,24 +60,161 @@ pub struct ModelMappingTable {
     pub default_reasoning_effort: String,
     pub rules: Vec<ModelRule>,
 }
-pub const REASONING_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+pub const REASONING_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub const CANONICAL_EFFORT_LADDER: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const SHARED_FALLBACK_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+#[derive(Clone, Default, Debug)]
+pub struct ModelEffortCatalog {
+    pub known_codex_ids: HashSet<String>,
+    /// Lowercase model ID -> canonical ordered supported effort tiers.
+    /// An empty vector explicitly marks a model with no configurable reasoning effort tiers.
+    pub supported_efforts: HashMap<String, Vec<String>>,
+}
+impl ModelEffortCatalog {
+    #[cfg(test)]
+    pub fn with_model_efforts(mut self, model: &str, levels: &[&str]) -> Self {
+        self.supported_efforts.insert(
+            model.trim().to_ascii_lowercase(),
+            levels.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        self
+    }
+    pub fn contains_codex_id(&self, model: &str) -> bool {
+        self.known_codex_ids.contains(model)
+    }
+    pub fn supported_efforts_for(&self, model: &str) -> Option<&[String]> {
+        let lower = model.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        self.supported_efforts
+            .get(&lower)
+            .or_else(|| {
+                lower
+                    .strip_prefix("models/")
+                    .and_then(|bare| self.supported_efforts.get(bare))
+            })
+            .map(Vec::as_slice)
+    }
+}
+fn effort_rank(effort: &str) -> Option<usize> {
+    CANONICAL_EFFORT_LADDER.iter().position(|e| *e == effort)
+}
+fn nearest_supported_effort<'a>(requested: &str, supported: &'a [String]) -> Option<&'a str> {
+    let req_rank = effort_rank(requested)?;
+    if requested == "none" {
+        return supported
+            .iter()
+            .filter_map(|level| effort_rank(level).map(|rank| (rank, level.as_str())))
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, level)| level);
+    }
+    let enabled: Vec<(usize, &str)> = supported
+        .iter()
+        .filter(|level| level.as_str() != "none")
+        .filter_map(|level| effort_rank(level).map(|rank| (rank, level.as_str())))
+        .collect();
+    let pool = if enabled.is_empty() {
+        supported
+            .iter()
+            .filter_map(|level| effort_rank(level).map(|rank| (rank, level.as_str())))
+            .collect()
+    } else {
+        enabled
+    };
+    pool.into_iter()
+        .min_by(|(a_rank, _), (b_rank, _)| {
+            a_rank
+                .abs_diff(req_rank)
+                .cmp(&b_rank.abs_diff(req_rank))
+                // Break exact distance ties upward so medium on [low, high, max]
+                // becomes high and xhigh becomes max, matching reasoning.rs.
+                .then_with(|| b_rank.cmp(a_rank))
+        })
+        .map(|(_, level)| level)
+}
+pub fn resolve_model_effort(
+    target_model: Option<&str>,
+    raw_effort: &str,
+    default_effort: Option<&str>,
+    catalog: &ModelEffortCatalog,
+    unknown_warning: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let explicit = raw_effort.trim().to_ascii_lowercase();
+    let (requested, is_explicit) = if !explicit.is_empty() {
+        (explicit, true)
+    } else {
+        let default = default_effort?;
+        (default.trim().to_ascii_lowercase(), false)
+    };
+    let normalized = if requested == "ultra" {
+        "max"
+    } else {
+        requested.as_str()
+    };
+    if !CANONICAL_EFFORT_LADDER.contains(&normalized) {
+        if is_explicit {
+            warnings.push(unknown_warning.into());
+        }
+        return None;
+    }
+    let model_label = target_model.map(str::trim).filter(|m| !m.is_empty());
+    if let Some(levels) = model_label.and_then(|model| catalog.supported_efforts_for(model)) {
+        if levels.is_empty() {
+            if is_explicit {
+                warnings.push(format!(
+                    "目标模型 {} 不支持推理强度设置，已省略",
+                    model_label.unwrap_or("")
+                ));
+            }
+            return None;
+        }
+        if levels.iter().any(|level| level == normalized) {
+            if requested != normalized && is_explicit {
+                warnings.push(format!(
+                    "目标模型 {} 不支持推理强度 {}，已按模型能力调整为 {}",
+                    model_label.unwrap_or(""),
+                    requested,
+                    normalized
+                ));
+            }
+            return Some(normalized.to_owned());
+        }
+        if let Some(picked) = nearest_supported_effort(normalized, levels) {
+            let label = model_label.unwrap_or("");
+            if is_explicit {
+                warnings.push(format!(
+                    "目标模型 {label} 不支持推理强度 {requested}，已按模型能力调整为 {picked}"
+                ));
+            } else {
+                warnings.push(format!(
+                    "目标模型 {label} 不支持默认推理档位 {requested}，已按模型能力调整为 {picked}"
+                ));
+            }
+            return Some(picked.to_owned());
+        }
+        return None;
+    }
+    if !is_explicit {
+        return Some(normalized.to_owned());
+    }
+    if SHARED_FALLBACK_EFFORTS.contains(&normalized) {
+        Some(normalized.to_owned())
+    } else {
+        warnings.push(unknown_warning.into());
+        None
+    }
+}
 impl ModelMappingTable {
     fn resolve(&self, model: &str) -> Option<&str> {
-        self.rules
-            .iter()
-            .find(|rule| rule.source == model)
-            .or_else(|| {
-                self.rules.iter().find(|rule| {
-                    rule.source
-                        .strip_suffix('*')
-                        .is_some_and(|prefix| !prefix.is_empty() && model.starts_with(prefix))
-                })
-            })
-            .map(|rule| rule.target.as_str())
+        resolve_model_rules(&self.rules, model)
     }
     /// Keeps valid rules in their saved order; returns None for a missing or unusable table.
     pub fn from_value(value: &Value) -> Option<Self> {
-        let rules = value["rules"].as_array()?;
+        let rules = parse_model_rules(&value["rules"])?;
         let effort = clean(&value["defaultReasoningEffort"]).to_lowercase();
         Some(Self {
             default_reasoning_effort: if REASONING_EFFORTS.contains(&effort.as_str()) {
@@ -85,16 +222,35 @@ impl ModelMappingTable {
             } else {
                 default_model_mapping().default_reasoning_effort.clone()
             },
-            rules: rules
-                .iter()
-                .map(|rule| ModelRule {
-                    source: clean(&rule["source"]).to_lowercase(),
-                    target: clean(&rule["target"]),
-                })
-                .filter(|rule| !rule.source.is_empty() && !rule.target.is_empty())
-                .collect(),
+            rules,
         })
     }
+}
+pub fn parse_model_rules(value: &Value) -> Option<Vec<ModelRule>> {
+    let rules = value.as_array()?;
+    Some(
+        rules
+            .iter()
+            .map(|rule| ModelRule {
+                source: clean(&rule["source"]).to_lowercase(),
+                target: clean(&rule["target"]),
+            })
+            .filter(|rule| !rule.source.is_empty() && !rule.target.is_empty())
+            .collect(),
+    )
+}
+fn resolve_model_rules<'a>(rules: &'a [ModelRule], model: &str) -> Option<&'a str> {
+    rules
+        .iter()
+        .find(|rule| rule.source == model)
+        .or_else(|| {
+            rules.iter().find(|rule| {
+                rule.source
+                    .strip_suffix('*')
+                    .is_some_and(|prefix| !prefix.is_empty() && model.starts_with(prefix))
+            })
+        })
+        .map(|rule| rule.target.as_str())
 }
 pub fn default_model_mapping() -> &'static ModelMappingTable {
     static TABLE: std::sync::LazyLock<ModelMappingTable> = std::sync::LazyLock::new(|| {
@@ -103,12 +259,37 @@ pub fn default_model_mapping() -> &'static ModelMappingTable {
     });
     &TABLE
 }
+pub fn default_claude_model_mapping() -> &'static [ModelRule] {
+    static RULES: std::sync::LazyLock<Vec<ModelRule>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("sync-claude-model-mapping.json"))
+            .expect("embedded Claude model mapping table")
+    });
+    &RULES
+}
+pub fn default_kiro_model_mapping() -> &'static [ModelRule] {
+    static RULES: std::sync::LazyLock<Vec<ModelRule>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("sync-kiro-model-mapping.json"))
+            .expect("embedded Kiro model mapping table")
+    });
+    &RULES
+}
+fn kiro_model<'a>(model: &str, rules: &'a [ModelRule]) -> Option<&'a str> {
+    let target = resolve_model_rules(rules, &model.trim().to_ascii_lowercase())?;
+    if target.eq_ignore_ascii_case("inherit") {
+        None
+    } else {
+        Some(target)
+    }
+}
 fn re(pattern: &'static str) -> Regex {
     // Only fixed source-code patterns enter this cache, never user names or contents.
-    static PATTERNS: std::sync::LazyLock<std::sync::Mutex<HashMap<&'static str, Regex>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    static PATTERNS: std::sync::LazyLock<std::sync::RwLock<HashMap<&'static str, Regex>>> =
+        std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+    if let Some(found) = PATTERNS.read().unwrap().get(pattern) {
+        return found.clone();
+    }
     PATTERNS
-        .lock()
+        .write()
         .unwrap()
         .entry(pattern)
         .or_insert_with(|| dynamic_re(pattern))
@@ -639,13 +820,18 @@ pub fn parse_claude_agent(bytes: &[u8], filename: &str) -> Result<Agent> {
 }
 #[cfg(test)]
 pub fn claude_agent_to_codex(agent: &Agent, known: &HashSet<String>) -> Result<Converted> {
-    claude_agent_with_mapping(agent, known, default_model_mapping(), &HashSet::new())
+    claude_agent_with_mapping(
+        agent,
+        known,
+        default_model_mapping(),
+        &ModelEffortCatalog::default(),
+    )
 }
 pub fn claude_agent_with_mapping(
     agent: &Agent,
     known: &HashSet<String>,
     mapping: &ModelMappingTable,
-    codex_model_ids: &HashSet<String>,
+    catalog: &ModelEffortCatalog,
 ) -> Result<Converted> {
     let mut warnings = agent.warnings.clone();
     let mut notes = vec![];
@@ -828,7 +1014,7 @@ pub fn claude_agent_with_mapping(
         Some("inherit") => {}
         Some(target) => doc["model"] = value(target),
         None if model.is_empty() || model.eq_ignore_ascii_case("inherit") => {}
-        None if codex_model_ids.contains(&model)
+        None if catalog.contains_codex_id(&model)
             || mapping.rules.iter().any(|rule| rule.target == model) =>
         {
             doc["model"] = value(model);
@@ -838,13 +1024,17 @@ pub fn claude_agent_with_mapping(
                 .push("Claude model 没有配置对应的 Codex 模型映射，目标继续继承当前模型".into());
         }
     }
-    let effort = clean(&fields["effort"]).to_lowercase();
-    if effort.is_empty() {
-        doc["model_reasoning_effort"] = value(mapping.default_reasoning_effort.as_str());
-    } else if ["low", "medium", "high", "xhigh"].contains(&effort.as_str()) {
+    let resolved_model = doc.get("model").and_then(Item::as_str).map(str::to_owned);
+    let raw_effort = clean(&fields["effort"]);
+    if let Some(effort) = resolve_model_effort(
+        resolved_model.as_deref(),
+        &raw_effort,
+        Some(mapping.default_reasoning_effort.as_str()),
+        catalog,
+        "Claude effort 不在 Codex 共享范围内，已省略",
+        &mut warnings,
+    ) {
         doc["model_reasoning_effort"] = value(effort);
-    } else if !effort.is_empty() {
-        warnings.push("Claude effort 不在 Codex 共享范围内，已省略".into());
     }
     doc["developer_instructions"] = value(instructions);
     let rendered = format!(
@@ -859,13 +1049,46 @@ pub fn claude_agent_with_mapping(
         disabled: false,
     })
 }
-pub fn codex_agent(bytes: &[u8], filename: &str) -> Result<(Converted, Converted)> {
+fn parse_codex_agent_document(bytes: &[u8]) -> Result<DocumentMut> {
     let source = std::str::from_utf8(bytes)
         .map_err(|_| "Agent TOML 不是 UTF-8")?
         .trim_start_matches('\u{feff}');
-    let doc = source
+    source
         .parse::<DocumentMut>()
-        .map_err(|_| "Agent TOML 无效，源文件已保留")?;
+        .map_err(|_| "Agent TOML 无效，源文件已保留".into())
+}
+pub fn apply_claude_model_mapping(agent: &Agent, rules: &[ModelRule]) -> Result<Vec<u8>> {
+    if rules.is_empty() {
+        return Ok(agent.original.clone());
+    }
+    let current = clean(&agent.fields["model"]);
+    if current.is_empty() {
+        return Ok(agent.original.clone());
+    }
+    let Some(mapped) = resolve_model_rules(rules, &current.to_ascii_lowercase()) else {
+        return Ok(agent.original.clone());
+    };
+    let mut fields = agent.fields.clone();
+    let Some(map) = fields.as_object_mut() else {
+        return Ok(agent.original.clone());
+    };
+    if mapped.eq_ignore_ascii_case("inherit") {
+        map.remove("model");
+    } else if mapped == current {
+        return Ok(agent.original.clone());
+    } else {
+        map.insert("model".into(), json!(mapped));
+    }
+    let yaml = serde_yaml_ng::to_string(&fields).map_err(err)?;
+    Ok(format!("---\n{yaml}---\n\n{}\n", agent.body.trim()).into_bytes())
+}
+pub fn codex_agent_with_claude_rules(
+    bytes: &[u8],
+    filename: &str,
+    claude_rules: &[ModelRule],
+    catalog: &ModelEffortCatalog,
+) -> Result<(Converted, Converted)> {
+    let doc = parse_codex_agent_document(bytes)?;
     let mut warnings = vec![];
     let raw = doc.get("name").and_then(Item::as_str).unwrap_or("");
     let raw_name = if raw.trim().is_empty() {
@@ -911,25 +1134,45 @@ pub fn codex_agent(bytes: &[u8], filename: &str) -> Result<(Converted, Converted
                 .collect()
         });
     let mut fields = json!({"name":name,"description":desc});
-    let effort = doc
+    let mut model_mapped = false;
+    let source_model = doc.get("model").and_then(Item::as_str).unwrap_or("").trim();
+    if !source_model.is_empty() {
+        if let Some(mapped) = resolve_model_rules(claude_rules, &source_model.to_ascii_lowercase())
+        {
+            model_mapped = true;
+            if !mapped.eq_ignore_ascii_case("inherit") {
+                fields["model"] = json!(mapped);
+            }
+        }
+    }
+    let target_claude_model = fields
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let raw_effort = doc
         .get("model_reasoning_effort")
         .and_then(Item::as_str)
-        .unwrap_or("")
-        .to_lowercase();
-    if ["low", "medium", "high", "xhigh"].contains(&effort.as_str()) {
+        .unwrap_or("");
+    if let Some(effort) = resolve_model_effort(
+        target_claude_model.as_deref(),
+        raw_effort,
+        None,
+        catalog,
+        "推理强度无法安全复用，未转换",
+        &mut warnings,
+    ) {
         fields["effort"] = json!(effort);
-    } else if !effort.is_empty() {
-        warnings.push("推理强度无法安全复用，未转换".into());
     }
     for (key, _) in doc.iter() {
-        if ![
+        let handled = [
             "name",
             "description",
             "developer_instructions",
             "model_reasoning_effort",
         ]
         .contains(&key)
-        {
+            || (key == "model" && model_mapped);
+        if !handled {
             warnings.push(format!(
                 "Codex {key} 无 Claude 安全等价字段，转换时不会执行"
             ));
@@ -943,7 +1186,7 @@ pub fn codex_agent(bytes: &[u8], filename: &str) -> Result<(Converted, Converted
     );
     Ok((
         Converted {
-            name: if raw.trim().to_owned().is_empty() {
+            name: if raw.trim().is_empty() {
                 name.clone()
             } else {
                 raw.trim().into()
@@ -1052,6 +1295,170 @@ pub fn parse_antigravity_agent(bytes: &[u8], filename: &str) -> Result<Converted
         warnings: unique(warnings),
         disabled: false,
     })
+}
+
+fn kiro_tool(source: &str) -> Option<&'static str> {
+    match source {
+        "Read" | "read_file" => Some("read_file"),
+        "Glob" | "find_by_name" => Some("file_search"),
+        "Grep" | "grep_search" => Some("grep_search"),
+        "Edit" | "MultiEdit" | "edit_file" => Some("str_replace"),
+        "Write" | "write_file" => Some("fs_write"),
+        "Bash" => Some("execute_bash"),
+        "PowerShell" => Some("execute_pwsh"),
+        "WebSearch" | "search_web" => Some("web_search"),
+        "WebFetch" | "read_url_content" => Some("web_fetch"),
+        "Agent" | "Task" | "invoke_subagent" => Some("subagent"),
+        _ => None,
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KiroAgentFrontmatter<'a> {
+    name: String,
+    description: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    excluded_tools: Vec<String>,
+    include_mcp_json: bool,
+    include_powers: bool,
+}
+
+fn kiro_agent_config<'a>(
+    name: &str,
+    description: &'a str,
+    model: &str,
+    rules: &'a [ModelRule],
+) -> KiroAgentFrontmatter<'a> {
+    KiroAgentFrontmatter {
+        name: safe_name(name, true),
+        description,
+        model: kiro_model(model, rules),
+        tools: None,
+        excluded_tools: Vec::new(),
+        include_mcp_json: false,
+        include_powers: false,
+    }
+}
+
+fn render_kiro_agent(
+    config: KiroAgentFrontmatter<'_>,
+    body: &str,
+    warnings: Vec<String>,
+) -> Result<Converted> {
+    let yaml = serde_yaml_ng::to_string(&config).map_err(err)?;
+    Ok(Converted {
+        name: config.name,
+        content: format!("---\n{yaml}---\n\n{body}\n").into_bytes(),
+        warnings: unique(warnings),
+        disabled: false,
+    })
+}
+
+fn markdown_agent_to_kiro(
+    name: &str,
+    description: &str,
+    body: &str,
+    fields: &Value,
+    mut warnings: Vec<String>,
+    rules: &[ModelRule],
+) -> Result<Converted> {
+    let mut config = kiro_agent_config(name, description, &clean(&fields["model"]), rules);
+    let mut excluded = Vec::new();
+    for item in tool_list(&fields["disallowedTools"]) {
+        let base = item.split('(').next().unwrap_or_default().trim();
+        if let Some(tool) = kiro_tool(base) {
+            excluded.push(tool.to_owned());
+        }
+        if base != item || kiro_tool(base).is_none() {
+            warnings.push(format!("工具限制 `{item}` 无法完整转换为 Kiro 工具规则"));
+        }
+    }
+    if let Some(tools) = fields.get("tools") {
+        let allowed = unique(
+            tool_list(tools)
+                .iter()
+                .filter_map(|item| match kiro_tool(item) {
+                    Some(tool) if !excluded.iter().any(|denied| denied == tool) => {
+                        Some(tool.to_owned())
+                    }
+                    Some(_) => None,
+                    None => {
+                        warnings.push(format!("工具限制 `{item}` 无法转换为 Kiro 工具规则"));
+                        None
+                    }
+                })
+                .collect(),
+        );
+        config.tools = Some(allowed);
+    }
+    config.excluded_tools = unique(excluded);
+    for key in ["permissionMode", "hooks", "mcpServers", "skills", "effort"] {
+        if fields.get(key).is_some() {
+            warnings.push(format!("Kiro 未迁移 Agent 的 `{key}` 设置"));
+        }
+    }
+    render_kiro_agent(config, body, warnings)
+}
+
+pub fn claude_agent_to_kiro_with_rules(agent: &Agent, rules: &[ModelRule]) -> Result<Converted> {
+    markdown_agent_to_kiro(
+        &agent.name,
+        &agent.description,
+        &agent.body,
+        &agent.fields,
+        agent.warnings.clone(),
+        rules,
+    )
+}
+
+pub fn codex_agent_to_kiro_with_rules(agent: &Converted, rules: &[ModelRule]) -> Result<Converted> {
+    let doc = parse_codex_agent_document(&agent.content)?;
+    let field = |key: &str| doc.get(key).and_then(Item::as_str).unwrap_or("").trim();
+    let name = &agent.name;
+    let prompt = field("developer_instructions");
+    let description = field("description");
+    let description = if description.is_empty() {
+        infer_description(prompt, &format!("{name} 代理"))
+    } else {
+        description.to_string()
+    };
+    let warnings = doc
+        .iter()
+        .filter(|(key, _)| {
+            !["name", "description", "developer_instructions", "model"].contains(key)
+        })
+        .map(|(key, _)| format!("Kiro 未迁移 Codex Agent 的 `{key}` 设置"))
+        .collect();
+    let mut config = kiro_agent_config(name, &description, field("model"), rules);
+    if field("sandbox_mode") == "read-only" {
+        config.tools = Some(
+            ["read_file", "list_directory", "file_search", "grep_search"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+    }
+    render_kiro_agent(config, prompt, warnings)
+}
+
+pub fn antigravity_agent_to_kiro_with_rules(
+    agent: &Converted,
+    rules: &[ModelRule],
+) -> Result<Converted> {
+    let (fields, body, _) = split(&agent.content, false)?;
+    markdown_agent_to_kiro(
+        &agent.name,
+        &clean(&fields["description"]),
+        body.trim(),
+        &fields,
+        agent.warnings.clone(),
+        rules,
+    )
 }
 fn mcp_server_names(fields: &Value) -> Vec<String> {
     fn names(value: &Value, output: &mut Vec<String>) {
@@ -1862,6 +2269,105 @@ fn boolean_value(value: &Value) -> Option<bool> {
 pub fn skill(bytes: &[u8], directory: &str, known: &[String]) -> Result<Converted> {
     skill_with_mode(bytes, directory, known, SkillMode::Codex)
 }
+
+/// Returns `Ok(false)` when a Skill package is already portable across clients and can be
+/// synced verbatim (or directory-linked) without rewriting `SKILL.md`.
+/// Returns `Ok(true)` when Claude-specific fields, runtime syntax, or directory normalization
+/// require per-client conversion. Returns `Err(...)` for invalid UTF-8 or invalid YAML frontmatter.
+pub fn skill_needs_conversion(bytes: &[u8], directory: &str, known: &[String]) -> Result<bool> {
+    let (fields, body, split_warnings) = split(bytes, true)?;
+    if !split_warnings.is_empty() {
+        return Ok(true);
+    }
+    let canonical = safe_name(directory, true);
+    if canonical != directory {
+        return Ok(true);
+    }
+    if clean(&fields["description"]).is_empty() {
+        return Ok(true);
+    }
+    for key in ["license", "compatibility"] {
+        if fields.get(key).is_some() {
+            let value = clean(&fields[key]);
+            if value.is_empty() || (key == "compatibility" && value.chars().count() > 500) {
+                return Ok(true);
+            }
+        }
+    }
+    if boolean_value(&fields["disable-model-invocation"]) == Some(true)
+        || boolean_value(&fields["user-invocable"]) == Some(false)
+    {
+        return Ok(true);
+    }
+    let readable = readable_fields(bytes);
+    if !readable
+        .get("when_to_use")
+        .or_else(|| readable.get("when-to-use"))
+        .map(String::as_str)
+        .unwrap_or("")
+        .is_empty()
+    {
+        return Ok(true);
+    }
+    if !list(&fields["paths"]).is_empty() {
+        return Ok(true);
+    }
+    if [
+        "disallowed-tools",
+        "tools",
+        "permissions",
+        "hooks",
+        "context",
+        "agent",
+        "model",
+        "effort",
+        "shell",
+        "skills",
+        "mcpServers",
+        "mcp-servers",
+        "arguments",
+    ]
+    .iter()
+    .any(|key| fields.get(*key).is_some())
+    {
+        return Ok(true);
+    }
+    let mut dummy = vec![];
+    if body.contains('$') {
+        if arguments_with_mode(&body, &fields, true, &mut dummy) != body {
+            return Ok(true);
+        }
+        if runtime_with_markers(&body, true, true, &mut dummy) != body {
+            return Ok(true);
+        }
+        if body.contains("CLAUDE_SKILL_DIR")
+            && re(r"\$\{CLAUDE_SKILL_DIR\}|\$CLAUDE_SKILL_DIR\b")
+                .find_iter(&body)
+                .any(|m| !escaped(&body, m.start()))
+        {
+            return Ok(true);
+        }
+    }
+    if body.contains("```!") || body.contains("!`") {
+        let before_warnings = dummy.len();
+        let _ = dynamic(&body, false, &mut dummy);
+        if dummy.len() > before_warnings {
+            return Ok(true);
+        }
+    }
+    if body.contains('/') {
+        let mut names = known.to_vec();
+        let source_name = clean(&fields["name"]);
+        names.extend([directory.to_owned(), source_name, canonical]);
+        let before_warnings = dummy.len();
+        let _ = rewrite_invocations(&body, &unique(names), &mut dummy);
+        if dummy.len() > before_warnings {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn skill_with_mode(
     bytes: &[u8],
     directory: &str,
@@ -1979,7 +2485,7 @@ pub fn skill_with_mode(
             "context"=>Some(format!("源 context 隔离模式未自动迁移；本 Skill 在 {target_label} 当前上下文中运行。")),
             "agent"=>Some("源 agent 委派未自动创建 Custom Agent；需要时应单独配置并显式委派。".into()),
             "disable-model-invocation" if boolean_value(&fields[key])==Some(true)=>Some(if portable {
-                "源 Skill 禁止模型主动调用；仅开启 Codex 时会同步 agents/openai.yaml 限制隐式匹配，Antigravity 无对应字段，请通过说明控制触发。".into()
+                "源 Skill 禁止模型主动调用。目标客户端若不支持此设置，请通过说明控制触发。".into()
             } else {
                 "源 Skill 禁止模型主动调用；agents/openai.yaml 仅禁止 Codex 基于用户提示的隐式匹配，不能保证等价覆盖 Claude 的子 Agent 预加载或自动化触发。".into()
             }),
@@ -2374,8 +2880,13 @@ mod tests {
         let bytes =
             b"---\nname: reviewer\ndescription: Review\nmodel: custom-role\n---\nReview code.\n";
         let agent = parse_claude_agent(bytes, "reviewer.md").unwrap();
-        let converted =
-            claude_agent_with_mapping(&agent, &HashSet::new(), &mapping, &HashSet::new()).unwrap();
+        let converted = claude_agent_with_mapping(
+            &agent,
+            &HashSet::new(),
+            &mapping,
+            &ModelEffortCatalog::default(),
+        )
+        .unwrap();
         let doc = std::str::from_utf8(&converted.content)
             .unwrap()
             .parse::<DocumentMut>()
@@ -2384,9 +2895,13 @@ mod tests {
         assert_eq!(doc["model_reasoning_effort"].as_str(), Some("medium"));
         let mut explicit = agent;
         explicit.fields["effort"] = json!("high");
-        let converted =
-            claude_agent_with_mapping(&explicit, &HashSet::new(), &mapping, &HashSet::new())
-                .unwrap();
+        let converted = claude_agent_with_mapping(
+            &explicit,
+            &HashSet::new(),
+            &mapping,
+            &ModelEffortCatalog::default(),
+        )
+        .unwrap();
         let doc = std::str::from_utf8(&converted.content)
             .unwrap()
             .parse::<DocumentMut>()
@@ -2466,9 +2981,13 @@ mod tests {
             let bytes =
                 format!("---\nname: reviewer\ndescription: Review\nmodel: {model}\n---\nReview.\n");
             let agent = parse_claude_agent(bytes.as_bytes(), "reviewer.md").unwrap();
-            let converted =
-                claude_agent_with_mapping(&agent, &HashSet::new(), &mapping, &HashSet::new())
-                    .unwrap();
+            let converted = claude_agent_with_mapping(
+                &agent,
+                &HashSet::new(),
+                &mapping,
+                &ModelEffortCatalog::default(),
+            )
+            .unwrap();
             let doc = std::str::from_utf8(&converted.content)
                 .unwrap()
                 .parse::<DocumentMut>()
@@ -2479,10 +2998,156 @@ mod tests {
         assert!(ModelMappingTable::from_value(&json!(null)).is_none());
     }
     #[test]
+    fn effort_resolution_reuses_target_model_capabilities_and_converges_safely() {
+        let catalog = ModelEffortCatalog::default()
+            .with_model_efforts("gpt-6.1-sol", &["low", "medium", "high", "xhigh", "max"])
+            .with_model_efforts("gpt-5.4", &["none", "low", "medium", "high", "xhigh"])
+            .with_model_efforts("kimi-k3", &["low", "high", "max"])
+            .with_model_efforts("gemini-3.1-pro-preview", &["low", "medium", "high"])
+            .with_model_efforts("qwen3.8-max", &["low", "medium", "xhigh"])
+            .with_model_efforts("qwen3-coder-plus", &[])
+            .with_model_efforts(
+                "claude-opus-5-5",
+                &["low", "medium", "high", "xhigh", "max"],
+            )
+            .with_model_efforts("claude-opus-4-6", &["low", "medium", "high", "max"]);
+        let mapping = ModelMappingTable {
+            default_reasoning_effort: "high".into(),
+            rules: vec![
+                ModelRule {
+                    source: "sol".into(),
+                    target: "gpt-6.1-sol".into(),
+                },
+                ModelRule {
+                    source: "g54".into(),
+                    target: "gpt-5.4".into(),
+                },
+                ModelRule {
+                    source: "kimi".into(),
+                    target: "kimi-k3".into(),
+                },
+                ModelRule {
+                    source: "gem".into(),
+                    target: "gemini-3.1-pro-preview".into(),
+                },
+                ModelRule {
+                    source: "qwen".into(),
+                    target: "qwen3.8-max".into(),
+                },
+                ModelRule {
+                    source: "coder".into(),
+                    target: "qwen3-coder-plus".into(),
+                },
+            ],
+        };
+        let convert = |model: &str, effort: &str| {
+            let effort_line = if effort.is_empty() {
+                String::new()
+            } else {
+                format!("effort: {effort}\n")
+            };
+            let bytes = format!(
+                "---\nname: reviewer\ndescription: Review\nmodel: {model}\n{effort_line}---\nBody.\n"
+            );
+            let agent = parse_claude_agent(bytes.as_bytes(), "reviewer.md").unwrap();
+            let converted =
+                claude_agent_with_mapping(&agent, &HashSet::new(), &mapping, &catalog).unwrap();
+            let doc = std::str::from_utf8(&converted.content)
+                .unwrap()
+                .parse::<DocumentMut>()
+                .unwrap();
+            (
+                doc.get("model_reasoning_effort")
+                    .and_then(Item::as_str)
+                    .map(str::to_owned),
+                converted.warnings,
+            )
+        };
+        assert_eq!(convert("sol", "xhigh").0.as_deref(), Some("xhigh"));
+        let (sol_max, sol_warn) = convert("sol", "max");
+        assert_eq!(sol_max.as_deref(), Some("max"));
+        assert!(sol_warn.is_empty());
+
+        let (g54_max, g54_warn) = convert("g54", "max");
+        assert_eq!(g54_max.as_deref(), Some("xhigh"));
+        assert!(g54_warn
+            .iter()
+            .any(|w| w.contains("已按模型能力调整为 xhigh")));
+
+        assert_eq!(convert("kimi", "medium").0.as_deref(), Some("high"));
+        assert_eq!(convert("kimi", "xhigh").0.as_deref(), Some("max"));
+        assert_eq!(convert("kimi", "none").0.as_deref(), Some("low"));
+
+        let (gem_xhigh, gem_warn) = convert("gem", "xhigh");
+        assert_eq!(gem_xhigh.as_deref(), Some("high"));
+        assert!(gem_warn
+            .iter()
+            .any(|w| w.contains("已按模型能力调整为 high")));
+
+        // Default effort "high" on qwen3.8-max [low, medium, xhigh] adjusts to xhigh.
+        let (qwen_default, qwen_warn) = convert("qwen", "");
+        assert_eq!(qwen_default.as_deref(), Some("xhigh"));
+        assert!(qwen_warn
+            .iter()
+            .any(|w| w.contains("已按模型能力调整为 xhigh")));
+
+        // Explicitly non-reasoning model omits effort.
+        let (coder_explicit, coder_warn) = convert("coder", "high");
+        assert_eq!(coder_explicit, None);
+        assert!(coder_warn.iter().any(|w| w.contains("不支持推理强度设置")));
+        let (coder_default, coder_default_warn) = convert("coder", "");
+        assert_eq!(coder_default, None);
+        assert!(coder_default_warn.is_empty());
+
+        // Codex -> Claude reuses catalog for concrete Claude models.
+        let claude_rules = vec![
+            ModelRule {
+                source: "gpt-6.1-sol".into(),
+                target: "claude-opus-5-5".into(),
+            },
+            ModelRule {
+                source: "gpt-5.4".into(),
+                target: "claude-opus-4-6".into(),
+            },
+        ];
+        let (_, claude_55) = codex_agent_with_claude_rules(
+            b"name = \"rev\"\ndescription = \"Rev\"\nmodel = \"gpt-6.1-sol\"\nmodel_reasoning_effort = \"max\"\ndeveloper_instructions = \"Do\"\n",
+            "rev.toml",
+            &claude_rules,
+            &catalog,
+        )
+        .unwrap();
+        assert!(std::str::from_utf8(&claude_55.content)
+            .unwrap()
+            .contains("effort: max"));
+
+        let (_, claude_46) = codex_agent_with_claude_rules(
+            b"name = \"rev\"\ndescription = \"Rev\"\nmodel = \"gpt-5.4\"\nmodel_reasoning_effort = \"xhigh\"\ndeveloper_instructions = \"Do\"\n",
+            "rev.toml",
+            &claude_rules,
+            &catalog,
+        )
+        .unwrap();
+        assert!(std::str::from_utf8(&claude_46.content)
+            .unwrap()
+            .contains("effort: max"));
+        assert!(claude_46
+            .warnings
+            .iter()
+            .any(|w| w.contains("已按模型能力调整为 max")));
+    }
+    #[test]
     fn invalid_yaml_and_cross_platform_names() {
         assert!(skill(b"---\nname: one\nname: two\n---\nbody", "x", &[]).is_err());
         assert_eq!(safe_name("Caf\u{00e9} Skill", true), "cafe-skill");
         assert_eq!(safe_name("CON", true), "x-con");
+        let portable_with_trailing_blanks = b"\xef\xbb\xbf---\r\nname: compose-blueprint\r\ndescription: Route blueprints\r\nargument-hint: hint\r\nuser-invocable: true\r\ndisable-model-invocation: false\r\n---\r\n\r\nRead `flow/SKILL.md` for FlowGraph / BT.\r\n\r\n\r\n";
+        assert!(!skill_needs_conversion(
+            portable_with_trailing_blanks,
+            "compose-blueprint",
+            &["compose-blueprint".into()],
+        )
+        .unwrap());
     }
     #[test]
     fn portable_skill_keeps_standard_prose_without_codex_tool_rewrites() {

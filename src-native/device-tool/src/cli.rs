@@ -5,14 +5,155 @@ mod windows_workbench;
 #[cfg(target_os = "macos")]
 #[path = "workbench.rs"]
 mod workbench;
+#[path = "worker_cli.rs"]
+mod worker_cli;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::fs;
 use xwx_device::{identifier, Result, Server};
 const HELP: &str = "xwx-device ios UDID APP_BUNDLE TEAM_ID WDA_BUNDLE\nxwx-device android SERIAL PACKAGE ACTIVITY\nxwx-device SESSION screenshot FILE.png | source | tap X Y | swipe X1 Y1 X2 Y2 | input TEXT | find TYPE LABEL | click ELEMENT | value ELEMENT | mirror | close\nSet XWX_DEVICE_RECORD to append successful coordinate gestures and text to a JSONL file.\nxwx-device SESSION replay FILE.jsonl\nThe local Appium server defaults to http://127.0.0.1:4723.";
+
+/// Deck reads this tool's stdout until the pipe closes. A detached helper that keeps the
+/// inherited pipe open would block that read forever, so stdio must never be inherited.
+#[cfg(windows)]
+fn stop_stdio_inheritance() {
+    use core::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            let handle = GetStdHandle(which);
+            if handle.is_null() || handle as isize == -1 {
+                continue;
+            }
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn resolve_device_tool_root() -> Result<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("XWX_DEVICE_TOOL_ROOT").filter(|v| !v.is_empty()) {
+        return Ok(std::path::PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::var_os("XWX_DECK_DATA_ROOT").filter(|v| !v.is_empty()) {
+        return Ok(std::path::PathBuf::from(dir).join("device-tool"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(base) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Ok(std::path::PathBuf::from(base)
+                .join("xwx-deck")
+                .join("device-tool"));
+        }
+        Err("找不到 APPDATA 目录".into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").ok_or("找不到用户目录")?;
+        Ok(std::path::PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("xwx-deck")
+            .join("device-tool"))
+    }
+}
+
 #[tokio::main]
 pub async fn run() -> Result<()> {
+    #[cfg(windows)]
+    stop_stdio_inheritance();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["--self-info"] {
+        println!(
+            "{}",
+            json!({
+                "toolId": "device-console",
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocolVersion": 1,
+                "platforms": ["ios", "android", "harmony"],
+            })
+        );
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--worker") {
+        worker_cli::run(args.get(1).map(String::as_str).unwrap_or_default());
+        return Ok(());
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if args.as_slice() == ["--console-daemon"] {
+        return xwx_device::console_daemon::serve().await;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if args.first().map(String::as_str) == Some("--android-wireless") {
+        let root = resolve_device_tool_root()?;
+        let id = xwx_device::console_daemon::run_android_wireless(root, &args[1..])
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        println!("{id}");
+        return Ok(());
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if args.first().map(String::as_str) == Some("--ios-signer-server") {
+        if args.len() > 2 {
+            return Err("用法：--ios-signer-server [BIND_ADDR]".into());
+        }
+        let addr = args.get(1).map(String::as_str).unwrap_or("127.0.0.1:18990");
+        let fallback = std::env::var_os("XWX_IOS_FALLBACK_IPA")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        return xwx_device::console_daemon::run_ios_signer_server(addr, fallback)
+            .await
+            .map_err(Into::into);
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if args.first().map(String::as_str) == Some("--ios-auto-sign") {
+        if args.len() < 2 || args.len() > 4 {
+            return Err("用法：--ios-auto-sign UDID [DEVICE_NAME] [OUTPUT_IPA]".into());
+        }
+        let udid = &args[1];
+        let name = args.get(2).map(String::as_str);
+        let output = args.get(3).map(std::path::PathBuf::from);
+        let fallback = std::env::var_os("XWX_IOS_FALLBACK_IPA")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let out = xwx_device::console_daemon::run_ios_auto_sign(
+            udid,
+            name,
+            fallback.as_deref(),
+            output.as_deref(),
+        )
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        println!("{out}");
+        return Ok(());
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if let [mode, device] = args.as_slice() {
+        if mode == "--ios-legacy-wda" {
+            let device = device.clone();
+            return std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .thread_stack_size(16 << 20)
+                        .build()
+                        .map_err(|e| e.to_string())?
+                        .block_on(xwx_device::ios_legacy::serve_wda(&device))
+                })?
+                .join()
+                .map_err(|_| "线程异常退出")?
+                .map_err(Into::into);
+        }
+    }
     #[cfg(target_os = "macos")]
     if let [mode, op, device] = args.as_slice() {
         if mode == "--workbench" {
@@ -74,6 +215,20 @@ pub async fn run() -> Result<()> {
     }
     if let [mode, platform, device] = args.as_slice() {
         if mode == "--device-mcp" {
+            #[cfg(any(windows, target_os = "macos"))]
+            if platform == "android" {
+                let root = resolve_device_tool_root()?;
+                return xwx_device::console_daemon::run_android_mcp(root, device)
+                    .await
+                    .map_err(Into::into);
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            if platform == "harmony" {
+                let root = resolve_device_tool_root()?;
+                return xwx_device::console_daemon::run_harmony_mcp(root, device)
+                    .await
+                    .map_err(Into::into);
+            }
             #[cfg(windows)]
             if platform == "ios" {
                 return xwx_device::ios_core::run_mcp(device.clone()).map_err(Into::into);

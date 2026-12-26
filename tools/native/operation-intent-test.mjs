@@ -134,6 +134,16 @@ try {
   assert.deepEqual(JSON.parse(await readFile(ledger, 'utf8')), { directCheckpointsExpanded: true });
   pass('a missing indexed rollout defers only its history repair until the file is available');
 
+  await rpc('toggleTracing', true);
+  await writeFile(ledger, JSON.stringify(pending));
+  const codexOff = await rpc('toggleClient', 'codex-cli');
+  assert.equal(codexOff.tracingEnabled, true);
+  assert.equal(codexOff.clients.find(c => c.id === 'codex-cli').enabled, false);
+  assert.deepEqual(JSON.parse(await readFile(ledger, 'utf8')), { directCheckpointsExpanded: true });
+  await rpc('toggleClient', 'codex-cli');
+  await rpc('toggleTracing', false);
+  pass('disabling ChatGPT on Trace page repairs pending direct thread checkpoints immediately');
+
   await rpc('toggleTracing', true); live = await rpc('getState');
   await writeFile(config, 'model = [broken while Trace is active');
   await rpc('toggleTracing', false);
@@ -216,6 +226,41 @@ try {
   assert.equal(JSON.parse(await readFile(claude, 'utf8')).env?.ANTHROPIC_BASE_URL, undefined);
   assert.deepEqual(JSON.parse(await readFile(claude, 'utf8')).permissions, { allow: ['Read'] });
   pass('wrong-shaped Claude fields retain unrelated permissions and malformed active overlays are rebuilt before stopping');
+
+  await rpc('toggleTracing', true); live = await rpc('getState');
+  assert.equal(live.clients.find(c => c.id === 'claude-cli').enabled, true);
+  assert.ok(JSON.parse(await readFile(claude, 'utf8')).env.ANTHROPIC_BASE_URL.includes(live.localBaseUrl));
+  const liveStream = await fetch(live.localBaseUrl + '/v1/responses', { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'fixture-model', input: 'hold', stream: true }) });
+  const liveReader = liveStream.body.getReader();
+  const firstChunk = await liveReader.read();
+  assert.equal(firstChunk.done, false);
+  const toggledOff = await rpc('toggleClient', 'claude-cli');
+  assert.equal(toggledOff.localBaseUrl, live.localBaseUrl);
+  assert.equal(toggledOff.clients.find(c => c.id === 'claude-cli').enabled, false);
+  assert.ok(!(JSON.parse(await readFile(claude, 'utf8')).env?.ANTHROPIC_BASE_URL ?? '').includes('127.0.0.1'), 'disabling Claude restores direct Claude endpoint');
+  assert.ok((await readFile(config, 'utf8')).includes(live.localBaseUrl), 'disabling Claude leaves Codex gateway config intact');
+  for (const response of held.splice(0)) {
+    response.end('event: response.completed\ndata: {"type":"response.completed","response":{"id":"held-done","status":"completed","output":[]}}\n\n');
+  }
+  let tail = '';
+  for (;;) {
+    const part = await liveReader.read();
+    if (part.done) break;
+    tail += new TextDecoder().decode(part.value);
+  }
+  assert.match(tail, /held-done/, 'toggling another client must keep in-flight streams alive without restarting the gateway');
+  const toggledBack = await rpc('toggleClient', 'claude-cli');
+  assert.equal(toggledBack.localBaseUrl, live.localBaseUrl);
+  assert.equal(toggledBack.clients.find(c => c.id === 'claude-cli').enabled, true);
+  assert.ok(JSON.parse(await readFile(claude, 'utf8')).env.ANTHROPIC_BASE_URL.includes(live.localBaseUrl), 're-enabling Claude restores gateway endpoint without restarting gateway');
+  const repairPlan = await rpc('inspectTraceIndexRepair');
+  await rpc('applyTraceIndexRepair', repairPlan.indexSha256);
+  const clearedWhileLive = await rpc('clearHistory');
+  assert.equal(clearedWhileLive.tracingEnabled, true);
+  assert.equal(clearedWhileLive.traces, 0);
+  await rpc('toggleTracing', false);
+  pass('toggling an unrelated client preserves active streams, gateway port and configs; idle Trace allows index repair and history clear');
   await writeFile(join(root, 'codex-direct.json'), '{invalid direct ledger');
   await writeFile(config, 'model = [broken first configuration');
   await rpc('switchClientProvider', { client: 'codex', providerId: id });

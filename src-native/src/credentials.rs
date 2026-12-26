@@ -53,6 +53,7 @@ pub(super) fn protected(relative: &str) -> bool {
         "official-chatgpt-accounts.json",
         "copilot-accounts.json",
         "cursor-accounts.json",
+        "kiro-accounts.json",
         "claude-subscription-accounts.json",
         "codex-direct.json",
         "claude-direct.json",
@@ -1091,6 +1092,86 @@ fn clear_cli_lease_cloexec(fd: i32) -> std::io::Result<()> {
     Ok(())
 }
 
+pub(super) struct SpawnError {
+    pub kind: std::io::ErrorKind,
+    pub os_code: Option<i32>,
+    pub message: String,
+}
+
+impl SpawnError {
+    pub(super) fn other(message: &str) -> Self {
+        Self {
+            kind: std::io::ErrorKind::Other,
+            os_code: None,
+            message: message.to_owned(),
+        }
+    }
+
+    pub(super) fn from_io(error: &std::io::Error) -> Self {
+        let kind = error.kind();
+        let os_code = error.raw_os_error();
+        let message = format_spawn_io_message(kind, os_code);
+        Self {
+            kind,
+            os_code,
+            message,
+        }
+    }
+}
+
+pub(super) fn format_spawn_io_message(kind: std::io::ErrorKind, os_code: Option<i32>) -> String {
+    #[cfg(windows)]
+    match os_code {
+        Some(5) => return "无法启动官方账号服务（拒绝访问，错误码 5）".into(),
+        Some(1920) => return "无法启动官方账号服务（无法访问应用目录，错误码 1920）".into(),
+        Some(225) => return "无法启动官方账号服务（被安全软件拦截，错误码 225）".into(),
+        Some(193) => return "无法启动官方账号服务（程序与当前系统不兼容，错误码 193）".into(),
+        Some(740) => return "无法启动官方账号服务（需要管理员权限，错误码 740）".into(),
+        Some(2) | Some(3) => return "无法启动官方账号服务（文件不存在，错误码 2）".into(),
+        Some(code) => return format!("无法启动官方账号服务（系统错误码 {code}）"),
+        None => {}
+    }
+    #[cfg(unix)]
+    match os_code {
+        Some(libc::EACCES) => {
+            return format!("无法启动官方账号服务（权限不足，错误码 {}）", libc::EACCES);
+        }
+        Some(libc::EPERM) => {
+            return format!(
+                "无法启动官方账号服务（被系统安全策略阻止，错误码 {}）",
+                libc::EPERM
+            );
+        }
+        Some(libc::ENOENT) | Some(libc::ENOTDIR) => {
+            return format!(
+                "无法启动官方账号服务（文件不存在，错误码 {}）",
+                os_code.unwrap_or(libc::ENOENT)
+            );
+        }
+        Some(libc::ENOEXEC) => {
+            return format!(
+                "无法启动官方账号服务（程序与当前系统不兼容，错误码 {}）",
+                libc::ENOEXEC
+            );
+        }
+        #[cfg(target_os = "macos")]
+        Some(86) => {
+            return "无法启动官方账号服务（程序架构与当前 Mac 不兼容，错误码 86）".into();
+        }
+        Some(code) => return format!("无法启动官方账号服务（系统错误码 {code}）"),
+        None => {}
+    }
+    #[cfg(not(any(windows, unix)))]
+    if let Some(code) = os_code {
+        return format!("无法启动官方账号服务（系统错误码 {code}）");
+    }
+    match kind {
+        std::io::ErrorKind::PermissionDenied => "无法启动官方账号服务（权限不足）".into(),
+        std::io::ErrorKind::NotFound => "无法启动官方账号服务（找不到程序文件）".into(),
+        _ => "无法启动官方账号服务".into(),
+    }
+}
+
 impl CliHome {
     pub fn create(root: &Path) -> Result<Self> {
         let mut nonce = [0u8; 16];
@@ -1138,6 +1219,19 @@ impl CliHome {
         } else {
             serde_json::from_str(&before).map_err(|_| "临时授权目录账本损坏，未覆盖")?
         };
+        #[cfg(unix)]
+        jobs.retain(|existing| match fs::symlink_metadata(existing) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            _ => match inspect_cli_home(existing, root) {
+                Ok(CliHomeState::Idle(lease)) => {
+                    let removed = fs::remove_dir_all(existing).is_ok();
+                    drop(lease);
+                    !removed
+                }
+                Ok(CliHomeState::OsPurgedShell) => fs::remove_dir_all(existing).is_err(),
+                Ok(CliHomeState::Busy) | Err(_) => true,
+            },
+        });
         jobs.push(home.path.clone());
         write_checked(
             &ledger,
@@ -1152,16 +1246,19 @@ impl CliHome {
         }
         raw_write_new(&self.path.join(name), value.as_bytes())
     }
-    /// Streaming app-server transport with the same inherited lease/recovery
-    /// contract as one-shot CLI refreshes.
-    pub fn spawn(
+    /// Detailed spawn error retaining OS error code and actionable localized cause.
+    pub fn spawn_detailed(
         &mut self,
         command: &mut tokio::process::Command,
-    ) -> Result<tokio::process::Child> {
+    ) -> std::result::Result<tokio::process::Child, SpawnError> {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            let fd = self.lease.as_ref().ok_or("临时授权租约已释放")?.as_raw_fd();
+            let fd = self
+                .lease
+                .as_ref()
+                .ok_or_else(|| SpawnError::other("临时授权租约已释放"))?
+                .as_raw_fd();
             unsafe {
                 command.pre_exec(move || clear_cli_lease_cloexec(fd));
             }
@@ -1171,11 +1268,22 @@ impl CliHome {
         let child = command
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| "无法启动官方账号服务")?;
+            .map_err(|error| SpawnError::from_io(&error))?;
         #[cfg(windows)]
-        self.job.attach(&child)?;
+        self.job
+            .attach(&child)
+            .map_err(|msg| SpawnError::other(&msg))?;
         self.completed = false;
         Ok(child)
+    }
+    /// Streaming app-server transport with the same inherited lease/recovery
+    /// contract as one-shot CLI refreshes.
+    #[allow(dead_code)]
+    pub fn spawn(
+        &mut self,
+        command: &mut tokio::process::Command,
+    ) -> Result<tokio::process::Child> {
+        self.spawn_detailed(command).map_err(|error| error.message)
     }
     pub fn exited(&mut self) {
         self.completed = true;
@@ -1231,8 +1339,26 @@ impl Drop for CliHome {
         if !self.completed {
             return;
         }
-        let Ok(Some(lease)) = cli_home_lease(&self.path, &self.root) else {
-            return;
+        #[cfg(unix)]
+        let state = {
+            let mut state = inspect_cli_home(&self.path, &self.root);
+            if self.completed {
+                for _ in 0..5 {
+                    if !matches!(state, Ok(CliHomeState::Busy)) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    state = inspect_cli_home(&self.path, &self.root);
+                }
+            }
+            state
+        };
+        #[cfg(not(unix))]
+        let state = inspect_cli_home(&self.path, &self.root);
+        let lease = match state {
+            Ok(CliHomeState::Idle(lease)) => Some(lease),
+            Ok(CliHomeState::OsPurgedShell) => None,
+            Ok(CliHomeState::Busy) | Err(_) => return,
         };
         if fs::remove_dir_all(&self.path).is_err() {
             return;
@@ -1252,7 +1378,40 @@ impl Drop for CliHome {
         }
     }
 }
-fn cli_home_lease(path: &Path, root: &Path) -> Result<Option<fs::File>> {
+enum CliHomeState {
+    Idle(fs::File),
+    Busy,
+    OsPurgedShell,
+}
+fn contains_no_regular_files(dir: &Path) -> Result<bool> {
+    const MAX_DEPTH: usize = 16;
+    const MAX_ENTRIES: usize = 512;
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((current, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(&current).map_err(err)? {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return Ok(false);
+            }
+            let entry = entry.map_err(err)?;
+            let kind = entry.file_type().map_err(err)?;
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push((entry.path(), depth + 1));
+                continue;
+            }
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+fn inspect_cli_home(path: &Path, root: &Path) -> Result<CliHomeState> {
     let temp = fs::canonicalize(std::env::temp_dir()).map_err(err)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let valid = name
@@ -1275,10 +1434,22 @@ fn cli_home_lease(path: &Path, root: &Path) -> Result<Option<fs::File>> {
         return Err("临时授权恢复目录异常，已保留".into());
     }
     let owner = storage::digest(root.to_string_lossy().as_bytes());
-    if raw(&path.join(".xwxdeck-cli-owner"))?.as_deref() != Some(owner.as_bytes()) {
-        return Err("临时授权恢复所有权冲突，已保留".into());
-    }
     let lock = path.join(".xwxdeck-cli-lease");
+    match raw(&path.join(".xwxdeck-cli-owner"))? {
+        Some(found) if found.as_slice() == owner.as_bytes() => {}
+        Some(_) => return Err("临时授权恢复所有权冲突，已保留".into()),
+        None => {
+            // macOS dirhelper purges regular files (>3 days) in $TMPDIR while leaving
+            // behind empty subdirs and Codex arg0 symlinks. If both ownership and lease
+            // files are gone and no regular files remain, only a dead shell is left.
+            let lock_absent = fs::symlink_metadata(&lock)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if lock_absent && contains_no_regular_files(path)? {
+                return Ok(CliHomeState::OsPurgedShell);
+            }
+            return Err("临时授权恢复所有权冲突，已保留".into());
+        }
+    }
     if !fs::symlink_metadata(&lock)
         .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
     {
@@ -1293,8 +1464,8 @@ fn cli_home_lease(path: &Path, root: &Path) -> Result<Option<fs::File>> {
         .open(lock)
         .map_err(err)?;
     match lease.try_lock() {
-        Ok(()) => Ok(Some(lease)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Ok(()) => Ok(CliHomeState::Idle(lease)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(CliHomeState::Busy),
         Err(e) => Err(err(e)),
     }
 }
@@ -1309,26 +1480,23 @@ fn cleanup_cli_homes(root: &Path) -> Result<()> {
     if jobs.len() > 64 {
         return Err("临时授权目录账本超出上限".into());
     }
-    #[cfg(unix)]
-    let mut ready: Vec<(PathBuf, fs::File)> = vec![];
-    #[cfg(not(unix))]
-    let ready: Vec<(PathBuf, fs::File)> = vec![];
+    let mut ready: Vec<(PathBuf, Option<fs::File>)> = vec![];
     let mut retained = vec![];
     // Validate every ownership marker before deleting the first directory.
     for path in jobs {
         if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             continue;
         }
-        let lease = cli_home_lease(&path, root)?;
-        #[cfg(unix)]
-        match lease {
-            Some(lease) => ready.push((path, lease)),
-            None => retained.push(path),
-        }
-        #[cfg(not(unix))]
-        {
-            drop(lease);
-            retained.push(path);
+        match inspect_cli_home(&path, root)? {
+            CliHomeState::OsPurgedShell => ready.push((path, None)),
+            #[cfg(unix)]
+            CliHomeState::Idle(lease) => ready.push((path, Some(lease))),
+            #[cfg(not(unix))]
+            CliHomeState::Idle(lease) => {
+                drop(lease);
+                retained.push(path);
+            }
+            CliHomeState::Busy => retained.push(path),
         }
     }
     for (path, lease) in ready {
@@ -1357,11 +1525,16 @@ pub(super) fn assert_cli_homes_idle(root: &Path) -> Result<()> {
         {
             continue;
         }
-        if cli_home_lease(&path, root)?.is_none() {
-            return Err("授权 CLI 仍在使用临时目录，请结束授权后重新重置；原数据保留".into());
+        match inspect_cli_home(&path, root)? {
+            CliHomeState::OsPurgedShell => continue,
+            CliHomeState::Busy => {
+                return Err("授权 CLI 仍在使用临时目录，请结束授权后重新重置；原数据保留".into());
+            }
+            CliHomeState::Idle(_) => {
+                #[cfg(not(unix))]
+                return Err("此平台尚未验证授权子进程退出，临时目录与恢复记录保留".into());
+            }
         }
-        #[cfg(not(unix))]
-        return Err("此平台尚未验证授权子进程退出，临时目录与恢复记录保留".into());
     }
     Ok(())
 }
@@ -1852,7 +2025,7 @@ mod tests {
                 );
                 drop(home);
                 assert!(
-                    cli_home_lease(&path, &root).unwrap().is_none(),
+                    matches!(inspect_cli_home(&path, &root).unwrap(), CliHomeState::Busy),
                     "the actual exec child still owns its inherited lock"
                 );
                 cleanup_cli_homes(&root).unwrap();
@@ -1925,6 +2098,78 @@ mod tests {
             remaining.is_empty(),
             "completed homes must all leave the ledger"
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_reclaims_os_purged_symlink_shells_but_blocks_regular_files_and_foreign_owners() {
+        let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = temp.join(format!(
+            "xwxdeck-cli-shell-root-{}-{}",
+            std::process::id(),
+            millis()
+        ));
+        fs::create_dir(&root).unwrap();
+        let target_file = root.join("external-target.txt");
+        fs::write(&target_file, "must survive").unwrap();
+
+        let make_hex = |tag: u8| format!("{tag:02x}").repeat(16);
+
+        // 1. OS-purged shell: missing owner & lease, only empty subdirs + symlink (like macOS dirhelper).
+        let shell = temp.join(format!("xwxdeck-cli-{}", make_hex(0xa1)));
+        fs::create_dir_all(shell.join("tmp/arg0-macos/codex-arg0test")).unwrap();
+        fs::create_dir_all(shell.join("skills/.system/nested")).unwrap();
+        std::os::unix::fs::symlink(
+            &target_file,
+            shell.join("tmp/arg0-macos/codex-arg0test/apply_patch"),
+        )
+        .unwrap();
+        let ledger = root.join("native-cli-work.json");
+        fs::write(&ledger, serde_json::to_string(&vec![&shell]).unwrap()).unwrap();
+        assert_cli_homes_idle(&root).unwrap();
+        cleanup_cli_homes(&root).unwrap();
+        assert!(!shell.exists(), "OS-purged symlink shell should be removed");
+        assert_eq!(
+            fs::read_to_string(&target_file).unwrap(),
+            "must survive",
+            "symlink target must never be deleted"
+        );
+        assert_eq!(read(&ledger).unwrap().as_deref(), Some("[]"));
+
+        // 2. Missing owner WITH a regular file must still fail closed.
+        let with_file = temp.join(format!("xwxdeck-cli-{}", make_hex(0xb2)));
+        fs::create_dir_all(&with_file).unwrap();
+        fs::write(with_file.join("auth.json"), "secret").unwrap();
+        fs::write(&ledger, serde_json::to_string(&vec![&with_file]).unwrap()).unwrap();
+        let err = cleanup_cli_homes(&root).unwrap_err();
+        assert!(err.contains("所有权冲突"), "unexpected error: {err}");
+        assert!(with_file.join("auth.json").is_file());
+        fs::remove_dir_all(&with_file).unwrap();
+
+        // 3. Foreign owner marker must still fail closed even with no other files.
+        let foreign = temp.join(format!("xwxdeck-cli-{}", make_hex(0xc3)));
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join(".xwxdeck-cli-owner"), "foreign-owner-digest").unwrap();
+        fs::write(&ledger, serde_json::to_string(&vec![&foreign]).unwrap()).unwrap();
+        let err = cleanup_cli_homes(&root).unwrap_err();
+        assert!(err.contains("所有权冲突"), "unexpected error: {err}");
+        assert!(foreign.is_dir());
+        fs::remove_dir_all(&foreign).unwrap();
+
+        // 4. Opportunistic cleanup inside CliHome::create reaps already-released shells.
+        let shell2 = temp.join(format!("xwxdeck-cli-{}", make_hex(0xd4)));
+        fs::create_dir_all(shell2.join("tmp/arg0-macos")).unwrap();
+        fs::write(&ledger, serde_json::to_string(&vec![&shell2]).unwrap()).unwrap();
+        let active = CliHome::create(&root).unwrap();
+        let live: Vec<PathBuf> = serde_json::from_str(&read(&ledger).unwrap().unwrap()).unwrap();
+        assert!(
+            !shell2.exists(),
+            "stale OS-purged shell should be reaped on next create"
+        );
+        assert_eq!(live, vec![active.path.clone()]);
+        drop(active);
+        assert_eq!(read(&ledger).unwrap().as_deref(), Some("[]"));
+
+        fs::remove_dir_all(&root).unwrap();
     }
     #[test]
     fn nonce_authentication_and_path_binding() {

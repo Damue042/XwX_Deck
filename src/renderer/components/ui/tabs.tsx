@@ -1,24 +1,40 @@
 "use client";
 
 import { Tabs as TabsPrimitive } from "@base-ui/react/tabs";
-import type React from "react";
+import * as React from "react";
+import { useSlidingIndicator } from "@/lib/motion";
 import { cn } from "@/lib/utils";
 
 export type TabsVariant = "default" | "underline";
 
+const TabsActiveContext = React.createContext<unknown>(undefined);
+
 export function Tabs({
   className,
+  value,
+  defaultValue,
+  onValueChange,
   ...props
 }: TabsPrimitive.Root.Props): React.ReactElement {
+  const [uncontrolled, setUncontrolled] = React.useState(defaultValue);
+  const activeValue = value !== undefined ? value : uncontrolled;
   return (
-    <TabsPrimitive.Root
-      className={cn(
-        "flex flex-col gap-2 data-[orientation=vertical]:flex-row",
-        className,
-      )}
-      data-slot="tabs"
-      {...props}
-    />
+    <TabsActiveContext.Provider value={activeValue}>
+      <TabsPrimitive.Root
+        className={cn(
+          "flex flex-col gap-2 data-[orientation=vertical]:flex-row",
+          className,
+        )}
+        data-slot="tabs"
+        value={value}
+        defaultValue={defaultValue}
+        onValueChange={(next, details) => {
+          if (value === undefined) setUncontrolled(next);
+          onValueChange?.(next, details);
+        }}
+        {...props}
+      />
+    </TabsActiveContext.Provider>
   );
 }
 
@@ -30,8 +46,31 @@ export function TabsList({
 }: TabsPrimitive.List.Props & {
   variant?: TabsVariant;
 }): React.ReactElement {
+  const activeValue = React.useContext(TabsActiveContext);
+  const listRef = React.useRef<HTMLDivElement>(null);
+  const pillRef = React.useRef<HTMLSpanElement>(null);
+  const [domTick, setDomTick] = React.useState(0);
+
+  React.useEffect(() => {
+    const el = listRef.current;
+    if (!el || typeof MutationObserver === "undefined") return;
+    const mo = new MutationObserver(() => setDomTick(tick => tick + 1));
+    mo.observe(el, { subtree: true, attributes: true, attributeFilter: ["data-active"], childList: true });
+    return () => mo.disconnect();
+  }, []);
+
+  const activeKey = typeof activeValue === "string" || typeof activeValue === "number"
+    ? activeValue
+    : domTick;
+
+  useSlidingIndicator(listRef, pillRef, '[data-slot="tabs-tab"][data-active]', activeKey, {
+    axis: "x",
+    deps: [domTick],
+  });
+
   return (
     <TabsPrimitive.List
+      ref={listRef}
       className={cn(
         "relative z-0 flex w-fit items-center justify-center gap-x-0.5 text-muted-foreground",
         "data-[orientation=vertical]:flex-col",
@@ -43,24 +82,26 @@ export function TabsList({
       data-slot="tabs-list"
       {...props}
     >
+      <span ref={pillRef} className="sliding-pill" aria-hidden="true" />
       {children}
-      <TabsPrimitive.Indicator
-        className={cn(
-          "absolute bottom-0 left-0 h-(--active-tab-height) w-(--active-tab-width) translate-x-(--active-tab-left) -translate-y-(--active-tab-bottom) transition-[width,translate] duration-180 ease-in-out",
-          variant === "underline"
-            ? "z-10 bg-primary data-[orientation=horizontal]:h-0.5 data-[orientation=vertical]:w-0.5 data-[orientation=vertical]:-translate-x-px data-[orientation=horizontal]:translate-y-px"
-            : "-z-1 rounded-md bg-background shadow-sm/5 dark:bg-input",
-        )}
-        data-slot="tab-indicator"
-      />
     </TabsPrimitive.List>
   );
 }
 
+function extractPlainTabLabel(children: React.ReactNode): string | undefined {
+  if (typeof children === "string") return children.trim() || undefined;
+  if (React.isValidElement<{ children?: React.ReactNode }>(children) && children.type === "span") {
+    return typeof children.props.children === "string" ? children.props.children.trim() || undefined : undefined;
+  }
+  return undefined;
+}
+
 export function TabsTab({
   className,
+  children,
   ...props
 }: TabsPrimitive.Tab.Props): React.ReactElement {
+  const reserveLabel = extractPlainTabLabel(children);
   return (
     <TabsPrimitive.Tab
       className={cn(
@@ -68,8 +109,11 @@ export function TabsTab({
         className,
       )}
       data-slot="tabs-tab"
+      data-label={reserveLabel}
       {...props}
-    />
+    >
+      {children}
+    </TabsPrimitive.Tab>
   );
 }
 

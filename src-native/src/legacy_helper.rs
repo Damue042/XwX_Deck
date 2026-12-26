@@ -96,6 +96,9 @@ fn toml_routes(source: &str) -> Result<Vec<String>> {
 /// Occupied ports and reused PIDs never authorize signalling another process.
 pub(super) fn preflight(root: &Path, registered: bool) -> Result<()> {
     use std::io::{Read, Write};
+    if !root.join("gateway").exists() {
+        return Ok(());
+    }
     let Some(source) = bounded(root, "gateway/runtime.json", registered)? else {
         return Ok(());
     };
@@ -165,6 +168,9 @@ pub(super) fn preflight(root: &Path, registered: bool) -> Result<()> {
 
 impl Pilot {
     pub(super) fn recover_legacy_helper(&self) -> Result<()> {
+        if !self.root.join("gateway").exists() {
+            return Ok(());
+        }
         let mut files = serde_json::Map::new();
         for name in CONTROL_FILES {
             if let Some(source) = bounded(&self.root, name, true)? {

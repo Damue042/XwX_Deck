@@ -11,7 +11,6 @@ import type {
   CodexEnhancementsSnapshot,
   ManagerTraceStats,
   ModelCatalogEntry,
-  ModelServiceSnapshot,
   XwXDeckRuntimeState,
   XwXDeckUpdateState,
   CompatibleServiceConfigSnapshot,
@@ -29,7 +28,6 @@ export interface BridgeState extends EditionBridgeState {
   readonly claudeDesktopSync: ClaudeDesktopSyncSnapshot | null;
   readonly codexConfig: CodexConfigSnapshot | null;
   readonly codexEnhancements: CodexEnhancementsSnapshot | null;
-  readonly modelServices: ModelServiceSnapshot | null;
   readonly modelCatalog: readonly ModelCatalogEntry[];
   readonly loadIssues: readonly string[];
   readonly booted: boolean;
@@ -71,7 +69,6 @@ export function BridgeProvider({ children }: Props): React.ReactElement {
     claudeDesktopSync: null,
     codexConfig: null,
     codexEnhancements: null,
-    modelServices: null,
     modelCatalog: [],
     loadIssues: [],
     booted: false,
@@ -90,12 +87,27 @@ export function BridgeProvider({ children }: Props): React.ReactElement {
   const fieldRevisionsRef = React.useRef(new Map<string, number>());
   const commit = React.useCallback((partial: Partial<BridgeData>, startedAt?: number) => {
     if (!mountedRef.current) return false;
-    const incoming = partial.runtime;
+    const rawIncoming = partial.runtime;
     const current = stateRef.current.runtime;
+    // Carry over cached custom background URL when capture broadcasts omit the
+    // multi-MB Base64 string because customImageFile is unchanged.
+    const incoming = rawIncoming && rawIncoming.traceAppearance?.customImageUnchanged
+      && current?.traceAppearance?.customImageUrl
+      && current.traceAppearance.customImageFile === rawIncoming.traceAppearance.customImageFile
+      ? {
+          ...rawIncoming,
+          traceAppearance: {
+            ...rawIncoming.traceAppearance,
+            customImageUrl: current.traceAppearance.customImageUrl,
+          },
+        }
+      : rawIncoming;
+    const normalizedPartial = incoming !== rawIncoming ? { ...partial, runtime: incoming } : partial;
     const staleRuntime = !!(incoming && current && (incoming.revision ?? 0) < (current.revision ?? 0));
-    const accepted = Object.fromEntries(Object.entries(partial).filter(([key]) => (
+    const accepted = Object.fromEntries(Object.entries(normalizedPartial).filter(([key, value]) => (
       (startedAt === undefined || (fieldRevisionsRef.current.get(key) ?? 0) <= startedAt)
       && (key !== 'runtime' || !staleRuntime)
+      && (key !== 'traceStats' || JSON.stringify(value) !== JSON.stringify(stateRef.current.traceStats))
     ))) as Partial<BridgeData>;
     // A newer push of the same completed action may precede its IPC result.
     // Preserve that notice, but suppress results of an obsolete action.
@@ -133,12 +145,19 @@ export function BridgeProvider({ children }: Props): React.ReactElement {
     const timers = new Set<ReturnType<typeof setTimeout>>();
     const setIssue = (label: string, issue: string | null) => {
       if (!alive) return;
-      setState(previous => ({
-        ...previous,
-        loadIssues: issue
-          ? [...previous.loadIssues.filter(item => !item.startsWith(`${label}：`)), `${label}：${issue}`]
-          : previous.loadIssues.filter(item => !item.startsWith(`${label}：`))
-      }));
+      const prefix = `${label}：`;
+      setState(previous => {
+        const nextEntry = issue ? `${prefix}${issue}` : null;
+        const hadPrefix = previous.loadIssues.some(item => item.startsWith(prefix));
+        if (!nextEntry && !hadPrefix) return previous;
+        if (nextEntry && previous.loadIssues.length === 1 && previous.loadIssues[0] === nextEntry) return previous;
+        const filtered = previous.loadIssues.filter(item => !item.startsWith(prefix));
+        const nextIssues = nextEntry ? [...filtered, nextEntry] : filtered;
+        if (nextIssues.length === previous.loadIssues.length && nextIssues.every((item, i) => item === previous.loadIssues[i])) {
+          return previous;
+        }
+        return { ...previous, loadIssues: nextIssues };
+      });
     };
     const load = <T,>(request: () => Promise<T>, label: string, project: (value: T) => Partial<BridgeData>) => {
       let pending = false;
@@ -188,7 +207,6 @@ export function BridgeProvider({ children }: Props): React.ReactElement {
     load(() => api.getCodexConfig(), '加载 ChatGPT 配置', codexConfig => ({ codexConfig }));
     load(() => api.getCodexEnhancements(), '加载 ChatGPT 增强设置', codexEnhancements => ({ codexEnhancements }));
     load(() => api.getCompatibleServiceConfig(), '加载模型服务配置', compatibleServiceConfig => ({ compatibleServiceConfig }));
-    load(() => api.getModelServices(), '加载模型服务', modelServices => ({ modelServices }));
     if (api.getModelClients) load(() => api.getModelClients!(), "加载客户端", modelClients => ({ modelClients }));
     load(() => api.getProviders(), '加载模型服务列表', providers => ({ providers }));
     loadEditionState(api, load);
@@ -255,7 +273,6 @@ export function BridgeProvider({ children }: Props): React.ReactElement {
     let alive = true;
     const startedAt = ++revisionRef.current;
     void api.getCodexConfig().then(codexConfig => { if (alive) commit({ codexConfig }, startedAt); }).catch(() => undefined);
-    void api.getModelServices().then(modelServices => { if (alive) commit({ modelServices }, startedAt); }).catch(() => undefined);
     void api.getProviders().then(providers => { if (alive) commit({ providers }, startedAt); }).catch(() => undefined);
     return () => { alive = false; };
   }, [api, commit, tracingEnabled]);

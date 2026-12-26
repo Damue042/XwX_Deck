@@ -6,10 +6,28 @@ use serde_json::{json, Value};
 use std::{error::Error, fs, path::Path, time::Duration};
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub mod activity;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod android;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod android_mcp;
+#[cfg(any(target_os = "macos", windows))]
+pub mod console_daemon;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod device_activity;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod harmony;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod harmony_hdc;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod harmony_mcp;
 #[cfg(windows)]
 pub mod ios_core;
 #[cfg(windows)]
 mod ios_core_mcp;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod ios_legacy;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod ios_signing;
 pub mod mcp;
 #[cfg(target_os = "macos")]
 pub mod usb_pair;

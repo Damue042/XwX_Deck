@@ -1174,35 +1174,6 @@ fn cc_directory(home: &Path, app_data: &Path) -> PathBuf {
 }
 
 impl Pilot {
-    fn import_target(&self) -> Result<String> {
-        if let Some(problem) = &self.settings_problem {
-            return Err(problem.clone());
-        }
-        let disk = read(&self.root.join("settings.json"))?.unwrap_or_default();
-        if !disk.is_empty() {
-            let mut parsed: Value = serde_json::from_str(&disk)
-                .map_err(|_| "配置文件已在外部变更，请重新打开应用；原文件已保留")?;
-            if parsed.get("connections").is_none() && parsed["providers"]["connections"].is_array()
-            {
-                parsed["connections"] = parsed["providers"]["connections"].clone();
-                parsed["selected"] = parsed["providers"]["selected"].clone();
-            }
-            let mut target: Settings = serde_json::from_value(parsed)
-                .map_err(|_| "配置文件已在外部变更，请重新打开应用；原文件已保留")?;
-            extension::normalize_settings(&mut target);
-            let normalize = |s: &Settings| -> Result<Value> {
-                let mut v = serde_json::to_value(s).map_err(err)?;
-                if v.get("providers").is_some() {
-                    v["providers"] = json!({"version":1,"identityVersion":2,"connections":s.connections,"selected":s.selected});
-                }
-                Ok(v)
-            };
-            if normalize(&target)? != normalize(&self.settings)? {
-                return Err("配置文件已在外部修改，请重新打开应用；未覆盖原文件".into());
-            }
-        }
-        Ok(disk)
-    }
     fn import_specs(&self, input: &Value) -> Result<Vec<SourceSpec>> {
         if input.get("sources").is_some() {
             let specs: Vec<SourceSpec> =
@@ -1852,7 +1823,6 @@ impl Pilot {
         )
     }
     pub(super) fn remove_imported_account(&mut self, id: &str) -> Result<Value> {
-        self.import_target()?;
         let old = self.settings.other.clone();
         if let Some(rows) = self
             .settings

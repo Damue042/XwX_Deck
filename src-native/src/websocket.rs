@@ -177,8 +177,9 @@ pub(super) async fn upgrade(
         .unwrap_or_else(|| parts.uri.path().to_string());
     let provider = provider.clone();
     let mut cancel = route.cancel.clone();
+    let mut route_version = route.route_version.clone();
     let lease = parts.extensions.remove::<Arc<request_activity::Lease>>();
-    ws.max_message_size(16*1024*1024).on_upgrade(move |mut downstream| async move {
+    ws.max_message_size(64*1024*1024).on_upgrade(move |mut downstream| async move {
         drop(lease);
         let mut active_lease = None;
         let mut upstream=upstream;
@@ -187,7 +188,7 @@ pub(super) async fn upgrade(
         let mut session:Option<String>=None;
         let mut tool_observer:Option<tool_wait::Observer>=None;
         let mut search_tidy=false;
-        let mut route_check=tokio::time::interval(Duration::from_millis(100));
+        let mut route_stale=false;
         let changed=|| routes.read().map(|current|scoped_client.as_ref().map_or(current.provider.as_ref(),|id|current.clients.get(id)).is_none_or(|next|
             next.id!=provider.id || next.base_url!=provider.base_url || next.adapter!=provider.adapter
             || next.codex_api_format!=provider.codex_api_format || next.codex_model!=provider.codex_model
@@ -195,12 +196,18 @@ pub(super) async fn upgrade(
             || next.official!=provider.official || next.oauth!=provider.oauth
         )).unwrap_or(true);
         loop {
+            if route_stale && capture.is_none() {
+                let _=downstream.send(Down::Close(None)).await;let _=upstream.send(Up::Close(None)).await;break;
+            }
             tokio::select! {
                 _=cancel.changed()=>{let _=downstream.send(Down::Close(None)).await;let _=upstream.send(Up::Close(None)).await;break;},
-                _=route_check.tick()=>{
-                    // Finish the accepted response on its original connection. Idle connections
-                    // reconnect before another task can be sent to an obsolete selection.
-                    if capture.is_none() && changed(){let _=downstream.send(Down::Close(None)).await;let _=upstream.send(Up::Close(None)).await;break;}
+                Ok(())=route_version.changed()=>{
+                    // Finish any accepted response on its original connection; idle connections
+                    // close immediately so the client reconnects to the updated selection.
+                    if changed() {
+                        if capture.is_none() {let _=downstream.send(Down::Close(None)).await;let _=upstream.send(Up::Close(None)).await;break;}
+                        route_stale=true;
+                    }
                 },
                 message=downstream.next()=>{
                     let Some(Ok(message))=message else {break};

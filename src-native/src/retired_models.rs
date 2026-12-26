@@ -1,14 +1,59 @@
 //! Definite retirement evidence is scoped to one connection, never a global ID.
 use super::*;
 const TTL: u64 = 7 * 24 * 60 * 60 * 1000;
-static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct CachedRetired {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    digest: String,
+    state: Value,
+}
+
+static LOCK: std::sync::Mutex<Option<CachedRetired>> = std::sync::Mutex::new(None);
 fn path(root: &Path) -> PathBuf {
     root.join("retired-models.json")
 }
-fn load(root: &Path) -> Result<Value> {
-    read(&path(root))?
-        .map(|s| serde_json::from_str(&s).map_err(|_| "模型下线记录损坏，原文件已保留".into()))
-        .unwrap_or_else(|| Ok(json!({"version":1,"entries":{}})))
+fn load_cached(guard: &mut Option<CachedRetired>, root: &Path) -> Result<Value> {
+    let file = path(root);
+    let Ok(meta) = fs::symlink_metadata(&file) else {
+        return Ok(json!({"version":1,"entries":{}}));
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return read(&file)?
+            .map(|s| serde_json::from_str(&s).map_err(|_| "模型下线记录损坏，原文件已保留".into()))
+            .unwrap_or_else(|| Ok(json!({"version":1,"entries":{}})));
+    }
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let stable_mtime = modified
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age > std::time::Duration::from_secs(1));
+    if stable_mtime {
+        if let Some(entry) = guard.as_ref() {
+            if entry.path == file && entry.len == len && entry.modified == modified {
+                return Ok(entry.state.clone());
+            }
+        }
+    }
+    let Some(source) = read(&file)? else {
+        return Ok(json!({"version":1,"entries":{}}));
+    };
+    let hash = storage::digest(source.as_bytes());
+    if let Some(entry) = guard.as_ref() {
+        if entry.path == file && entry.digest == hash {
+            return Ok(entry.state.clone());
+        }
+    }
+    let state: Value =
+        serde_json::from_str(&source).map_err(|_| "模型下线记录损坏，原文件已保留".to_string())?;
+    *guard = Some(CachedRetired {
+        path: file,
+        len,
+        modified,
+        digest: hash,
+        state: state.clone(),
+    });
+    Ok(state)
 }
 fn key(provider: &str, identity: &str, model: &str) -> String {
     storage::digest(format!("{provider}\0{identity}\0{model}").as_bytes())
@@ -94,17 +139,23 @@ pub(super) fn observe(
     {
         return Ok(());
     }
-    let _guard = LOCK.lock().unwrap();
-    let mut state = load(root)?;
+    if success && fs::symlink_metadata(path(root)).is_err() {
+        return Ok(());
+    }
+    let mut guard = LOCK.lock().unwrap();
+    let mut state = load_cached(&mut guard, root)?;
     let entries = state["entries"]
         .as_object_mut()
         .ok_or("模型下线记录格式无效，原文件已保留")?;
+    let key = key(provider, identity, model);
+    if success && !entries.contains_key(&key) {
+        return Ok(());
+    }
     entries.retain(|_, row| {
         row["expiresAt"]
             .as_u64()
             .is_some_and(|at| at > millis() as u64)
     });
-    let key = key(provider, identity, model);
     let changed = if success {
         entries.remove(&key).is_some()
     } else {
@@ -112,13 +163,26 @@ pub(super) fn observe(
         true
     };
     if changed {
-        write(&path(root), &state.to_string())?;
+        let serialized = state.to_string();
+        let file = path(root);
+        write(&file, &serialized)?;
+        let meta = fs::symlink_metadata(&file).ok();
+        *guard = Some(CachedRetired {
+            path: file,
+            len: meta
+                .as_ref()
+                .map(|m| m.len())
+                .unwrap_or(serialized.len() as u64),
+            modified: meta.and_then(|m| m.modified().ok()),
+            digest: storage::digest(serialized.as_bytes()),
+            state,
+        });
     }
     Ok(())
 }
 pub(super) fn overlay(root: &Path, p: &Provider, mut rows: Value) -> Result<Value> {
-    let _guard = LOCK.lock().unwrap();
-    let state = load(root)?;
+    let mut guard = LOCK.lock().unwrap();
+    let state = load_cached(&mut guard, root)?;
     if state["version"] != 1 || !state["entries"].is_object() {
         return Err("模型下线记录格式无效，原文件已保留".into());
     }

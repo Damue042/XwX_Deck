@@ -18,7 +18,7 @@
     await waitFor(() => document.querySelector('#page-sync.current #addProfile'), '配置同步');
     checks.push('Opened configuration sync');
     (await waitFor(() => document.querySelector('.rail [data-page="tools"]'), '工具')).click();
-    (await waitFor(() => [...document.querySelectorAll('.tp-card')].find(b => b.textContent.includes('Excel')), 'Excel 转换')).click();
+    (await waitFor(() => [...document.querySelectorAll('.tp-card')].find(b => b.textContent.includes('文档转 Markdown')), '文档转 Markdown')).click();
     (await waitFor(() => document.querySelector('#tool-panel-excel [aria-label="返回工具"]'), 'Excel 返回')).click();
     checks.push('Opened spreadsheet conversion');
     (await waitFor(() => [...document.querySelectorAll('.tp-card')].find(b => b.textContent.includes('真机调试')), '真机调试')).click();

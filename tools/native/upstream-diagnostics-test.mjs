@@ -34,7 +34,7 @@ const call = (method, ...args) => new Promise((resolve, reject) => {
 const rpc = async (method, ...args) => { const v = await call(method, ...args); assert.equal(v.ok, true, v.error); return v.result; };
 const logPath = join(root, 'logs/upstream-errors.jsonl');
 function launch() {
-  child = spawn(nativeTestBinary, ['--rpc', '--pilot-root', root], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' } });
+  child = spawn(nativeTestBinary, ['--rpc', '--pilot-root', root], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, XWX_SYSTEM_LANGUAGE_TEST: 'en', NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' } });
   createInterface({ input: child.stdout }).on('line', line => { const v = JSON.parse(line); pending.get(v.requestId)?.(v); pending.delete(v.requestId); });
 }
 async function stop() {
@@ -61,7 +61,7 @@ try {
   const reset = await send(); assert.equal(reset.status, 502);
   const resetText = await reset.text();
   assert.ok(resetText, 'transport failure body must be readable: ' + JSON.stringify(Object.fromEntries(reset.headers)));
-  const body = JSON.parse(resetText); assert.equal(body.error.type, 'upstream_connection_error'); assert.match(body.error.message, /upstream service.*try again/i); assert.doesNotMatch(JSON.stringify(body), /Rust|pilot|Deck|official-private|connection reset/i);
+  const body = JSON.parse(resetText); assert.equal(body.error.type, 'upstream_connection_error'); assert.match(body.error.message, /^Could not connect to .+\nDeck could not reach 127\.0\.0\.1:\d+\. [^\n]*not retried\.\nFix: [^\n]*try again\.$/); assert.doesNotMatch(JSON.stringify(body), /Rust|pilot|backend-api|official-private|connection reset/i);
   let rows = await records(1); assert.equal(rows[0].event, 'upstream_transport_error'); assert.equal(rows[0].httpResponseReceived, false);
   assert.equal(rows[0].firstResponseTimeoutMs, 600000);
   assert.equal(rows[0].readTimeoutMs, 300000);
@@ -72,7 +72,7 @@ try {
   const failedRows = (await readFile(failedIndex.sessions[0].jsonlPath, 'utf8')).trim().split('\n').map(JSON.parse);
   assert.equal(failedRows.length, 1);
   assert.equal(failedRows[0].response.statusCode, 502);
-  assert.match(failedRows[0].error, /upstream service/);
+  assert.equal(failedRows[0].error, body.error.message, 'Trace keeps the text the client saw');
   assert.equal(failedRows[0].upstream.statusCode, undefined, 'no HTTP response must not invent an upstream status');
   assert.ok(failedRows[0].usage.inputTotalTokens == null);
   assert.ok(failedRows[0].costSnapshot.knownCostUsd == null, 'unknown usage must not become a known zero charge');
@@ -81,7 +81,7 @@ try {
   console.log('PASS failed official-route transport retains cause, neutral JSON, one request and explicit provider');
   mode = 'http-error'; const remote = await send(); assert.equal(remote.status, 503); assert.equal(await remote.text(), '{"error":{"message":"upstream-original-fixture"}}');
   rows = await records(2); assert.equal(rows[1].event, 'upstream_http_error'); assert.equal(rows[1].status, 503); assert.equal(rows[1].httpResponseReceived, true); assert.equal(rows[1]['x-oai-request-id'], 'official-request-fixture'); assert.equal(rows[1]['cf-ray'], 'ray-fixture');
-  console.log('PASS actual upstream 503 remains unchanged and has a distinct diagnostic with upstream request ID');
+  console.log('PASS official sign-in upstream 503 remains unchanged and has a distinct diagnostic with upstream request ID');
   mode = 'success'; const ok = await send(); assert.equal(ok.status, 200); assert.match(await ok.text(), /response.completed/);
   await new Promise(r => setTimeout(r, 100)); assert.equal((await records(2)).length, 2); assert.equal(requests, 3);
   const logs = await readFile(logPath, 'utf8');

@@ -13,7 +13,7 @@ export function NativeLifecycleActions(): null {
   const startupConfirmed = React.useRef(false);
   const startupPending = React.useRef(false);
   React.useEffect(() => {
-    if (!booted || !runtime || loadIssues.length || startupConfirmed.current || startupPending.current || !api.confirmUpdateStartup) return;
+    if (!booted || !runtime || (loadIssues ?? []).length > 0 || startupConfirmed.current || startupPending.current || !api.confirmUpdateStartup) return;
     // A mounted shell plus a successful backend snapshot is stronger than an
     // HTML load event. Do not acknowledge a blank or failed initial renderer.
     // Effects run after the React commit. Do not require a painted animation

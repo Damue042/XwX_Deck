@@ -83,8 +83,11 @@ pub(crate) struct Accounts {
     copilot: copilot_accounts::CopilotAccounts,
     claude: claude_accounts::ClaudeAccounts,
     cursor: cursor_accounts::CursorAccounts,
+    kiro: kiro_accounts::KiroAccounts,
     official: official_accounts::OfficialAccounts,
     current_platform: Arc<Mutex<String>>,
+    browser_open_failed: Arc<Mutex<bool>>,
+    diagnostics: app_diagnostics::Log,
 }
 impl Accounts {
     pub(super) fn official_usage_url(&self) -> String {
@@ -95,7 +98,10 @@ impl Accounts {
         };
         format!("{base}/backend-api/wham/usage")
     }
-    pub fn open(root: &Path, isolated: bool) -> Result<Self> {
+    pub(super) fn official_candidate_diagnostics(&self) -> Vec<Value> {
+        self.official.candidate_diagnostics()
+    }
+    pub fn open(root: &Path, isolated: bool, diagnostics: app_diagnostics::Log) -> Result<Self> {
         let path = root.join("subscription-accounts.json");
         let vault = match read(&path)? {
             Some(s) => serde_json::from_str(&s).map_err(|_| "订阅账号文件损坏，原文件已保留")?,
@@ -153,6 +159,7 @@ impl Accounts {
         let copilot = copilot_accounts::CopilotAccounts::open(root, test, &issuer)?;
         let claude = claude_accounts::ClaudeAccounts::open(root, test, &issuer)?;
         let cursor = cursor_accounts::CursorAccounts::open(root, test, &issuer)?;
+        let kiro = kiro_accounts::KiroAccounts::open(root, isolated, test, &issuer)?;
         let official_usage_url = format!(
             "{}/backend-api/wham/usage",
             if test {
@@ -161,8 +168,13 @@ impl Accounts {
                 "https://chatgpt.com"
             }
         );
-        let official =
-            official_accounts::OfficialAccounts::open(root, isolated, test, official_usage_url)?;
+        let official = official_accounts::OfficialAccounts::open(
+            root,
+            isolated,
+            test,
+            official_usage_url,
+            diagnostics.clone(),
+        )?;
         Ok(Self {
             isolated,
             root: root.into(),
@@ -178,7 +190,10 @@ impl Accounts {
             copilot,
             claude,
             cursor,
+            kiro,
             current_platform: Arc::new(Mutex::new("chatgpt".into())),
+            browser_open_failed: Arc::new(Mutex::new(false)),
+            diagnostics,
         })
     }
     fn save(&self, vault: &Vault) -> Result<()> {
@@ -204,6 +219,8 @@ impl Accounts {
         }
         if id.starts_with("cursor-") {
             Ok(self.cursor.api().into())
+        } else if id.starts_with("kiro-") {
+            self.kiro.endpoint_for(id).await
         } else if id.starts_with("claude-subscription-") {
             Ok(self.claude.api().into())
         } else if id.starts_with("copilot-") {
@@ -223,6 +240,23 @@ impl Accounts {
     }
     pub(super) async fn has_official_registration(&self, id: &str) -> bool {
         self.official.has_registration(id).await
+    }
+    pub(super) fn official_matches_synced_local(&self, id: &str, local_account_key: &str) -> bool {
+        self.official.matches_synced_local(id, local_account_key)
+    }
+    pub(super) async fn sync_official_to_local(
+        &self,
+        id: &str,
+        backup: &(dyn Fn(&str) -> Result<()> + Sync),
+    ) -> Result<bool> {
+        self.official.sync_account_to_local(id, backup).await
+    }
+    pub(super) fn sync_official_to_local_blocking(
+        &self,
+        id: &str,
+        backup: &dyn Fn(&str) -> Result<()>,
+    ) -> Result<bool> {
+        self.official.sync_account_to_local_blocking(id, backup)
     }
     pub(super) async fn has_api_authorization(&self, id: &str) -> bool {
         if id.starts_with("chatgpt-api-import-") {
@@ -279,16 +313,33 @@ impl Accounts {
         accounts.extend(copilot["accounts"].as_array().cloned().unwrap_or_default());
         let cursor = self.cursor.snapshot().await;
         accounts.extend(cursor["accounts"].as_array().cloned().unwrap_or_default());
+        let kiro = self.kiro.snapshot().await;
+        accounts.extend(kiro["accounts"].as_array().cloned().unwrap_or_default());
         let mut flow = match self.current_platform.lock().await.as_str() {
             "chatgpt-official" => official["flow"].clone(),
             "cursor" => cursor["flow"].clone(),
+            "kiro" => kiro["flow"].clone(),
             "grok" => grok["flow"].clone(),
             "copilot" => copilot["flow"].clone(),
             "claude" => claude["flow"].clone(),
             _ => flow.unwrap_or(Value::Null),
         };
+        if flow.is_object() && flow["status"] == "waiting" {
+            flow["canReopenBrowser"] = json!(true);
+            if *self.browser_open_failed.lock().await {
+                flow["browserOpenFailed"] = json!(true);
+            }
+        }
         configuration_removal::filter_accounts(&self.root, &mut accounts, &mut flow);
-        let mut snapshot = json!({"accounts":accounts,"flow":flow,"grokInstalled":grok["installed"],"claudeInstalled":claude["installed"],"officialLoginInstalled":official["installed"]});
+        let mut snapshot = json!({
+            "accounts": accounts,
+            "flow": flow,
+            "grokInstalled": grok["installed"],
+            "claudeInstalled": claude["installed"],
+            "officialLoginInstalled": official["installed"],
+            "officialLocalLoginAvailable": official["localLoginAvailable"],
+            "kiroDetectedSso": kiro["detectedSso"],
+        });
         self.pool.decorate(&mut snapshot);
         snapshot
     }
@@ -329,6 +380,7 @@ impl Accounts {
             "copilot",
             "claude",
             "cursor",
+            "kiro",
             "grok",
         ]
         .contains(&platform)
@@ -370,19 +422,21 @@ impl Accounts {
                 }
                 return result;
             }
+            if platform == "kiro" {
+                let result = self.kiro.usage(id).await;
+                match &result {
+                    Ok((remaining, reset, details)) => {
+                        self.pool.quota(id, *remaining, *reset);
+                        self.pool.quota_details(id, details.clone());
+                    }
+                    Err(error) => self.pool.quota_failed(id, error),
+                }
+                return result.map(|_| ());
+            }
             let data = match platform {
                 "copilot" => self.copilot.usage(id).await?,
                 "claude" => self.claude.usage(id).await?,
-                "cursor" => {
-                    let token = self.cursor.credential(id).await?;
-                    self.cursor
-                        .unary(
-                            "aiserver.v1.DashboardService/GetCurrentPeriodUsage",
-                            &token,
-                            &json!({}),
-                        )
-                        .await?
-                }
+                "cursor" => self.cursor.usage(id).await?,
                 "grok" => {
                     let token = self.grok.credential(id).await?;
                     let mut request = self
@@ -395,6 +449,10 @@ impl Accounts {
                     }
                     let response = request.send().await.map_err(|_| "读取 Grok 额度失败")?;
                     if !response.status().is_success() {
+                        if response.status().as_u16() == 401 {
+                            self.grok.mark_signed_out(id).await;
+                            return Err("Grok 账号登录已失效，请重新登录".into());
+                        }
                         return Err(format!(
                             "读取 Grok 额度失败（HTTP {}）",
                             response.status().as_u16()
@@ -537,7 +595,9 @@ impl Accounts {
             )
             .await
     }
-    pub async fn begin_for(&self, platform: &str, id: &str) -> Result<Value> {
+    pub async fn begin_input(&self, input: &Value) -> Result<Value> {
+        let platform = text(input, "platform");
+        let id = text(input, "accountId");
         if ![
             "",
             "chatgpt",
@@ -546,12 +606,14 @@ impl Accounts {
             "copilot",
             "claude",
             "cursor",
+            "kiro",
         ]
         .contains(&platform)
         {
             return Err("暂不支持此订阅账号的授权".into());
         }
         self.cancel().await;
+        *self.browser_open_failed.lock().await = false;
         if platform == "chatgpt-official" || official_accounts::is_official(id) {
             *self.current_platform.lock().await = "chatgpt-official".into();
             self.official.begin(id).await?;
@@ -559,6 +621,8 @@ impl Accounts {
         }
         let platform = if id.starts_with("cursor-") || platform == "cursor" {
             "cursor"
+        } else if id.starts_with("kiro-") || platform == "kiro" {
+            "kiro"
         } else if id.starts_with("claude-subscription-") || platform == "claude" {
             "claude"
         } else if id.starts_with("copilot-") || platform == "copilot" {
@@ -571,6 +635,9 @@ impl Accounts {
         *self.current_platform.lock().await = platform.into();
         if platform == "cursor" {
             self.cursor.begin(id).await?;
+            Ok(self.snapshot().await)
+        } else if platform == "kiro" {
+            self.kiro.begin(input).await?;
             Ok(self.snapshot().await)
         } else if platform == "claude" {
             self.claude.begin(id).await?;
@@ -694,6 +761,9 @@ impl Accounts {
         if *self.current_platform.lock().await == "cursor" {
             return self.cursor.authorization_url().await;
         }
+        if *self.current_platform.lock().await == "kiro" {
+            return self.kiro.authorization_url().await;
+        }
         if *self.current_platform.lock().await == "claude" {
             return self.claude.authorization_url().await;
         }
@@ -712,6 +782,26 @@ impl Accounts {
             .map(|f| f.url.clone())
             .ok_or("没有待完成的登录".into())
     }
+    pub async fn mark_browser_open_failed(&self, reason: &str) {
+        *self.browser_open_failed.lock().await = true;
+        if *self.current_platform.lock().await == "chatgpt-official" {
+            self.official.mark_browser_open_failed(reason).await;
+        } else {
+            self.diagnostics.record(
+                "subscription-auth",
+                "browser_open_failed",
+                "warning",
+                "无法自动打开系统浏览器完成订阅授权",
+                json!({
+                    "platform": self.current_platform.lock().await.as_str(),
+                    "reason": reason,
+                }),
+            );
+        }
+    }
+    pub async fn clear_browser_open_failed(&self) {
+        *self.browser_open_failed.lock().await = false;
+    }
     pub async fn test_url(&self) -> Result<String> {
         if !self.test {
             return Err("仅隔离订阅回归可读取授权 URL".into());
@@ -719,9 +809,11 @@ impl Accounts {
         self.authorization_url().await
     }
     pub async fn cancel(&self) -> Value {
+        *self.browser_open_failed.lock().await = false;
         self.official.cancel().await;
         self.claude.cancel().await;
         self.cursor.cancel().await;
+        self.kiro.cancel().await;
         self.copilot.cancel().await;
         self.grok.cancel().await;
         if let Some(f) = self
@@ -762,9 +854,14 @@ impl Accounts {
                 | "invalid_client"
                 | "invalid_refresh_token"
                 | "refresh_token_expired"
-                | "token_expired" => format!("需要重新登录：{code}"),
+                | "token_expired"
+                | "invalid_token"
+                | "unauthorized_client"
+                | "account_deactivated"
+                | "revoked" => format!("需要重新登录：{code}"),
                 "access_denied" => "套餐授权被拒绝，请重新选择账号并授权".into(),
                 "invalid_scope" => "授权服务不接受请求的套餐权限：invalid_scope".into(),
+                _ if status.as_u16() == 401 => "需要重新登录：unauthorized".into(),
                 _ => format!("授权服务请求失败（HTTP {status}），请稍后重试"),
             });
         }
@@ -921,6 +1018,9 @@ impl Accounts {
         if id.starts_with("cursor-") {
             return self.cursor.credential(id).await;
         }
+        if id.starts_with("kiro-") {
+            return self.kiro.credential(id).await;
+        }
         if id.starts_with("claude-subscription-") {
             return self.claude.credential(id).await;
         }
@@ -982,9 +1082,24 @@ impl Accounts {
     pub async fn cursor_model_response(&self, id: &str) -> Result<reqwest::Response> {
         self.cursor.model_response(id).await
     }
+    pub async fn kiro_response(
+        &self,
+        id: &str,
+        body: &Value,
+        session: &str,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<reqwest::Response> {
+        self.kiro.response(id, body, session, cancel).await
+    }
+    pub async fn kiro_model_response(&self, id: &str) -> Result<reqwest::Response> {
+        self.kiro.model_response(id).await
+    }
     pub async fn catalog(&self, id: &str) -> Result<Value> {
         if id.starts_with("cursor-") {
             return self.cursor.catalog(id).await;
+        }
+        if id.starts_with("kiro-") {
+            return self.kiro.catalog(id).await;
         }
         let token = self.credential(id).await?;
         let base = self.endpoint_for(id).await?;
@@ -1015,6 +1130,9 @@ impl Accounts {
         }
         if id.starts_with("cursor-") {
             return self.cursor.provider(id).await;
+        }
+        if id.starts_with("kiro-") {
+            return self.kiro.provider(id).await;
         }
         if id.starts_with("claude-subscription-") {
             return self.claude.provider(id).await;
@@ -1069,6 +1187,9 @@ impl Accounts {
         }
         if id.starts_with("cursor-") {
             return self.cursor.sign_out(id).await;
+        }
+        if id.starts_with("kiro-") {
+            return self.kiro.sign_out(id).await;
         }
         if id.starts_with("claude-subscription-") {
             return self.claude.sign_out(id).await;
@@ -1145,6 +1266,9 @@ impl Accounts {
         }
         if id.starts_with("cursor-") {
             return self.cursor.rename(id, label).await;
+        }
+        if id.starts_with("kiro-") {
+            return self.kiro.rename(id, label).await;
         }
         if id.starts_with("claude-subscription-") {
             return self.claude.rename(id, label).await;

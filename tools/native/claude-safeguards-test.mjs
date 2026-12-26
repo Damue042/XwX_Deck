@@ -14,7 +14,16 @@ const results = [{ type: 'dangerous_tool_use', fixture: 'opaque upstream result'
 const upstream = createServer(async (req, res) => {
   if (req.url.endsWith('/models')) { res.end(JSON.stringify({ data: [] })); return; }
   let raw = ''; for await (const chunk of req) raw += chunk;
-  const body = JSON.parse(raw); calls.push({ body, beta: req.headers['anthropic-beta'] });
+  const body = JSON.parse(raw); calls.push({ body, beta: req.headers['anthropic-beta'], path: req.url });
+  if (!req.url.endsWith('/messages')) {
+    // Converted upstreams answer in their own protocol. Keep the reply minimal;
+    // the only assertion that matters is what the upstream received.
+    res.setHeader('content-type', 'application/json');
+    if (req.url.endsWith('/chat/completions')) res.end(JSON.stringify({ id: 'chat-1', object: 'chat.completion', model: body.model, choices: [{ index: 0, message: { role: 'assistant', content: 'fixture' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+    else if (req.url.endsWith('/responses')) res.end(JSON.stringify({ id: 'resp-1', object: 'response', status: 'completed', model: body.model, output: [{ id: 'msg-1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'fixture', annotations: [] }] }], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } }));
+    else res.end(JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'fixture' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } }));
+    return;
+  }
   const message = { id: 'msg-fixture', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: 'fixture' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 }, safeguard_results: results };
   if (body.stream) {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -53,11 +62,13 @@ try {
         if (stream) assert.ok(text.includes(JSON.stringify(results)));
         else assert.deepEqual(JSON.parse(text).safeguard_results, results);
       } else {
-        assert.equal(response.status, 400, text);
-        assert.equal(JSON.parse(text).type, 'error');
-        assert.match(JSON.parse(text).error.message, /safeguards/);
-        assert.match(JSON.parse(text).error.message, /Messages/);
-        assert.equal(calls.length, before, 'unsupported review must not reach the upstream');
+        // Converted routes forward without the unsupported check. The upstream
+        // must never receive `safeguards`, and no verdict may be fabricated.
+        assert.equal(response.status, 200, text);
+        assert.equal(calls.length, before + 1);
+        assert.equal(calls.at(-1).body.safeguards, undefined, 'converted upstream must not receive safeguards');
+        if (stream) assert.ok(!text.includes('safeguard_results'), 'converted stream must not return a verdict');
+        else assert.equal(JSON.parse(text).safeguard_results, undefined);
       }
       console.log(`PASS ${adapter} stream=${stream}`);
     }

@@ -5,9 +5,11 @@ import * as React from 'react';
 import { formatBytes } from '../shared/format-bytes.browser.js';
 import { DEFAULT_TRACE_LIMIT_GB } from '../shared/traceDefaults';
 import { BridgeProvider, useBridge } from '@/bridge/store';
-import { clearLifecycleNotice, closeToast, showToast, showLifecycleNotice, ToastProvider } from '@/lib/toast';
+import { isDesktop } from '@/bridge/api';
+import { clearLifecycleNotice, closeToast, OPEN_REPAIR_EVENT, openBackups, openConfiguration, openDiagnosticFeedback, showErrorToast, showToast, showLifecycleNotice, ToastProvider } from '@/lib/toast';
 import { lifecycleFailure } from '../shared/lifecycleNotice';
 import { ConfirmDialogProvider } from '@/components/ui/confirm-dialog';
+import { ErrorBoundary } from '@/components/ui/error-boundary';
 import { Titlebar } from '@/features/shell/Titlebar';
 import { Rail, type PageId } from '@/features/shell/Rail';
 import { SignalPage, TRACE_TOGGLE_REQUEST_EVENT } from '@/features/trace/SignalPage';
@@ -19,7 +21,6 @@ import { TraceRecoveryActions } from '@/features/shell/TraceRecoveryActions';
 import { NativeLifecycleActions } from '@/features/shell/NativeLifecycleActions';
 import { restoreLanguage, useLanguage, t } from '@/lib/i18n';
 import { applyTheme } from '@/lib/theme';
-import { userErrorMessage } from '@/lib/errors';
 
 function Shell(): React.ReactElement {
   useLanguage();
@@ -33,7 +34,35 @@ function Shell(): React.ReactElement {
   const notifiedRuntimeIssue = React.useRef('');
   const notifiedLoadIssues = React.useRef('');
   const notifiedTraceWarning = React.useRef('');
+  const previewRoutedRef = React.useRef(false);
   const [retryingInitialData, setRetryingInitialData] = React.useState(false);
+
+  React.useEffect(() => {
+    if (isDesktop() || !bridge.booted || previewRoutedRef.current || typeof location === 'undefined') return;
+    previewRoutedRef.current = true;
+    const query = new URLSearchParams(location.search);
+    const page = query.get('page');
+    if (page) setActivePage(page as PageId);
+    const scenario = query.get('scenario');
+    if (scenario === 'chatgpt-auth-failed' || scenario === 'chatgpt-auth-invalid-path' || scenario === 'chatgpt-auth-waiting' || scenario === 'chatgpt-accounts' || (scenario === 'subscription-relogin' && page !== 'models')) {
+      setActivePage('settings');
+      const platform = query.get('platform') as import('../shared/subscriptionAccounts').SubscriptionPlatform | null;
+      openConfiguration(null, 'accounts', platform || 'chatgpt');
+    } else if (scenario === 'feedback') {
+      openDiagnosticFeedback({
+        source: 'chatgpt-official-login',
+        error: '微软商店版 ChatGPT 目录受系统权限保护，无法直接调用'
+      });
+    } else if (scenario === 'repair') {
+      setActivePage('settings');
+      window.dispatchEvent(new Event(OPEN_REPAIR_EVENT));
+    } else if (scenario === 'backups') {
+      openBackups();
+    } else if (scenario === 'settings-app') {
+      setActivePage('settings');
+      window.dispatchEvent(new Event('xwxdeck:open-app-settings'));
+    }
+  }, [bridge.booted]);
 
   // Apply the authoritative theme from persistent runtime state app-wide, so it
   // holds even if the user never opens Settings (e.g. after a portable
@@ -64,6 +93,82 @@ function Shell(): React.ReactElement {
     if (notice.runtimeRevision !== undefined && runtime && notice.runtimeRevision < (runtime.revision ?? 0) && (notice.tracingEnabled !== runtime.tracingEnabled || runtime.traceTransition)) return;
     showLifecycleNotice(notice);
   }), [bridge.api]);
+
+  React.useEffect(() => {
+    if (bridge.codexEnhancements?.preserveOfficialLogin === false) {
+      closeToast('official-quota-exhausted');
+    }
+  }, [bridge.codexEnhancements?.preserveOfficialLogin]);
+
+  React.useEffect(() => {
+    const toastId = 'official-quota-exhausted';
+    let disabling = false;
+    const unsubReminder = bridge.api.onOfficialQuotaReminder?.(reminder => {
+      if (reminder.openModels) {
+        window.dispatchEvent(new CustomEvent('xwxdeck:select-model-client', { detail: 'codex' }));
+      }
+      const providerLabel = reminder.providerName?.trim() || t('第三方服务');
+      showToast(t('ChatGPT 官方额度已用完，可能无法发送消息'), 'warning', toastId, {
+        description: t('当前实际使用 {0}。关闭「保留官方登录」并重启 ChatGPT 即可继续发送，不会删除登录凭据。', providerLabel),
+        timeout: 15_000,
+        actionProps: {
+          type: 'button',
+          children: t('立即关闭'),
+          onClick: () => {
+            if (disabling) return;
+            disabling = true;
+            closeToast(toastId);
+            void bridge.api.dismissOfficialQuotaReminder?.({
+              accountKey: reminder.accountKey,
+              resetAt: reminder.resetAt ?? null,
+            }).catch(() => undefined);
+            void bridge.api.updateCodexEnhancements({ preserveOfficialLogin: false }).then(updated => {
+              bridge.patch({ codexEnhancements: updated });
+              void bridge.api.getCodexConfig().then(config => bridge.patch({ codexConfig: config })).catch(() => undefined);
+              showToast(t('已关闭保留官方登录'), 'success', 'official-quota-disabled', {
+                description: t('官方登录凭据已保留，请重启 ChatGPT 后继续发送。'),
+              });
+            }).catch(error => {
+              showErrorToast(t('官方登录设置未完全完成'), error, 'official-quota-disable-failed');
+            }).finally(() => {
+              disabling = false;
+            });
+          },
+        },
+        secondaryActionProps: {
+          type: 'button',
+          children: t('暂不处理'),
+          onClick: () => {
+            closeToast(toastId);
+            void bridge.api.dismissOfficialQuotaReminder?.({
+              accountKey: reminder.accountKey,
+              resetAt: reminder.resetAt ?? null,
+            }).catch(() => undefined);
+          },
+        },
+      });
+    });
+    const unsubClear = bridge.api.onOfficialQuotaReminderClear?.(() => {
+      closeToast(toastId);
+    });
+    const unsubResolved = bridge.api.onOfficialQuotaReminderResolved?.(event => {
+      closeToast(toastId);
+      if (event.ok) {
+        if (event.enhancements) bridge.patch({ codexEnhancements: event.enhancements });
+        void bridge.api.getCodexConfig().then(config => bridge.patch({ codexConfig: config })).catch(() => undefined);
+        showToast(t('已关闭保留官方登录'), 'success', 'official-quota-disabled', {
+          description: t('官方登录凭据已保留，请重启 ChatGPT 后继续发送。'),
+        });
+      } else {
+        showErrorToast(t('官方登录设置未完全完成'), event.error ?? t('请稍后重试'), 'official-quota-disable-failed');
+      }
+    });
+    return () => {
+      unsubReminder?.();
+      unsubClear?.();
+      unsubResolved?.();
+    };
+  }, [bridge.api, bridge.patch]);
 
   const runtimeError = bridge.runtime?.lastError;
   const recoveryNotice = bridge.runtime?.lifecycleNotice;
@@ -255,10 +360,18 @@ function Shell(): React.ReactElement {
           <TraceRecoveryActions />
           <NativeLifecycleActions />
           <div className="stage">
-          <SignalPage active={activePage === 'signal'} />
-          <ModelsPage active={activePage === 'models'} />
-          <SettingsPage active={activePage === 'settings'} />
-          <EditionPages activePage={activePage} />
+          <ErrorBoundary scope="page" moduleId="signal" resetKey={activePage}>
+            <SignalPage active={activePage === 'signal'} />
+          </ErrorBoundary>
+          <ErrorBoundary scope="page" moduleId="models" resetKey={activePage}>
+            <ModelsPage active={activePage === 'models'} />
+          </ErrorBoundary>
+          <ErrorBoundary scope="page" moduleId="settings" resetKey={activePage}>
+            <SettingsPage active={activePage === 'settings'} />
+          </ErrorBoundary>
+          <ErrorBoundary scope="page" moduleId="edition" resetKey={activePage}>
+            <EditionPages activePage={activePage} />
+          </ErrorBoundary>
           </div>
         </div>
       </div>

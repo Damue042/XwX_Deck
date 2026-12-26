@@ -16,8 +16,12 @@ pub(crate) fn builder() -> tauri::Builder<tauri::Wry> {
         tauri::plugin::Builder::<tauri::Wry>::new("application-context-menus")
             .on_webview_ready(|webview| {
                 crate::windows_menus::attach(&webview.window());
-                let _ = webview.with_webview(|webview| unsafe {
-                    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings9;
+                let is_app_ui =
+                    matches!(webview.label(), "main" | "dashboard" | "licenses" | "tray");
+                let _ = webview.with_webview(move |webview| unsafe {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::{
+                        ICoreWebView2Settings4, ICoreWebView2Settings9,
+                    };
                     use windows_core::Interface;
                     let result = webview
                         .controller()
@@ -25,6 +29,14 @@ pub(crate) fn builder() -> tauri::Builder<tauri::Wry> {
                         .and_then(|view| view.Settings())
                         .and_then(|settings| {
                             settings.SetAreDefaultContextMenusEnabled(false)?;
+                            // Desktop app inputs (especially Trace search) must not store or pop up
+                            // browser autofill history overlays, which can linger when modals hide.
+                            if is_app_ui {
+                                if let Ok(autofill) = settings.cast::<ICoreWebView2Settings4>() {
+                                    autofill.SetIsGeneralAutofillEnabled(false)?;
+                                    autofill.SetIsPasswordAutosaveEnabled(false)?;
+                                }
+                            }
                             // Wry enables CSS caption regions, whose native menu
                             // bypasses the parent window procedure. Our titlebar
                             // already starts native dragging on left clicks.
@@ -34,7 +46,7 @@ pub(crate) fn builder() -> tauri::Builder<tauri::Wry> {
                             Ok(())
                         });
                     if let Err(error) = result {
-                        eprintln!("无法停用系统右键菜单：{error}");
+                        eprintln!("无法配置 WebView2 窗口设置：{error}");
                     }
                 });
             })

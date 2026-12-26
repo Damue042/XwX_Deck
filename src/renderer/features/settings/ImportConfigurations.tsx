@@ -1,6 +1,9 @@
 import { Button } from '@/components/ui/button';
+import { InlineErrorNotice } from '@/components/ui/inline-error-notice';
+import { HoverTip } from '@/components/ui/help-label';
 import { RefreshButton } from '@/components/ui/refresh-button';
 import { t, useLanguage } from '@/lib/i18n';
+import { useScrollFadeRef } from '@/lib/usePageScroll';
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { CircleHelp, FileUp } from 'lucide-react';
@@ -29,6 +32,7 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
   const generation = React.useRef(0);
   const lock = React.useRef(false);
   const container = React.useRef<HTMLDivElement | null>(null);
+  const bodyScrollRef = useScrollFadeRef('y');
   const callbacks = React.useRef({ onBusyChange, onDetected });
   callbacks.current = { onBusyChange, onDetected };
   const refreshClients = detection.refresh;
@@ -105,13 +109,15 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
   const cannotApply = !api.importConfigurations;
   const actions = <div className="configuration-import-actions">
     {(!onboarding || hasSelection) && <Button variant="outline" type="button" disabled={busy} onClick={onBack}>{onboarding ? t('跳过') : t('取消')}</Button>}
-    <Button variant="default" type="button" disabled={busy || (!onboarding && !hasSelection) || (hasSelection && cannotApply)} onClick={() => { if (onboarding && !hasSelection) onBack(); else void apply(); }}>{busy ? t('处理中') : onboarding ? hasSelection ? picked.length ? t('导入并继续') : t('确认并继续') : t('继续') : picked.length ? t('导入') : t('确认')}</Button>
+    <Button variant="default" type="button" reserveLabel={t('处理中')} disabled={busy || (!onboarding && !hasSelection) || (hasSelection && cannotApply)} onClick={() => { if (onboarding && !hasSelection) onBack(); else void apply(); }}>{busy ? t('处理中') : onboarding ? hasSelection ? picked.length ? t('导入并继续') : t('确认并继续') : t('继续') : picked.length ? t('导入') : t('确认')}</Button>
   </div>;
   return <div ref={container} className="configuration-import" tabIndex={-1} aria-busy={busy}>
     <div className="configuration-import-toolbar">
       <Button variant="ghost" size="sm" type="button" className="provider-text-action" disabled={busy || !api.chooseConfigurationImportFile} onClick={() => void choose()}><FileUp size={16} aria-hidden="true" />{t("从文件导入")}</Button>
       <Popover.Root>
-        <Popover.Trigger type="button" className="configuration-close configuration-import-help-trigger" aria-label={t("文件说明")} title={t("文件说明")}><CircleHelp size={16} aria-hidden="true" /></Popover.Trigger>
+        <HoverTip content={t("文件说明")}>
+          <Popover.Trigger type="button" className="configuration-close configuration-import-help-trigger" aria-label={t("文件说明")}><CircleHelp size={16} aria-hidden="true" /></Popover.Trigger>
+        </HoverTip>
         <Popover.Portal><Popover.Positioner className="conversation-header-menu-positioner" side="bottom" align="start" sideOffset={8} collisionPadding={12}>
           <Popover.Popup className="configuration-import-help">
             <h3>{t("从文件导入")}</h3>
@@ -132,7 +138,7 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
       </Popover.Root>
       <RefreshButton className="configuration-close configuration-import-refresh" label={t("重新检测")} busy={busy || scanning || !!clientDetection?.checking} onClick={() => void scan(true)} />
     </div>
-    <div className="configuration-import-body">
+    <div ref={bodyScrollRef} className="configuration-import-body">
       <section className="configuration-import-clients" aria-label={t('本机客户端')} aria-busy={detection.checking}>
         <h2>{t('本机客户端')}</h2>
         {!!installedClients.length && <>
@@ -143,17 +149,17 @@ export function ImportConfigurations({ visible, onBack, onBusyChange, onboarding
             return <ClientChoice key={client.id} client={client} configured={managed || selected} selected={selected} data-detected-client={client.id} disabled={busy || managed || !supported} title={managed ? t('已纳入客户端管理') : !supported ? t('暂不支持模型配置') : undefined} onClick={() => setPickedClients(current => current.includes(client.id) ? current.filter(id => id !== client.id) : [...current, client.id])} />;
           })}</div>
         </>}
-        {detection.error ? <p className="provider-field-error" role="alert">{t('客户端检测失败，可继续导入配置')}<span>{detection.error}</span></p>
+        {detection.error ? <InlineErrorNotice className="provider-field-error" message={`${t('客户端检测失败，可继续导入配置')} ${detection.error}`} source="config-import:detect" errorCode="client_detect_failed" />
           : detection.checking || detection.slow ? <p className="configuration-import-status" role="status">{t('正在检测客户端…')}</p>
           : detection.snapshot?.available === false ? <p className="configuration-import-status">{t('当前环境暂不支持客户端检测')}</p>
           : detection.snapshot && !installedClients.length ? <p className="configuration-import-status">{t('未检测到已安装客户端')}</p> : null}
       </section>
       {scanning && !preview && <p className="configuration-import-status" role="status">{t("正在读取本地配置…")}</p>}
-      {error && <p className="provider-field-error" role="alert">{error}</p>}
+      {error && <InlineErrorNotice className="provider-field-error" message={error} source="config-import" errorCode="config_import_failed" />}
       {problems.map(source => {
         const label = t(source.name);
         const text = source.error.startsWith(source.name) || source.error.startsWith(label) ? source.error : `${label}: ${source.error}`;
-        return <p className="provider-field-error" role="alert" key={`${source.source}:${source.path}`}>{text}</p>;
+        return <InlineErrorNotice className="provider-field-error" key={`${source.source}:${source.path}`} message={text} source={`config-import:${source.source}`} errorCode="config_import_source_error" />;
       })}
       {!onboarding && preview && !items.length && !problems.length && <p className="configuration-import-status">{t("未检测到可导入配置")}</p>}
       <div className="configuration-import-list" aria-label={t("已有配置")}>{items.map(item => {

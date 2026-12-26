@@ -3,6 +3,7 @@ import { t, useLanguage } from '@/lib/i18n';
 import * as React from 'react';
 import { OnboardingSetup } from './OnboardingSetup';
 import type { PageId } from '@/features/shell/Rail';
+import { animateFlipRect, captureRect, type RectSnapshot } from '@/lib/motion';
 
 /** 一步导览：切到哪页、高亮哪个真实元素、气泡文案。 */
 interface TourStep {
@@ -69,7 +70,7 @@ export function OnboardingTour(): React.ReactElement | null {
     try {
       const query = new URLSearchParams(location.search);
       if (query.get('tour') === '1') return true;
-      if (query.has('scenario')) return false;
+      if (query.has('scenario') || query.has('page') || query.has('preview')) return false;
       if (query.get('appearance') === '1') return false;
       return localStorage.getItem(STORAGE_KEY) !== 'true';
     } catch { return true; }
@@ -78,6 +79,23 @@ export function OnboardingTour(): React.ReactElement | null {
   const [setupStep, setSetupStep] = React.useState(initial.setupStep);
   const [index, setIndex] = React.useState(initial.index);
   const [rect, setRect] = React.useState<Rect | null>(null);
+  const spotlightRef = React.useRef<HTMLDivElement | null>(null);
+  const prevStepSpotlightRef = React.useRef<RectSnapshot | null>(null);
+  const prevStepIndexRef = React.useRef(initial.index);
+
+  const changeStep = React.useCallback((nextIndex: number) => {
+    prevStepSpotlightRef.current = captureRect(spotlightRef.current);
+    setIndex(nextIndex);
+  }, []);
+
+  React.useLayoutEffect(() => {
+    if (!rect || !spotlightRef.current) return;
+    if (prevStepIndexRef.current !== index && prevStepSpotlightRef.current) {
+      animateFlipRect(spotlightRef.current, prevStepSpotlightRef.current, { duration: 220, scale: 'both' });
+      prevStepSpotlightRef.current = null;
+      prevStepIndexRef.current = index;
+    }
+  }, [rect, index]);
 
   const STEPS = React.useMemo(tourSteps, [language]);
   const step = STEPS[index];
@@ -192,6 +210,7 @@ export function OnboardingTour(): React.ReactElement | null {
       {/* 四块遮罩围出高亮洞；无 rect 时整屏遮罩 */}
       {rect ? (
         <div
+          ref={spotlightRef}
           className="tour-spotlight"
           style={{
             top: rect.top - PAD,
@@ -222,11 +241,11 @@ export function OnboardingTour(): React.ReactElement | null {
           <div className="tour-actions">
             {index === 0
               ? <button type="button" className="tour-skip" onClick={finish}>{t("跳过")}</button>
-              : <button type="button" className="tour-back" onClick={() => setIndex(index - 1)}>{t("上一步")}</button>}
+              : <button type="button" className="tour-back" onClick={() => changeStep(index - 1)}>{t("上一步")}</button>}
             <button
               type="button"
               className="tour-next"
-              onClick={() => (last ? finish() : setIndex(index + 1))}
+              onClick={() => (last ? finish() : changeStep(index + 1))}
             >
               {last ? t('完成') : t('下一步')}
             </button>

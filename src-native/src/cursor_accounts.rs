@@ -94,7 +94,12 @@ impl CursorAccounts {
         }
         serde_json::from_slice(&bytes).map_err(|_| "Cursor 返回无效响应".into())
     }
-    pub async fn unary(&self, path: &str, token: &str, body: &Value) -> Result<Value> {
+    async fn unary_status(
+        &self,
+        path: &str,
+        token: &str,
+        body: &Value,
+    ) -> std::result::Result<Value, (u16, String)> {
         let mut request = self
             .client
             .post(format!("{}/{path}", self.api))
@@ -103,7 +108,47 @@ impl CursorAccounts {
         for (k, v) in Self::headers() {
             request = request.header(k, v);
         }
-        Self::json(request.send().await.map_err(|_| "Cursor 连接失败")?).await
+        let response = request
+            .send()
+            .await
+            .map_err(|_| (0, "Cursor 连接失败".to_string()))?;
+        let status = response.status().as_u16();
+        Self::json(response).await.map_err(|error| (status, error))
+    }
+    pub async fn unary(&self, path: &str, token: &str, body: &Value) -> Result<Value> {
+        self.unary_status(path, token, body)
+            .await
+            .map_err(|(_, error)| error)
+    }
+    async fn mark_signed_out(&self, id: &str) {
+        let mut accounts = self.accounts.lock().await;
+        let mut next = accounts.clone();
+        if let Some(account) = next.iter_mut().find(|a| a.id == id) {
+            if !account.signed_out {
+                account.signed_out = true;
+                if self.save(&next).is_ok() {
+                    *accounts = next;
+                }
+            }
+        }
+    }
+    pub async fn usage(&self, id: &str) -> Result<Value> {
+        let token = self.credential(id).await?;
+        match self
+            .unary_status(
+                "aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+                &token,
+                &json!({}),
+            )
+            .await
+        {
+            Ok(data) => Ok(data),
+            Err((401, _)) => {
+                self.mark_signed_out(id).await;
+                Err("Cursor 账号登录已失效，请重新登录".into())
+            }
+            Err((_, error)) => Err(error),
+        }
     }
     pub async fn snapshot(&self) -> Value {
         let accounts = self.accounts.lock().await;
@@ -265,7 +310,15 @@ impl CursorAccounts {
             match outcome {
                 Ok(mut account) => {
                     if old.is_none() {
-                        account.label = format!("Cursor-{}", accounts.len() + 1);
+                        if let Some(existing) = accounts
+                            .iter()
+                            .find(|a| a.email.eq_ignore_ascii_case(&account.email))
+                        {
+                            account.id = existing.id.clone();
+                            account.label = existing.label.clone();
+                        } else {
+                            account.label = format!("Cursor-{}", accounts.len() + 1);
+                        }
                     }
                     let mut next = accounts.clone();
                     next.retain(|a| a.id != account.id);

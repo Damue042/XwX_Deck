@@ -3,8 +3,6 @@ use super::*;
 pub(crate) mod config_sync;
 #[path = "tools/excel.rs"]
 pub(crate) mod excel;
-#[path = "tools/excel_vision.rs"]
-pub(crate) mod excel_vision;
 pub(super) struct State {
     sync: config_sync::Sync,
     excel: excel::Excel,
@@ -56,8 +54,32 @@ impl Pilot {
                 .cloned(),
         )
     }
+    pub fn feishu_vlm_context(
+        &self,
+        input: &Value,
+        model: &str,
+    ) -> Option<crate::edition::feishu::VlmTarget> {
+        let (_, provider) = self.excel_context(input);
+        let p = provider?;
+        let protocols = vision_protocols(&self.root, &p, model);
+        Some(crate::edition::feishu::VlmTarget {
+            adapter: p.adapter,
+            base_url: p.base_url,
+            bearer_token: p.bearer_token,
+            is_subscription: !p.subscription_account_id.is_empty(),
+            protocols,
+        })
+    }
     pub fn sync_context(&self) -> config_sync::Sync {
-        self.extension.sync.clone()
+        self.extension
+            .sync
+            .with_diagnostics(self.app_diagnostics.clone())
+    }
+    pub fn host_model_clients(&self) -> Vec<String> {
+        self.model_clients()
+    }
+    pub fn host_codex_candidate_diagnostics(&self) -> Vec<Value> {
+        self.subscriptions.official_candidate_diagnostics()
     }
 }
 pub(super) async fn call(pilot: &mut Pilot, method: &str, args: &[Value]) -> Result<Value> {
@@ -76,16 +98,16 @@ pub(super) async fn call(pilot: &mut Pilot, method: &str, args: &[Value]) -> Res
         }
         "readExcelOutput" => pilot.extension.excel.read_output(&input),
         "openExcelOutput" => Ok(json!(pilot.extension.excel.output_path(&input)?)),
-        "discoverConfigSyncWorkspace" => pilot.extension.sync.discover_workspace(&input),
-        "getSyncConfig" => pilot
-            .extension
-            .sync
-            .read_config()
-            .map(config_sync::with_defaults),
-        "getConfigSyncProgress" => Ok(pilot.extension.sync.progress()),
-        "saveSyncConfig" => pilot.extension.sync.save(input).await,
-        "previewConfigSync" => pilot.extension.sync.preview(input).await,
-        "runConfigSync" => pilot.extension.sync.run(input).await,
+        "discoverConfigSyncWorkspace" => pilot.sync_context().discover_workspace(&input),
+        "getSyncConfig" => {
+            let sync = pilot.sync_context();
+            sync.read_config().map(|config| sync.with_defaults(config))
+        }
+        "getConfigSyncProgress" => Ok(pilot.sync_context().progress()),
+        "saveSyncConfig" => pilot.sync_context().save(input).await,
+        "previewConfigSync" => pilot.sync_context().preview(input).await,
+        "previewConfigSyncDiff" => pilot.sync_context().preview_diff_async(input).await,
+        "runConfigSync" => pilot.sync_context().run(input).await,
         _ => Err(format!("当前原生版本不支持操作 {method}")),
     }
 }

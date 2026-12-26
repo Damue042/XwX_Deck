@@ -1,5 +1,4 @@
 import {editionBuild} from './edition/build.mjs';
-import {writeInstallGuide} from './edition/install-guide.mjs';
 import { cp, lstat, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -8,7 +7,7 @@ import { dmgBuildTool } from './dmg-tool.mjs';
 
 // Reuse the existing build-time DMG tool and Finder layout. Nothing from this
 // toolchain is included in the application or needed after installation.
-export async function buildMacDmg({ root, app, dmg, productName, isolated, acceptance = false, signed = false, config }) {
+export async function buildMacDmg({ root, app, dmg, productName, config }) {
   const vendor = await dmgBuildTool();
   const temporary = await mkdtemp(join(await realpath(tmpdir()), 'xwxdeck-dmg-'));
   function run(command, args) {
@@ -22,13 +21,9 @@ export async function buildMacDmg({ root, app, dmg, productName, isolated, accep
     run('/usr/bin/swift', [resolve(root, editionBuild.backgroundScript), '--output-directory', backgrounds]);
     const background = join(temporary, 'background.tiff');
     run('/usr/bin/tiffutil', ['-cathidpicheck', join(backgrounds, 'dmg-background.png'), join(backgrounds, 'dmg-background@2x.png'), '-out', background]);
-    const guide = join(temporary, isolated ? '验证说明.txt' : '首次打开说明.txt');
-    await writeInstallGuide({root,guide,isolated,acceptance,signed});
-    const contents = config.contents.filter(item => !signed || item.type === 'link' || !item.path).map(item => item.type === 'link'
-      ? { ...item }
-      : item.path
-        ? { ...item, path: guide, name: isolated ? '验证说明.txt' : item.name }
-        : { ...item, path: app, name: basename(app), type: 'file' });
+    const contents = config.contents.map(item => item.type === 'link'
+      ? item
+      : { ...item, path: app, name: basename(app), type: 'file' });
     const layout = {
       title: productName, format: 'UDRW', filesystem: 'HFS+',
       background, icon: resolve(root, 'assets/icon.icns'),

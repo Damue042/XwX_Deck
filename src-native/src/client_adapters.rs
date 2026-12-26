@@ -223,6 +223,24 @@ pub(super) fn paths(pilot: &Pilot, id: &str) -> Result<Option<Vec<PathBuf>>> {
         "grok-build" => vec![pilot
             .wiring_directory("GROK_HOME", home.join(".grok"))
             .join("config.toml")],
+        // 2.30+ reads config.json; 2.29 and earlier read settings.json.
+        "antigravity-cli" => vec![
+            home.join(".gemini/config/config.json"),
+            home.join(".antigravity/settings.json"),
+        ],
+        "minimax-code" => vec![minimax_directory(pilot, &home).join("config.yaml")],
+        "zcode" => {
+            let dir = zcode_data(pilot, &home).join(".zcode/v2");
+            vec![dir.join("provider_config.json"), dir.join("config.json")]
+        }
+        "openchamber" => {
+            let mut files = pilot.wiring_paths("opencode")?;
+            let dir =
+                pilot.wiring_directory("OPENCHAMBER_DATA_DIR", home.join(".config/openchamber"));
+            files.push(dir.join("preferences.json"));
+            files.push(dir.join("settings.json"));
+            files
+        }
         "deepseek-harness" => {
             let dir = pilot.wiring_directory("DSH_HOME", home.join(".dsh"));
             let mut files = vec![];
@@ -327,6 +345,74 @@ pub(super) fn paths(pilot: &Pilot, id: &str) -> Result<Option<Vec<PathBuf>>> {
         }
         _ => return Ok(None),
     }))
+}
+
+// MiniMax Code: $MINIMAX_DATA_DIR, $MAVIS_DATA_DIR, the desktop app's moved
+// data folder (<parent>/.minimax), then ~/.minimax.
+fn minimax_directory(pilot: &Pilot, home: &Path) -> PathBuf {
+    let fallback = home.join(".minimax");
+    if pilot.isolated {
+        return fallback;
+    }
+    for variable in ["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"] {
+        let path = pilot.wiring_directory(variable, PathBuf::new());
+        if path.is_absolute() {
+            return path;
+        }
+    }
+    let stores = if cfg!(windows) {
+        let base = pilot.wiring_directory("APPDATA", home.join("AppData/Roaming"));
+        vec![
+            base.join("MiniMax/minimax-agent-cn-config.json"),
+            base.join("MiniMax Agent/minimax-agent-config.json"),
+        ]
+    } else if cfg!(target_os = "macos") {
+        let base = home.join("Library/Application Support");
+        vec![
+            base.join("MiniMax/minimax-agent-cn-config.json"),
+            base.join("MiniMax Agent/minimax-agent-config.json"),
+        ]
+    } else {
+        vec![]
+    };
+    for store in stores {
+        let parent = read(&store)
+            .ok()
+            .flatten()
+            .and_then(|source| serde_json::from_str::<Value>(&source).ok())
+            .and_then(|value| {
+                value["config"]["localRuntimeDataParentDir"]
+                    .as_str()
+                    .map(|s| PathBuf::from(s.trim()))
+            })
+            .filter(|path| path.is_absolute());
+        if let Some(parent) = parent {
+            return parent.join(".minimax");
+        }
+    }
+    fallback
+}
+
+// ZCode reads HOME first on Windows too, then an absolute dataBaseDir.
+fn zcode_data(pilot: &Pilot, home: &Path) -> PathBuf {
+    let mut base = home.to_path_buf();
+    if !pilot.isolated && cfg!(windows) {
+        let candidate = pilot.wiring_directory("HOME", PathBuf::new());
+        if candidate.is_absolute() {
+            base = candidate;
+        }
+    }
+    read(&base.join(".zcode/v2/setting.json"))
+        .ok()
+        .flatten()
+        .and_then(|source| serde_json::from_str::<Value>(&source).ok())
+        .and_then(|value| {
+            value["dataBaseDir"]
+                .as_str()
+                .map(|s| PathBuf::from(s.trim()))
+        })
+        .filter(|path| path.is_absolute())
+        .unwrap_or(base)
 }
 
 // Preserve the original YAML bytes (including !!js entries and comments).
@@ -766,10 +852,20 @@ pub(super) fn plan(
         "vscode",
         "kimi-code",
         "grok-build",
+        "antigravity-cli",
+        "minimax-code",
+        "zcode",
+        "openchamber",
     ]
     .contains(&id)
     {
         return Ok(None);
+    }
+    if matches!(
+        id,
+        "antigravity-cli" | "minimax-code" | "zcode" | "openchamber"
+    ) {
+        return community_plan(pilot, id, port, route).map(Some);
     }
     let paths = pilot.wiring_paths(id)?;
     let model = text(route, "model");
@@ -958,6 +1054,469 @@ fn provider_cache_for_adapter(root: &Path, provider: &Provider) -> PathBuf {
         "provider-{}-models.json",
         &storage::digest(provider.id.as_bytes())[..24]
     ))
+}
+
+// Antigravity, MiniMax Code, ZCode and OpenChamber, as their current releases
+// read them. Each writes only Deck-owned entries and the selected model.
+fn community_plan(pilot: &Pilot, id: &str, port: u16, route: &Value) -> Result<Vec<Value>> {
+    let paths = pilot.wiring_paths(id)?;
+    let model = text(route, "model");
+    let base = format!("http://127.0.0.1:{port}/clients/{id}");
+    let provider = pilot
+        .settings
+        .connections
+        .iter()
+        .find(|p| p.id == text(route, "providerId"))
+        .ok_or("模型服务不存在")?;
+    let entry = pilot
+        .local_catalog(provider)
+        .ok()
+        .and_then(|rows| {
+            rows.as_array()
+                .and_then(|rows| rows.iter().find(|row| row["id"] == model).cloned())
+        })
+        .unwrap_or(json!({}));
+    let positive = |key: &str| entry[key].as_u64().filter(|n| *n > 0);
+    let context = positive("contextWindow");
+    let output = positive("maxOutputTokens").map(|n| n.min(128_000));
+    let image = entry["vision"] == true
+        || entry["inputModalities"]
+            .as_array()
+            .is_some_and(|input| input.iter().any(|v| v == "image"));
+    let levels: Vec<String> = if entry["reasoning"] == true {
+        entry["reasoningLevels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|level| level.trim().to_ascii_lowercase())
+            .filter(|level| !level.is_empty() && level != "none")
+            .fold(vec![], |mut out, level| {
+                if !out.contains(&level) {
+                    out.push(level);
+                }
+                out
+            })
+    } else {
+        vec![]
+    };
+    let mut plans = vec![];
+    match id {
+        "antigravity-cli" => {
+            // Write the file each installed version reads. A missing legacy
+            // directory means only 2.30+ is present.
+            let legacy = paths[1].parent().is_some_and(Path::exists);
+            let modern = paths[0].parent().is_some_and(Path::exists) || !legacy;
+            for (path, wanted) in [(&paths[0], modern), (&paths[1], legacy)] {
+                if !wanted {
+                    continue;
+                }
+                // The picker reads <url>/v1/models and the chat endpoint below it.
+                // An inline list or remote catalog would hide the Gateway models.
+                plans.push(json_plan_removing(
+                    path,
+                    vec![
+                        (
+                            vec!["gateway"],
+                            json!({"enabled":true,"url":base,"apiKey":"xwx-deck","wireProtocol":"openai"}),
+                        ),
+                        (vec!["models", "defaultModelId"], json!(model)),
+                    ],
+                    vec![vec!["models", "list"], vec!["models", "listSource"]],
+                )?);
+            }
+        }
+        "minimax-code" => {
+            let key = minimax_model_key(model);
+            let mut spec = json!({"name":model,"reasoning":!levels.is_empty(),"compat":{"allowEmptySignature":true}});
+            if context.is_some() || output.is_some() {
+                let mut limit = json!({});
+                if let Some(context) = context {
+                    limit["context"] = json!(context);
+                }
+                if let Some(output) = output {
+                    limit["output"] = json!(output);
+                }
+                spec["limit"] = limit;
+            }
+            if !levels.is_empty() {
+                spec["thinking"] = json!({"effortOptions":levels});
+                if levels.iter().any(|level| level == "high") {
+                    spec["thinking"]["defaultEffort"] = json!("high");
+                }
+            }
+            if image {
+                spec["capabilities"] = json!({"support_image":true});
+            }
+            let entry = json!({"name":"XwX Deck","kind":"custom","enabled":true,"api":"anthropic-messages","options":{"apiKey":"xwx-deck","baseURL":base,"authMode":"api-key","headers":{"User-Agent":"minimax-code"}},"models":{key.clone():spec}});
+            plans.push(minimax_plan(
+                &paths[0],
+                &entry,
+                &format!("custom_provider:xwx_deck/{key}"),
+            )?);
+        }
+        "zcode" => {
+            let mut properties = json!({"inputFormat":{"supportsImage":image}});
+            if let Some(context) = context {
+                properties["contextWindow"] = json!(context);
+            }
+            let mut config = json!({"properties":properties});
+            let mut specs = serde_json::Map::new();
+            if let Some(output) = output {
+                specs.insert("maxOutputTokens".into(), json!({"max":output}));
+            }
+            if !levels.is_empty() {
+                specs.insert("reasoningLevel".into(), json!({"values":levels}));
+            }
+            if !specs.is_empty() {
+                config["optionSpecs"] = Value::Object(specs);
+            }
+            let provider_rule = json!({"providerId":"xwx_deck","providerName":"XwX Deck","enabled":true,"config":{"group":"standard-personal","access":{"type":"api-key","apiKey":"xwx-deck"},"api":{"type":"anthropic-messages","baseUrl":base},"personalModelIds":[model],"modelOrder":[model]}});
+            let model_rule = json!({"providerId":"xwx_deck","modelId":model,"config":config});
+            plans.push(rows_plan(
+                &paths[0],
+                vec![
+                    (
+                        vec!["config", "providerConfigRules", "providerRules"],
+                        provider_rule,
+                    ),
+                    (
+                        vec!["config", "modelConfigRules", "providerModelRules"],
+                        model_rule,
+                    ),
+                ],
+            )?);
+            // ZCode before 3.14 reads config.json. Later releases only import
+            // it once, so an absent file is not created.
+            if paths[1].exists() {
+                let mut limit = json!({});
+                if let Some(context) = context {
+                    limit["context"] = json!(context);
+                }
+                if let Some(output) = output {
+                    limit["output"] = json!(output);
+                }
+                let input = if image {
+                    json!(["text", "image"])
+                } else {
+                    json!(["text"])
+                };
+                plans.push(json_plan(
+                    &paths[1],
+                    vec![(
+                        vec!["provider", "xwx_deck"],
+                        json!({"name":"XwX Deck","kind":"anthropic","enabled":true,"source":"custom","options":{"apiKey":"xwx-deck","baseURL":base},"models":{model:{"name":model,"limit":limit,"modalities":{"input":input,"output":["text"]}}}}),
+                    )],
+                )?);
+            }
+        }
+        _ => {
+            // OpenChamber's bundled OpenCode reads the OpenCode config. Use a
+            // separate provider so OpenCode's own route stays independent.
+            let original = read(&paths[0])?.unwrap_or("{}".into());
+            let (section, opencode, key) = opencode_provider(&original, &base, model)?;
+            plans.push(json_plan(
+                &paths[0],
+                vec![(vec![section, "xwx_deck_openchamber"], opencode)],
+            )?);
+            let selected = json!(format!("xwx_deck_openchamber/{key}"));
+            let preferences = &paths[paths.len() - 2];
+            let settings = &paths[paths.len() - 1];
+            let has_preferences = match read(preferences)? {
+                None => false,
+                Some(source) => {
+                    let value = parsed(&source)?;
+                    if value["version"] != 1 || !value["fields"].is_object() {
+                        return Err("OpenChamber 偏好文件格式无法识别，原文件已保留".into());
+                    }
+                    true
+                }
+            };
+            if has_preferences {
+                plans.push(json_plan_removing(
+                    preferences,
+                    vec![(
+                        vec!["fields", "defaultModel"],
+                        json!({"value":selected,"updatedAt":millis() as u64}),
+                    )],
+                    vec![vec!["fields", "defaultVariant"]],
+                )?);
+            }
+            // Older builds read settings.json alone; newer ones keep a copy.
+            if !has_preferences || settings.exists() {
+                plans.push(json_plan_removing(
+                    settings,
+                    vec![(vec!["defaultModel"], selected)],
+                    vec![vec!["defaultVariant"]],
+                )?);
+            }
+        }
+    }
+    Ok(plans)
+}
+
+// Arrays whose rows are owned by providerId. Restoring removes only those rows.
+fn rows_plan(path: &Path, rows: Vec<(Vec<&str>, Value)>) -> Result<Value> {
+    let source = read(path)?.unwrap_or("{}".into());
+    let value = parsed(&source)?;
+    let mut content = source.clone();
+    if value.get("schemaVersion").is_none() {
+        content = patch(&content, &["schemaVersion"], Some(&json!(1)))?;
+    }
+    let mut ledger = vec![];
+    let empty = vec![];
+    for (keys, row) in rows {
+        let current = value_at(&value, &keys);
+        let list = match current {
+            Some(list) => list
+                .as_array()
+                .ok_or("ZCode 规则必须是列表，原文件已保留")?,
+            None => &empty,
+        };
+        let owned: Vec<_> = list
+            .iter()
+            .filter(|item| item["providerId"] == "xwx_deck")
+            .cloned()
+            .collect();
+        let mut next: Vec<_> = list
+            .iter()
+            .filter(|item| item["providerId"] != "xwx_deck")
+            .cloned()
+            .collect();
+        next.push(row);
+        content = patch(&content, &keys, Some(&json!(next)))?;
+        ledger.push(json!({"path":keys,"existed":current.is_some(),"before":owned}));
+    }
+    Ok(
+        json!({"file":path,"before":source,"beforeExisted":path.exists(),"content":content,"jsonRows":true,"rows":ledger}),
+    )
+}
+pub(super) fn restore_rows(current: &str, plan: &Value) -> Result<String> {
+    let mut restored = current.to_owned();
+    for spec in plan["rows"].as_array().ok_or("ZCode 恢复证据损坏")? {
+        let keys: Vec<_> = spec["path"]
+            .as_array()
+            .ok_or("ZCode 恢复字段损坏")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let value = parsed(&restored)?;
+        let Some(list) = value_at(&value, &keys).and_then(Value::as_array) else {
+            continue;
+        };
+        let mut next: Vec<_> = list
+            .iter()
+            .filter(|item| item["providerId"] != "xwx_deck")
+            .cloned()
+            .collect();
+        next.extend(spec["before"].as_array().into_iter().flatten().cloned());
+        let replacement = if next.is_empty() && spec["existed"] != true {
+            None
+        } else {
+            Some(json!(next))
+        };
+        restored = patch(&restored, &keys, replacement.as_ref())?;
+    }
+    Ok(restored)
+}
+
+// Byte ranges of YAML lines, without their line endings.
+fn yaml_lines(source: &str) -> Vec<(usize, usize, &str)> {
+    let mut offset = 0;
+    source
+        .split_inclusive('\n')
+        .map(|line| {
+            let start = offset;
+            offset += line.len();
+            (start, offset, line.trim_end_matches(['\n', '\r']))
+        })
+        .collect()
+}
+// A top-level key and its indented body, ending before trailing blank lines.
+fn yaml_top(source: &str, key: &str) -> Option<(usize, usize, String)> {
+    let lines = yaml_lines(source);
+    let header = lines.iter().position(|(_, _, line)| {
+        line.strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with(':'))
+    })?;
+    let mut end = lines[header].1;
+    for (_, finish, line) in &lines[header + 1..] {
+        if line.is_empty() || line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) {
+            break;
+        }
+        end = *finish;
+    }
+    let tail = lines[header].2[key.len() + 1..].trim().to_owned();
+    Some((lines[header].0, end, tail))
+}
+fn yaml_scalar(source: &str, key: &str, value: Option<&str>) -> String {
+    let line = value.map(|v| format!("{key}: {}\n", json!(v)));
+    let mut content = source.to_owned();
+    if let Some((start, end, _)) = yaml_top(source, key) {
+        content.replace_range(start..end, line.as_deref().unwrap_or(""));
+    } else if let Some(line) = line {
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&line);
+    }
+    content
+}
+// Replace or remove custom_provider.xwx_deck, keeping the other providers' bytes.
+fn yaml_owned_entry(source: &str, entry: Option<&Value>) -> Result<String> {
+    let block = |indent: &str| -> Result<String> {
+        let Some(entry) = entry else {
+            return Ok(String::new());
+        };
+        let text = output(&encoded(&json!({"xwx_deck": entry}))?)?;
+        Ok(text
+            .lines()
+            .map(|line| format!("{indent}{line}\n"))
+            .collect())
+    };
+    let mut content = source.to_owned();
+    let Some((start, end, tail)) = yaml_top(source, "custom_provider") else {
+        if entry.is_none() {
+            return Ok(content);
+        }
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&format!("custom_provider:\n{}", block("  ")?));
+        return Ok(content);
+    };
+    if tail == "{}" {
+        let replacement = if entry.is_some() {
+            format!("custom_provider:\n{}", block("  ")?)
+        } else {
+            "custom_provider: {}\n".into()
+        };
+        let finish = source[start..]
+            .find('\n')
+            .map(|n| start + n + 1)
+            .unwrap_or(source.len());
+        content.replace_range(start..finish, &replacement);
+        return Ok(content);
+    }
+    if !tail.is_empty() && !tail.starts_with('#') {
+        return Err("MiniMax Code 的 custom_provider 格式无法安全编辑，原文件已保留".into());
+    }
+    let body: Vec<_> = yaml_lines(&source[..end])
+        .into_iter()
+        .filter(|(at, _, line)| {
+            *at > start && !line.trim().is_empty() && !line.trim_start().starts_with('#')
+        })
+        .collect();
+    let indent = body
+        .first()
+        .map(|(_, _, line)| line[..line.len() - line.trim_start().len()].to_owned())
+        .unwrap_or_else(|| "  ".into());
+    let own = body.iter().position(|(_, _, line)| {
+        line.starts_with(&indent)
+            && line[indent.len()..].starts_with("xwx_deck:")
+            && !line[indent.len()..].starts_with([' ', '\t'])
+    });
+    let replacement = block(&indent)?;
+    if let Some(own) = own {
+        let from = body[own].0;
+        let mut to = body[own].1;
+        for (_, finish, line) in &body[own + 1..] {
+            let depth = line.len() - line.trim_start().len();
+            if depth <= indent.len() {
+                break;
+            }
+            to = *finish;
+        }
+        content.replace_range(from..to, &replacement);
+    } else if entry.is_some() {
+        let insert = if source[..end].ends_with('\n') {
+            end
+        } else {
+            content.insert(end, '\n');
+            end + 1
+        };
+        content.insert_str(insert, &replacement);
+    }
+    if entry.is_none()
+        && yaml(&content)?["custom_provider"]
+            .as_mapping()
+            .is_none_or(|m| m.is_empty())
+    {
+        if let Some((start, end, _)) = yaml_top(&content, "custom_provider") {
+            content.replace_range(start..end, "custom_provider: {}\n");
+        }
+    }
+    Ok(content)
+}
+fn minimax_plan(path: &Path, entry: &Value, selected: &str) -> Result<Value> {
+    let before = read(path)?.unwrap_or_default();
+    let value = yaml(if before.trim().is_empty() {
+        "{}"
+    } else {
+        &before
+    })?;
+    if !value.is_mapping() {
+        return Err("MiniMax Code 配置格式无法识别，原文件已保留".into());
+    }
+    let previous_entry: Value =
+        serde_json::to_value(&value["custom_provider"]["xwx_deck"]).map_err(err)?;
+    let previous_default = value["defaultModel"].as_str().map(String::from);
+    let previous_variant = value["defaultModelVariant"].as_str().map(String::from);
+    let mut content = yaml_owned_entry(&before, Some(entry))?;
+    content = yaml_scalar(&content, "defaultModel", Some(selected));
+    // The previous model's variant does not apply to the newly selected model.
+    content = yaml_scalar(&content, "defaultModelVariant", None);
+    let written = yaml(&content)?;
+    if serde_json::to_value(&written["custom_provider"]["xwx_deck"]).map_err(err)? != *entry
+        || written["defaultModel"].as_str() != Some(selected)
+    {
+        return Err("MiniMax Code 配置无法安全编辑，原文件已保留".into());
+    }
+    Ok(
+        json!({"file":path,"before":before,"beforeExisted":path.exists(),"content":content,"yamlFields":true,"beforeEntry":previous_entry,"providersExisted":!value["custom_provider"].is_null(),"beforeDefault":previous_default,"beforeVariant":previous_variant,"managedDefault":selected}),
+    )
+}
+pub(super) fn restore_yaml_fields(current: &str, plan: &Value) -> Result<String> {
+    let value = yaml(if current.trim().is_empty() {
+        "{}"
+    } else {
+        current
+    })?;
+    let previous = Some(&plan["beforeEntry"]).filter(|v| !v.is_null());
+    let mut restored = yaml_owned_entry(current, previous)?;
+    if plan["providersExisted"] == false
+        && yaml(if restored.trim().is_empty() {
+            "{}"
+        } else {
+            &restored
+        })?["custom_provider"]
+            .as_mapping()
+            .is_some_and(|m| m.is_empty())
+    {
+        if let Some((start, end, _)) = yaml_top(&restored, "custom_provider") {
+            restored.replace_range(start..end, "");
+        }
+    }
+    // A model the user picked afterwards in MiniMax Code stays selected.
+    if value["defaultModel"].as_str() == plan["managedDefault"].as_str() {
+        restored = yaml_scalar(&restored, "defaultModel", plan["beforeDefault"].as_str());
+        if value["defaultModelVariant"].is_null() {
+            restored = yaml_scalar(
+                &restored,
+                "defaultModelVariant",
+                plan["beforeVariant"].as_str(),
+            );
+        }
+    }
+    yaml(if restored.trim().is_empty() {
+        "{}"
+    } else {
+        &restored
+    })?;
+    Ok(restored)
 }
 
 #[cfg(test)]
@@ -1316,6 +1875,186 @@ mod tests {
             yaml(&restored).unwrap()["records"]["browser"]["kind"].as_str(),
             Some("grant")
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let root = base.join(format!(
+            "xwx-community-{name}-{}-{}",
+            std::process::id(),
+            millis()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn minimax_entry_replaces_only_its_provider_and_restores_selection() {
+        let root = scratch("minimax");
+        let path = root.join("config.yaml");
+        let original = "# personal settings\ndefaultModel: minimax/MiniMax-M3\ndefaultModelVariant: thinking\ncustom_provider:\n  personal:\n    # keep this comment\n    name: Personal\n    options:\n      baseURL: https://personal.invalid\nmemory:\n  captureModel: minimax/MiniMax-M3\n";
+        fs::write(&path, original).unwrap();
+        let entry = json!({"name":"XwX Deck","kind":"custom","enabled":true,"api":"anthropic-messages","options":{"apiKey":"xwx-deck","baseURL":"http://127.0.0.1:1/clients/minimax-code"},"models":{"owner~model":{"name":"owner/model"}}});
+        let plan = minimax_plan(&path, &entry, "custom_provider:xwx_deck/owner~model").unwrap();
+        let content = text(&plan, "content");
+        let written = yaml(content).unwrap();
+        assert_eq!(
+            written["defaultModel"].as_str(),
+            Some("custom_provider:xwx_deck/owner~model")
+        );
+        assert!(written["defaultModelVariant"].is_null());
+        assert_eq!(
+            written["custom_provider"]["personal"]["name"].as_str(),
+            Some("Personal")
+        );
+        assert!(content.contains("# keep this comment") && content.contains("# personal settings"));
+        assert_eq!(
+            written["memory"]["captureModel"].as_str(),
+            Some("minimax/MiniMax-M3")
+        );
+        // A second selection replaces the owned entry instead of appending one.
+        fs::write(&path, content).unwrap();
+        let again = minimax_plan(&path, &entry, "custom_provider:xwx_deck/owner~model").unwrap();
+        assert_eq!(text(&again, "content").matches("xwx_deck:").count(), 1);
+        let restored = restore_yaml_fields(content, &plan).unwrap();
+        assert_eq!(yaml(&restored).unwrap(), yaml(original).unwrap());
+        assert!(restored.contains("# keep this comment"));
+        // A model picked later in MiniMax Code remains the user's choice.
+        let picked = content.replace(
+            "defaultModel: \"custom_provider:xwx_deck/owner~model\"",
+            "defaultModel: minimax/MiniMax-M3-Flash",
+        );
+        assert_ne!(picked, content);
+        let kept = yaml(&restore_yaml_fields(&picked, &plan).unwrap()).unwrap();
+        assert_eq!(
+            kept["defaultModel"].as_str(),
+            Some("minimax/MiniMax-M3-Flash")
+        );
+        assert!(kept["custom_provider"]["xwx_deck"].is_null());
+        // An empty file gains a provider section and loses it again on restore.
+        let empty = root.join("empty.yaml");
+        let plan = minimax_plan(&empty, &entry, "custom_provider:xwx_deck/owner~model").unwrap();
+        let restored = restore_yaml_fields(text(&plan, "content"), &plan).unwrap();
+        assert!(yaml(if restored.trim().is_empty() {
+            "{}"
+        } else {
+            &restored
+        })
+        .unwrap()["custom_provider"]
+            .is_null());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn zcode_rules_own_rows_by_provider_and_keep_others() {
+        let root = scratch("zcode");
+        let path = root.join("provider_config.json");
+        let original = r#"{"schemaVersion":1,"config":{"providerConfigRules":{"providerRules":[{"providerId":"zhipu","enabled":true}]},"modelConfigRules":{"providerModelRules":[{"providerId":"zhipu","modelId":"glm-5"}],"manualProviderModelRules":[{"providerId":"xwx_deck","modelId":"kept"}]}}}"#;
+        fs::write(&path, original).unwrap();
+        let rule = json!({"providerId":"xwx_deck","providerName":"XwX Deck","enabled":true});
+        let model = json!({"providerId":"xwx_deck","modelId":"model-a"});
+        let rows = |rule: &Value, model: &Value| {
+            vec![
+                (
+                    vec!["config", "providerConfigRules", "providerRules"],
+                    rule.clone(),
+                ),
+                (
+                    vec!["config", "modelConfigRules", "providerModelRules"],
+                    model.clone(),
+                ),
+            ]
+        };
+        let plan = rows_plan(&path, rows(&rule, &model)).unwrap();
+        let written = parsed(text(&plan, "content")).unwrap();
+        let providers = written["config"]["providerConfigRules"]["providerRules"]
+            .as_array()
+            .unwrap();
+        assert_eq!(providers.len(), 2);
+        assert_eq!(providers[1]["providerId"], "xwx_deck");
+        assert_eq!(
+            written["config"]["modelConfigRules"]["manualProviderModelRules"][0]["modelId"],
+            "kept"
+        );
+        fs::write(&path, text(&plan, "content")).unwrap();
+        let switched = rows_plan(
+            &path,
+            rows(&rule, &json!({"providerId":"xwx_deck","modelId":"model-b"})),
+        )
+        .unwrap();
+        let switched = parsed(text(&switched, "content")).unwrap();
+        let models = switched["config"]["modelConfigRules"]["providerModelRules"]
+            .as_array()
+            .unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[1]["modelId"], "model-b");
+        // ZCode adds its own provider after Deck; restoring keeps it.
+        let mut edited = parsed(text(&plan, "content")).unwrap();
+        edited["config"]["providerConfigRules"]["providerRules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"providerId":"later","enabled":true}));
+        let restored = parsed(&restore_rows(&edited.to_string(), &plan).unwrap()).unwrap();
+        let ids: Vec<_> = restored["config"]["providerConfigRules"]["providerRules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| text(row, "providerId").to_owned())
+            .collect();
+        assert_eq!(ids, ["zhipu", "later"]);
+        assert_eq!(
+            restored["config"]["modelConfigRules"]["providerModelRules"],
+            json!([{"providerId":"zhipu","modelId":"glm-5"}])
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_removes_catalog_overrides_and_restores_them() {
+        let root = scratch("antigravity");
+        let path = root.join("client-home/.gemini/config/config.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"{"userSettings":{"theme":"dark"},"models":{"defaultModelId":"gemini-3-pro","list":[{"modelId":"gemini-3-pro"}],"listSource":"https://catalog.invalid"}}"#;
+        fs::write(&path, original).unwrap();
+        let plan = json_plan_removing(
+            &path,
+            vec![
+                (
+                    vec!["gateway"],
+                    json!({"enabled":true,"url":"http://127.0.0.1:1/clients/antigravity-cli","apiKey":"xwx-deck","wireProtocol":"openai"}),
+                ),
+                (vec!["models", "defaultModelId"], json!("model-a")),
+            ],
+            vec![vec!["models", "list"], vec!["models", "listSource"]],
+        )
+        .unwrap();
+        let written = parsed(text(&plan, "content")).unwrap();
+        assert!(
+            written["models"].get("list").is_none()
+                && written["models"].get("listSource").is_none()
+        );
+        assert_eq!(written["models"]["defaultModelId"], "model-a");
+        assert_eq!(written["userSettings"]["theme"], "dark");
+        // The app rewrites its own settings while Deck owns the gateway.
+        let mut edited = written.clone();
+        edited["userSettings"]["theme"] = json!("light");
+        fs::write(&path, edited.to_string()).unwrap();
+        let ledger_root = root.join("pilot");
+        fs::create_dir_all(&ledger_root).unwrap();
+        fs::write(
+            ledger_root.join("client-wiring-antigravity-cli.json"),
+            json!([plan]).to_string(),
+        )
+        .unwrap();
+        restore_wiring_ledger(&ledger_root, Some("antigravity-cli"), |_| {
+            Ok(vec![path.clone()])
+        })
+        .unwrap();
+        let restored = parsed(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(restored.get("gateway").is_none());
+        assert_eq!(restored["models"], parsed(original).unwrap()["models"]);
+        assert_eq!(restored["userSettings"]["theme"], "light");
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -135,6 +135,7 @@ impl Pilot {
                     self.dashboard = None;
                     self.store = store;
                 }
+                self.app_diagnostics.set_root(self.log_root());
                 Ok(self.state())
             }
             Err(error) => {

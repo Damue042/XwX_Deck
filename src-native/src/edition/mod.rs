@@ -1,46 +1,78 @@
 use crate::*;
-#[cfg(any(target_os = "macos", windows))]
-#[path = "tools/android.rs"]
-pub(crate) mod android;
-#[cfg(any(target_os = "macos", windows))]
-#[path = "tools/android_mcp.rs"]
-mod android_mcp;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
+#[path = "tools/apple_simulators.rs"]
+mod apple_simulators;
 #[path = "tools/client_jsonc.rs"]
 mod client_jsonc;
 #[cfg(any(target_os = "macos", windows))]
-#[path = "tools/device_activity.rs"]
-mod device_activity;
-#[cfg(any(target_os = "macos", windows))]
 #[path = "tools/device_assets.rs"]
 pub(crate) mod device_assets;
-#[cfg(any(target_os = "macos", windows))]
 #[path = "tools/device_clients.rs"]
-mod device_clients;
-#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod device_clients;
 #[path = "tools/device_console.rs"]
 mod device_console;
+#[path = "tools/doctor.rs"]
+mod doctor;
+#[path = "tools/feishu/mod.rs"]
+pub(crate) mod feishu;
+#[path = "tools/hero_sms.rs"]
+mod hero_sms;
 
 #[cfg(target_os = "windows")]
 pub(crate) fn legacy_setup_shortcut_target(_path: &std::path::Path, _arguments: &str) -> bool {
     false
 }
 pub(crate) mod config;
+pub(crate) fn ops_update_channel(_root: &std::path::Path) -> String {
+    "stable".into()
+}
+pub(crate) fn ops_configured(_root: &std::path::Path) -> bool {
+    false
+}
+pub(crate) fn on_exit(app: &tauri::AppHandle) {
+    device_console::shutdown(app);
+}
+#[allow(dead_code)]
+pub(crate) async fn enrich_diagnostic_bundle(
+    _pilot: &Shared,
+    _context: Option<&Value>,
+    _bundle: &mut Value,
+    _run_doctor_if_missing: bool,
+) {
+}
+pub(crate) async fn enrich_diagnostic_bundle_for_app(
+    _app: &tauri::AppHandle,
+    _pilot: &Shared,
+    _bundle: &mut Value,
+    _run_doctor_if_missing: bool,
+) {
+}
+pub(crate) async fn ops_checkin_startup(
+    _root: &std::path::Path,
+    _device_id: &str,
+    _version: &str,
+    _platform: &str,
+    _arch: &str,
+    _portable: bool,
+) {
+}
 pub(crate) struct Startup;
 impl Startup {
     pub(crate) fn prepare(_rpc: bool) -> Self {
         Self
     }
     pub(crate) fn builder(self, builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
-        #[cfg(any(target_os = "macos", windows))]
-        {
-            builder.manage(device_console::Console::default())
-        }
-        #[cfg(not(any(target_os = "macos", windows)))]
-        {
-            builder
-        }
+        builder
+            .manage(device_console::Console::default())
+            .manage(feishu::Manager::default())
     }
+}
+pub(crate) async fn device_float_rpc(
+    app: &tauri::AppHandle,
+    root: PathBuf,
+    args: &[Value],
+) -> Result<Value, String> {
+    device_console::call_from_float(app, root, args).await
 }
 pub(crate) async fn rpc(
     app: &tauri::AppHandle,
@@ -50,13 +82,17 @@ pub(crate) async fn rpc(
 ) -> Option<Result<Value, String>> {
     if ![
         "deviceConsole",
+        "feishuExport",
+        "heroSms",
         "convertExcelFiles",
         "openExcelOutput",
         "chooseExcelFiles",
         "runConfigSync",
         "previewConfigSync",
+        "previewConfigSyncDiff",
         "saveSyncConfig",
         "openConfigSyncPath",
+        "runDoctorCheck",
     ]
     .contains(&method)
     {
@@ -65,11 +101,15 @@ pub(crate) async fn rpc(
     Some(
         async {
             match method {
-                #[cfg(any(target_os = "macos", windows))]
                 "deviceConsole" => {
                     let root = pilot.lock().await.data_root();
                     device_console::call(app, root, args).await
                 }
+                "feishuExport" => {
+                    let root = pilot.lock().await.data_root();
+                    feishu::call(app, pilot, root, args).await
+                }
+                "heroSms" => hero_sms::call(app, pilot, args).await,
                 "convertExcelFiles" => {
                     let input = args.first().cloned().unwrap_or(Value::Null);
                     let (excel, provider) = pilot.lock().await.excel_context(&input);
@@ -117,6 +157,11 @@ pub(crate) async fn rpc(
                     sync.preview(args.first().cloned().unwrap_or(Value::Null))
                         .await
                 }
+                "previewConfigSyncDiff" => {
+                    let sync = pilot.lock().await.sync_context();
+                    sync.preview_diff_async(args.first().cloned().unwrap_or(Value::Null))
+                        .await
+                }
                 "saveSyncConfig" => {
                     let sync = pilot.lock().await.sync_context();
                     sync.save(args.first().cloned().unwrap_or(Value::Null))
@@ -130,6 +175,7 @@ pub(crate) async fn rpc(
                         .map_err(|_| "无法打开同步文件".to_string())?;
                     Ok(Value::Null)
                 }
+                "runDoctorCheck" => Ok(doctor::run_check(pilot).await),
                 _ => Err("此平台不支持此操作".into()),
             }
         }
@@ -150,8 +196,8 @@ fn start_auto_sync(app: &tauri::AppHandle) {
         });
     });
 }
-pub(crate) fn manager_ready(_app: &tauri::AppHandle) {
-    start_auto_sync(_app);
+pub(crate) fn manager_ready(app: &tauri::AppHandle) {
+    start_auto_sync(app);
 }
 pub(crate) async fn clear_stores(
     _app: &tauri::AppHandle,
@@ -164,12 +210,10 @@ pub(crate) fn store_ids(_root: &std::path::Path) -> Vec<[u8; 16]> {
     vec![]
 }
 pub(crate) fn migrate_root(_root: &std::path::Path) {}
-pub(crate) fn smoke_script() -> Option<&'static str> {
+pub(crate) fn smoke_script() -> Option<String> {
     std::env::args()
         .any(|arg| arg == "--smoke-tools-view")
-        .then_some(include_str!(
-            "../../../tools/native/edition/tools-view-smoke.js"
-        ))
+        .then(|| include_str!("../../../tools/native/edition/tools-view-smoke.js").to_owned())
 }
 pub(crate) fn default_data_root() -> Result<(PathBuf, Option<PathBuf>), String> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
@@ -190,7 +234,23 @@ pub(crate) async fn isolated_rpc(
     method: &str,
     args: &[Value],
 ) -> Option<Result<Value, String>> {
-    if !["convertExcelFiles", "runConfigSync"].contains(&method) {
+    #[cfg(target_os = "macos")]
+    if method == "deviceConsole" {
+        let op = args.first().and_then(Value::as_str).unwrap_or("");
+        if apple_simulators::handles(op) {
+            return Some(apple_simulators::call(op, args.get(1).unwrap_or(&Value::Null)).await);
+        }
+    }
+    if ![
+        "convertExcelFiles",
+        "runConfigSync",
+        "previewConfigSync",
+        "previewConfigSyncDiff",
+        "saveSyncConfig",
+        "runDoctorCheck",
+    ]
+    .contains(&method)
+    {
         return None;
     }
     let input = args.first().cloned().unwrap_or(Value::Null);
@@ -207,6 +267,19 @@ pub(crate) async fn isolated_rpc(
                     let sync = pilot.lock().await.sync_context();
                     sync.run(input).await
                 }
+                "previewConfigSync" => {
+                    let sync = pilot.lock().await.sync_context();
+                    sync.preview(input).await
+                }
+                "previewConfigSyncDiff" => {
+                    let sync = pilot.lock().await.sync_context();
+                    sync.preview_diff_async(input).await
+                }
+                "saveSyncConfig" => {
+                    let sync = pilot.lock().await.sync_context();
+                    sync.save(input).await
+                }
+                "runDoctorCheck" => Ok(doctor::run_check(pilot).await),
                 _ => unreachable!(),
             }
         }
@@ -214,7 +287,7 @@ pub(crate) async fn isolated_rpc(
     )
 }
 
-/// Device command-line tools. Returns true when a command ran and the app should exit.
+/// Embedded worker & command-line tools. Returns true when a command ran and the app should exit.
 pub(crate) fn run_command_line() -> bool {
     #[cfg(any(target_os = "macos", windows))]
     if std::env::var_os("XWX_DECK_DEVICE_WORKER").is_some() {
@@ -224,34 +297,37 @@ pub(crate) fn run_command_line() -> bool {
         }
         return true;
     }
+    if std::env::var_os("XWX_DECK_FEISHU_WORKER").is_some() {
+        xwx_feishu::cli::run();
+        return true;
+    }
     let mut cli = std::env::args_os().skip(1);
     let mode = cli.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--feishu-export")) {
+        let rest: Vec<String> = cli.map(|v| v.to_string_lossy().into_owned()).collect();
+        feishu::run_cli(&rest);
+    }
     #[cfg(any(target_os = "macos", windows))]
     if mode.as_deref() == Some(std::ffi::OsStr::new("--android-wireless")) {
         let args: Vec<_> = cli.map(|v| v.to_string_lossy().into_owned()).collect();
         let result = tauri::async_runtime::block_on(async {
             let root = default_data_root()?.0.join("device-tool");
-            let android = android::Android::default();
-            let (id, _) = match args.as_slice() {
-                [mode] if mode == "qr" => android.pair_qr(&root).await?,
-                [mode, serial] if mode == "from-usb" => android.usb_to_wifi(&root, serial).await?,
-                _ => {
-                    return Err(
-                        "用法：--android-wireless qr 或 --android-wireless from-usb SERIAL"
-                            .to_owned(),
-                    )
-                }
-            };
-            Ok(id)
+            let mut worker = device_assets::worker().await?;
+            worker
+                .env("XWX_DEVICE_TOOL_ROOT", &root)
+                .arg("--android-wireless")
+                .args(&args)
+                .status()
+                .await
+                .map_err(|e| e.to_string())
         });
         match result {
-            Ok(id) => println!("{id}"),
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(1);
             }
         }
-        return true;
     }
     #[cfg(target_os = "macos")]
     if mode.as_deref() == Some(std::ffi::OsStr::new("--ios-wireless")) {
@@ -293,7 +369,7 @@ pub(crate) fn run_command_line() -> bool {
     }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--device-mcp")) {
         let (Some(platform), Some(device), None) = (cli.next(), cli.next(), cli.next()) else {
-            eprintln!("用法：--device-mcp ios|android DEVICE");
+            eprintln!("用法：--device-mcp ios|android|harmony DEVICE");
             std::process::exit(2);
         };
         run_device_mcp(platform, device);
@@ -304,37 +380,16 @@ pub(crate) fn run_command_line() -> bool {
 fn run_device_mcp(platform: std::ffi::OsString, device: std::ffi::OsString) -> ! {
     let platform_str = platform.to_string_lossy();
     #[cfg(any(target_os = "macos", windows))]
-    let device_str = device.to_string_lossy();
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let _ = device;
-    if platform_str == "android" {
-        #[cfg(any(target_os = "macos", windows))]
-        {
-            let data_root = std::env::var_os("XWX_DECK_DATA_ROOT")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .map(Ok)
-                .unwrap_or_else(|| default_data_root().map(|(p, _)| p))
-                .unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                });
-            if let Err(error) = tauri::async_runtime::block_on(android_mcp::serve(
-                data_root.join("device-tool"),
-                &device_str,
-            )) {
-                eprintln!("{error}");
+    if matches!(platform_str.as_ref(), "android" | "harmony" | "ios") {
+        let data_root = std::env::var_os("XWX_DECK_DATA_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(Ok)
+            .unwrap_or_else(|| default_data_root().map(|(p, _)| p))
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
                 std::process::exit(1);
-            }
-            std::process::exit(0);
-        }
-        #[cfg(not(any(target_os = "macos", windows)))]
-        {
-            eprintln!("当前平台暂不支持 Android 真机 MCP");
-            std::process::exit(1);
-        }
-    }
-    if platform_str == "ios" {
+            });
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::process::CommandExt;
@@ -345,6 +400,8 @@ fn run_device_mcp(platform: std::ffi::OsString, device: std::ffi::OsString) -> !
                 });
             let error = worker
                 .as_std_mut()
+                .env("XWX_DECK_DATA_ROOT", &data_root)
+                .env("XWX_DEVICE_TOOL_ROOT", data_root.join("device-tool"))
                 .args([
                     "--device-mcp".as_ref(),
                     platform.as_os_str(),
@@ -356,10 +413,13 @@ fn run_device_mcp(platform: std::ffi::OsString, device: std::ffi::OsString) -> !
         }
         #[cfg(windows)]
         {
+            let device_str = device.to_string_lossy();
             let result = tauri::async_runtime::block_on(async {
                 let mut worker = device_assets::worker().await?;
                 worker
-                    .args(["--device-mcp", "ios", &device_str])
+                    .env("XWX_DECK_DATA_ROOT", &data_root)
+                    .env("XWX_DEVICE_TOOL_ROOT", data_root.join("device-tool"))
+                    .args(["--device-mcp", platform_str.as_ref(), &device_str])
                     .status()
                     .await
                     .map_err(|e| e.to_string())
@@ -372,12 +432,16 @@ fn run_device_mcp(platform: std::ffi::OsString, device: std::ffi::OsString) -> !
                 }
             }
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
-        {
-            eprintln!("当前平台暂不支持 iPhone / iPad 真机 MCP。");
-            std::process::exit(1);
-        }
     }
-    eprintln!("用法：--device-mcp ios|android DEVICE");
-    std::process::exit(2);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (&platform_str, &device);
+        eprintln!("当前平台暂不支持真机 MCP。");
+        std::process::exit(1);
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        eprintln!("用法：--device-mcp ios|android|harmony DEVICE");
+        std::process::exit(2);
+    }
 }

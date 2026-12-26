@@ -90,6 +90,21 @@
     let read = additive ? positive(topRead, detailRead) : positive(detailRead, topRead);
     let write = additive ? positive(topWrite, detailWrite) : positive(detailWrite, topWrite);
     const supplied = values => values.some(v => v !== undefined && v !== null);
+    const kiroContextTotal = raw => {
+      const pct = typeof raw.context_usage_percentage === 'number' && Number.isFinite(raw.context_usage_percentage) && raw.context_usage_percentage > 0 ? raw.context_usage_percentage : undefined;
+      const win = number(raw.context_window);
+      if (pct === undefined || !win) return undefined;
+      const total = Math.round((win * pct) / 100);
+      return Number.isSafeInteger(total) && total > 0 ? total : undefined;
+    };
+    const usageUnreported = u.usage_unreported === true || u.cache_unknown === true
+      || (['messages','anthropic-messages'].includes(protocol) && typeof u.credit === 'number' && read === undefined && write === undefined);
+    if (usageUnreported) {
+      const total = kiroContextTotal(u);
+      return total !== undefined
+        ? { totalTokens: total, incompleteFields: ['input', 'cacheRead', 'cacheWrite', 'output'] }
+        : { incompleteFields: ['input', 'cacheRead', 'cacheWrite', 'output', 'total'] };
+    }
     const optional = ['chat-completions','openai-chat-completions','messages','anthropic-messages'].includes(protocol) && (input !== undefined || output !== undefined);
     // Qwen Responses carries complete Chat-shaped per-call billing details.
     // Only this validated schema gives an omitted write counter a zero default.

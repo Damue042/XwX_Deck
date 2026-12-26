@@ -1,4 +1,5 @@
 //! Run the device worker from the same installed executable as the workbench.
+use std::path::PathBuf;
 use tokio::process::Command;
 
 pub(crate) async fn worker() -> Result<Command, String> {
@@ -10,6 +11,13 @@ pub(crate) async fn worker() -> Result<Command, String> {
         .kill_on_drop(true);
     Ok(cmd)
 }
+
+pub(crate) async fn cached_ios_phone() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub(crate) async fn call(
     op: &str,
     device: &str,

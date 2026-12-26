@@ -1,10 +1,12 @@
 import * as React from 'react';
+import { useScrollFade } from '@/lib/usePageScroll';
 
-function MeasuredRow({ children, onHeight, ...props }: React.ComponentPropsWithoutRef<'div'> & { onHeight: (height: number) => void }): React.ReactElement {
+function MeasuredRow({ children, onHeight, observe, ...props }: React.ComponentPropsWithoutRef<'div'> & { observe: boolean; onHeight: (height: number) => void }): React.ReactElement {
   const ref = React.useRef<HTMLDivElement>(null);
   const reportHeight = React.useRef(onHeight);
   reportHeight.current = onHeight;
   React.useLayoutEffect(() => {
+    if (!observe) return;
     const element = ref.current;
     if (!element) return;
     const measure = () => reportHeight.current(element.getBoundingClientRect().height);
@@ -12,7 +14,7 @@ function MeasuredRow({ children, onHeight, ...props }: React.ComponentPropsWitho
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [observe]);
   return <div ref={ref} {...props}>{children}</div>;
 }
 
@@ -27,6 +29,7 @@ export function WindowedList<T>({ items, itemKey, renderItem, label, scrollTop =
   const [view, setView] = React.useState({ top: scrollTop, height: 500 });
   const [focusedKey, setFocusedKey] = React.useState<string | null>(null);
   const windowed = items.length > 80;
+  useScrollFade(viewport, { axis: 'y', deps: [windowed, items.length] });
   const offsets = [0];
   for (const item of items) offsets.push(offsets[offsets.length - 1] + (heights.current.get(itemKey(item)) ?? 43));
   React.useLayoutEffect(() => {
@@ -39,13 +42,14 @@ export function WindowedList<T>({ items, itemKey, renderItem, label, scrollTop =
     observer.observe(element);
     return () => observer.disconnect();
   }, [windowed]);
-  const keys = items.map(itemKey);
+  const keys = React.useMemo(() => items.map(itemKey), [items, itemKey]);
+  const keysSignature = React.useMemo(() => keys.join('\0'), [keys]);
   React.useLayoutEffect(() => {
     if (viewport.current && Math.abs(viewport.current.scrollTop - scrollTop) > 1) {
       viewport.current.scrollTop = scrollTop;
       setView(current => ({ ...current, top: viewport.current!.scrollTop }));
     }
-  }, [scrollTop, keys.join('\0')]);
+  }, [scrollTop, keysSignature]);
   let start = 0;
   while (start < items.length - 1 && offsets[start + 1] < view.top - 200) start++;
   let end = start;
@@ -59,7 +63,7 @@ export function WindowedList<T>({ items, itemKey, renderItem, label, scrollTop =
       setView(current => ({ ...current, top })); onScrollChange?.(top);
     }} onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocusedKey(null); }}>
     <div style={windowed ? { position: 'relative', height: offsets[items.length] } : undefined}>
-      {indices.map(index => <MeasuredRow key={keys[index]} role="listitem" aria-posinset={index + 1} aria-setsize={items.length}
+      {indices.map(index => <MeasuredRow key={keys[index]} observe={windowed} role="listitem" aria-posinset={index + 1} aria-setsize={items.length}
         onFocusCapture={() => setFocusedKey(keys[index])}
         style={windowed ? { position: 'absolute', top: offsets[index], left: 0, right: 0 } : undefined}
         onHeight={height => { if (height > 0 && heights.current.get(keys[index]) !== height) { heights.current.set(keys[index], height); resize(); } }}>

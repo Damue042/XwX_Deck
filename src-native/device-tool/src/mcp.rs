@@ -30,7 +30,34 @@ fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| format!("缺少参数 {key}").into())
 }
 
+fn runner_apps_filter() -> String {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut filter = "name == 'WebDriverAgentRunner-Runner' OR name == 'XwX Phone' OR bundleIdentifier == 'app.xwxdeck.device.xctrunner' OR bundleIdentifier BEGINSWITH 'app.xwxdeck.device.xctrunner.'".to_owned();
+    #[cfg(target_os = "macos")]
+    if let Some(custom) = crate::ios_control::configured_bundle() {
+        if custom
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            filter.push_str(&format!(" OR bundleIdentifier == '{custom}'"));
+        }
+    }
+    filter
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn find_helper_app(list: &Value) -> Option<&Value> {
+    let apps = list["result"]["apps"].as_array()?;
+    let target = crate::ios_control::select_helper_bundle(
+        apps.iter()
+            .filter_map(|app| app["bundleIdentifier"].as_str()),
+    )?;
+    apps.iter()
+        .find(|app| app["bundleIdentifier"].as_str() == Some(target))
+}
+
 pub(super) fn runner_apps(device: &str) -> Result<Value> {
+    let filter = runner_apps_filter();
     let output = Command::new("xcrun")
         .args([
             "devicectl",
@@ -41,7 +68,7 @@ pub(super) fn runner_apps(device: &str) -> Result<Value> {
             device,
             "--include-internal-apps",
             "--filter",
-            "name == 'WebDriverAgentRunner-Runner' OR bundleIdentifier == 'app.xwxdeck.device.xctrunner'",
+            &filter,
             "--json-output",
             "/dev/stdout",
             "--quiet",
@@ -72,9 +99,9 @@ fn installed_runner(device: &str) -> Result<Option<String>> {
     }
     #[cfg(target_os = "macos")]
     if crate::ios_control::managed() {
-        let bundle = crate::ios_control::bundle_id(device).map_err(|e| e.to_string())?;
-        let base = bundle.trim_end_matches(".xctrunner");
-        return Ok(ids.contains(&base).then(|| base.to_owned()));
+        return Ok(ids
+            .contains(&"app.xwxdeck.device")
+            .then(|| "app.xwxdeck.device".to_owned()));
     }
     match ids.as_slice() {
         [id] => Ok(Some((*id).to_owned())),
@@ -124,6 +151,28 @@ fn driver_transport_unavailable(device: &str, version: &str) -> bool {
         ])
         .output()
         .is_ok_and(|out| out.status.code() == Some(1))
+}
+
+/// 低于此版本的 XwX Phone 不能继续使用，必须更新。
+#[cfg(any(test, target_os = "macos"))]
+const MIN_COMPATIBLE_HELPER_VERSION: u32 = 1;
+/// 当前随 Deck 发布的 XwX Phone 版本（CFBundleVersion）。
+#[cfg(any(test, target_os = "macos"))]
+const LATEST_HELPER_VERSION: u32 = 6;
+
+#[cfg(any(test, target_os = "macos"))]
+fn helper_step(version: Option<&str>) -> &'static str {
+    let Some(version) = version else {
+        return "install_helper";
+    };
+    let version = version.parse::<u32>().unwrap_or(0);
+    if version < MIN_COMPATIBLE_HELPER_VERSION {
+        "update_helper_required"
+    } else if version < LATEST_HELPER_VERSION {
+        "update_helper"
+    } else {
+        "ready"
+    }
 }
 
 pub fn ios_setup(device: &str) -> Result<String> {
@@ -187,16 +236,11 @@ pub fn ios_setup(device: &str) -> Result<String> {
     #[cfg(target_os = "macos")]
     if crate::ios_control::managed() {
         let list = runner_apps(device)?;
-        let apps = list["result"]["apps"]
-            .as_array()
-            .ok_or("未取得手机应用清单")?;
-        let bundle = crate::ios_control::bundle_id(device).map_err(|e| e.to_string())?;
-        let app = apps.iter().find(|a| a["bundleIdentifier"] == bundle);
-        return Ok(match app {
-            None => "install_helper",
-            Some(_) => "ready",
+        if list["result"]["apps"].as_array().is_none() {
+            return Err("未取得手机应用清单".into());
         }
-        .into());
+        let app = find_helper_app(&list);
+        return Ok(helper_step(app.map(|a| a["bundleVersion"].as_str().unwrap_or(""))).into());
     }
     Ok(if installed_runner(device)?.is_some() {
         "ready"
@@ -229,16 +273,11 @@ pub fn pair_ios(device: &str) -> Result<()> {
     Ok(())
 }
 
-const DECK_WDA_BUNDLE: &str = "app.xwxdeck.device";
+const DECK_WDA_BUNDLE: &str = "com.xiaohuang.appium.WebDriverAgentRunner";
 
 fn ios_caps(device: &str, app: &str, wda: &str, team: Option<String>) -> Result<Value> {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port();
-    let mut caps = json!({"platformName":"iOS","appium:automationName":"XCUITest","appium:udid":device,
-        "appium:bundleId":app,"appium:updatedWDABundleId":wda,"appium:wdaLocalPort":port,
-        "appium:noReset":true,"appium:shouldTerminateApp":false,"appium:waitForIdleTimeout":0,
-        "appium:newCommandTimeout":300});
+    let mut caps = xcuitest_caps(device, app)?;
+    caps["appium:updatedWDABundleId"] = json!(wda);
     if let Some(team) = team {
         caps["appium:xcodeOrgId"] = json!(team);
         caps["appium:xcodeSigningId"] = json!("Apple Development");
@@ -248,10 +287,66 @@ fn ios_caps(device: &str, app: &str, wda: &str, team: Option<String>) -> Result<
     Ok(caps)
 }
 
-fn signing_team() -> Option<String> {
-    std::env::var("XWX_TEAM_ID")
-        .ok()
-        .filter(|team| !team.is_empty())
+fn xcuitest_caps(device: &str, app: &str) -> Result<Value> {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    Ok(
+        json!({"platformName":"iOS","appium:automationName":"XCUITest","appium:udid":device,
+        "appium:bundleId":app,"appium:wdaLocalPort":port,
+        "appium:noReset":true,"appium:shouldTerminateApp":false,"appium:waitForIdleTimeout":0,
+        "appium:newCommandTimeout":300}),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn legacy_ios_version(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|part| part.parse::<u32>().ok());
+    let minor = parts
+        .next()
+        .map_or(Some(0), |part| part.parse::<u32>().ok());
+    matches!(
+        (major, minor),
+        (Some(16), Some(_)) | (Some(17), Some(0..=3))
+    )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn selects_usb_wda_only_for_ios_16_through_17_3() {
+    for version in ["16.0", "16.7.12", "17.0", "17.3.1"] {
+        assert!(legacy_ios_version(version), "{version}");
+    }
+    for version in ["", "15.7.9", "17.4", "18.6.2", "27.2.1", "17-invalid"] {
+        assert!(!legacy_ios_version(version), "{version}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub async fn legacy_usb_wda_status(device: &str) -> Result<Value> {
+    if crate::ios_control::wired_id(device)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Err("请通过 USB 连接 iPhone 或 iPad。".into());
+    }
+    let device = device.to_owned();
+    let read = tokio::task::spawn_blocking(move || -> std::result::Result<String, String> {
+        if !crate::ios_control::trusted(&device).map_err(|error| error.to_string())? {
+            return Err("请在手机上信任这台 Mac。".into());
+        }
+        crate::usb_pair::product_version(&device).map_err(|error| error.to_string())
+    });
+    let version = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        .await
+        .map_err(|_| "读取 USB 设备版本超时。")???;
+    Ok(json!({"os": version, "transport": "usb", "legacyWda": legacy_ios_version(&version)}))
+}
+
+fn signing_team() -> String {
+    std::env::var("XWX_TEAM_ID").unwrap_or_else(|_| "H4Y7S9CQT7".into())
 }
 
 pub async fn repair_ios(device: &str) -> Result<()> {
@@ -281,7 +376,7 @@ pub async fn repair_ios(device: &str) -> Result<()> {
     let wda = installed_runner(device)?.unwrap_or_else(|| {
         std::env::var("XWX_WDA_BUNDLE").unwrap_or_else(|_| DECK_WDA_BUNDLE.into())
     });
-    let caps = ios_caps(device, "com.apple.Preferences", &wda, signing_team())?;
+    let caps = ios_caps(device, "com.apple.Preferences", &wda, Some(signing_team()))?;
     let session = server.open(caps).await?;
     let status = server
         .session(&session, Method::GET, "/window/rect", None)
@@ -363,7 +458,11 @@ struct Phone<'a> {
     session: Option<String>,
     agent: String,
     #[cfg(target_os = "macos")]
+    legacy_usb_wda: bool,
+    #[cfg(target_os = "macos")]
     usb: Option<crate::ios_tools::Session>,
+    #[cfg(target_os = "macos")]
+    home_watch: Option<tokio::task::JoinHandle<()>>,
     #[cfg(windows)]
     core: Option<crate::ios_core_mcp::Phone>,
     driver: Option<OwnedDriver>,
@@ -373,7 +472,7 @@ impl Phone<'_> {
     /// Deck's worker drives XwX Phone directly over the selected USB cable, without Appium.
     #[cfg(target_os = "macos")]
     fn managed_usb(&self) -> bool {
-        self.platform == "ios" && crate::ios_control::managed()
+        self.platform == "ios" && crate::ios_control::managed() && !self.legacy_usb_wda
     }
     fn tools(&self) -> Value {
         #[cfg(windows)]
@@ -386,6 +485,21 @@ impl Phone<'_> {
         }
         tools()
     }
+    fn physical_ios_caps(&self, app: &str) -> Result<Value> {
+        #[cfg(target_os = "macos")]
+        if self.legacy_usb_wda {
+            let wda = std::env::var("XWX_WDA_BUNDLE").unwrap_or_else(|_| DECK_WDA_BUNDLE.into());
+            return ios_caps(self.device, app, &wda, Some(signing_team()));
+        }
+        let wda = installed_runner(self.device)?
+            .ok_or("请在 Deck 的「真机调试」中选择这台手机，然后点击「安装」以安装 XwX Phone。")?;
+        let team = if cfg!(target_os = "macos") && wda == DECK_WDA_BUNDLE {
+            Some(signing_team())
+        } else {
+            std::env::var("XWX_TEAM_ID").ok()
+        };
+        ios_caps(self.device, app, &wda, team)
+    }
     async fn release(&mut self) -> Result<()> {
         #[cfg(windows)]
         if let Some(core) = &mut self.core {
@@ -395,9 +509,24 @@ impl Phone<'_> {
         }
         #[cfg(target_os = "macos")]
         if let Some(usb) = self.usb.take() {
-            let closed = usb.close().await;
+            if let Some(watch) = self.home_watch.take() {
+                watch.abort();
+                let _ = watch.await;
+            }
+            let stopped_on_phone =
+                crate::ios_control::phone_home(self.device, json!({"agent": null})).await
+                    == Some(true);
+            let closed = if stopped_on_phone {
+                Ok(())
+            } else {
+                usb.close().await
+            };
             drop(usb);
-            let stopped = crate::ios_control::stop_if_idle(self.device).await;
+            let stopped = if stopped_on_phone {
+                Ok(())
+            } else {
+                crate::ios_control::stop_if_idle(self.device).await
+            };
             self.lease = None;
             closed.and(stopped).map_err(|e| e.to_string())?;
             return Ok(());
@@ -431,7 +560,7 @@ impl Phone<'_> {
                 self.lease = Some(lease);
                 return Ok(text("已连接 iPhone。".into()));
             }
-            return core.call(name, args).await;
+            return core.call(self.device, name, args).await;
         }
         #[cfg(target_os = "macos")]
         if self.managed_usb() {
@@ -461,6 +590,28 @@ impl Phone<'_> {
                         &json!({"wait_ms": if app.is_some() { 1200 } else { 0 }}),
                     )
                     .await;
+                let marker = lease.stop_marker();
+                let device = self.device.to_owned();
+                let agent = self.agent.clone();
+                self.home_watch = Some(tokio::spawn(async move {
+                    let agent = if agent.to_ascii_lowercase().contains("codex") {
+                        "Codex".into()
+                    } else {
+                        agent
+                    };
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                    loop {
+                        interval.tick().await;
+                        if crate::ios_control::phone_home(&device, json!({"agent": agent})).await
+                            == Some(true)
+                        {
+                            if let Err(error) = std::fs::write(&marker, []) {
+                                eprintln!("记录 iPhone 的停止请求失败：{error}");
+                            }
+                            return;
+                        }
+                    }
+                }));
                 self.usb = Some(usb);
                 self.lease = Some(lease);
                 return screen.map_err(|e| e.to_string().into());
@@ -517,17 +668,24 @@ impl Phone<'_> {
             if self.session.is_some() {
                 return Err("当前任务还没结束，请先调用 finish。".into());
             }
+            #[cfg(target_os = "macos")]
+            if self.legacy_usb_wda
+                && crate::ios_control::wired_id(self.device)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_none()
+            {
+                return Err("iOS 16 至 17.3 的 WebDriverAgent 调试需要 USB 连接。".into());
+            }
             ensure_driver(&mut self.server, &mut self.driver).await?;
-            let caps = if self.platform == "ios" {
-                let wda = installed_runner(self.device)?.ok_or(
-                    "请在 Deck 的「真机调试」中选择这台手机，然后点击「安装」以安装 XwX Phone。",
-                )?;
-                let team = if cfg!(target_os = "macos") && wda == DECK_WDA_BUNDLE {
-                    signing_team()
-                } else {
-                    std::env::var("XWX_TEAM_ID").ok()
-                };
-                ios_caps(self.device, app, &wda, team)?
+            let caps = if self.platform == "ios-simulator" {
+                let mut caps = xcuitest_caps(self.device, app)?;
+                // A fresh simulator may need to build WebDriverAgent before it can start.
+                caps["appium:wdaLaunchTimeout"] = json!(120_000);
+                caps["appium:wdaStartupRetries"] = json!(1);
+                caps
+            } else if self.platform == "ios" {
+                self.physical_ios_caps(app)?
             } else {
                 json!({"platformName":"Android","appium:automationName":"UiAutomator2","appium:udid":self.device,"appium:appPackage":app,"appium:appActivity":string(args,"activity")?,"appium:noReset":true,"appium:newCommandTimeout":300})
             };
@@ -547,7 +705,7 @@ impl Phone<'_> {
                 raw
             });
             // A no-reset session can attach to an app that is still in the background.
-            if self.platform == "ios" {
+            if matches!(self.platform, "ios" | "ios-simulator") {
                 let id = self.session.as_deref().expect("new driver session");
                 let activation = self
                     .server
@@ -606,17 +764,23 @@ impl Phone<'_> {
 }
 
 pub async fn serve(platform: &str, device: &str) -> Result<()> {
-    if !matches!(platform, "ios" | "android") || device.is_empty() || device.starts_with('-') {
+    let simulator = cfg!(target_os = "macos") && platform == "ios-simulator";
+    if (!matches!(platform, "ios" | "android") && !simulator)
+        || device.is_empty()
+        || device.starts_with('-')
+    {
         return Err("设备参数无效".into());
+    }
+    if simulator {
+        crate::identifier(device)?;
     }
     #[cfg(windows)]
     let core = if platform == "ios" && std::env::var_os("XWX_DEVICE_SERVER").is_none() {
-        // Keep an existing Appium setup usable for older iOS versions.
+        // Keep an existing Appium setup usable for iOS versions without CoreDevice.
         let row = crate::ios_core::setup(device).await.ok();
         row.as_ref()
             .and_then(|v| v["os"].as_str())
-            .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
-            .filter(|version| *version >= 27)
+            .filter(|version| crate::ios_core::any_supported(version))
             .map(|_| crate::ios_core_mcp::Phone::default())
     } else {
         None
@@ -628,7 +792,15 @@ pub async fn serve(platform: &str, device: &str) -> Result<()> {
         session: None,
         agent: "MCP".into(),
         #[cfg(target_os = "macos")]
+        legacy_usb_wda: platform == "ios"
+            && crate::ios_control::managed()
+            && legacy_usb_wda_status(device)
+                .await
+                .is_ok_and(|status| status["legacyWda"] == true),
+        #[cfg(target_os = "macos")]
         usb: None,
+        #[cfg(target_os = "macos")]
+        home_watch: None,
         #[cfg(windows)]
         core,
         driver: None,
@@ -710,4 +882,19 @@ async fn protocol(phone: &mut Phone<'_>) -> Result<()> {
         stdout.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::helper_step;
+
+    #[test]
+    fn helper_versions_map_to_install_required_optional_and_ready() {
+        assert_eq!(helper_step(None), "install_helper");
+        assert_eq!(helper_step(Some("")), "update_helper_required");
+        assert_eq!(helper_step(Some("0")), "update_helper_required");
+        assert_eq!(helper_step(Some("5")), "update_helper");
+        assert_eq!(helper_step(Some("6")), "ready");
+        assert_eq!(helper_step(Some("7")), "ready");
+    }
 }

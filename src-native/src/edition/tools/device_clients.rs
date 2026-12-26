@@ -47,7 +47,10 @@ fn same_program(left: &str, right: &str) -> bool {
 
 impl Launch {
     fn for_device(platform: &str, device: &str) -> Result<Self, String> {
-        if !matches!(platform, "ios" | "android") || device.is_empty() || device.starts_with('-') {
+        if !matches!(platform, "ios" | "android" | "harmony")
+            || device.is_empty()
+            || device.starts_with('-')
+        {
             return Err("设备参数无效".into());
         }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -68,7 +71,23 @@ impl Launch {
         };
         let mut argv = match &entry["command"] {
             Value::String(c) => vec![c.clone()],
-            other => list(other),
+            Value::Object(obj) => {
+                let mut parts = obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(|p| vec![p.to_owned()])
+                    .unwrap_or_default();
+                if let Some(a) = obj.get("args") {
+                    parts.extend(list(a));
+                }
+                parts
+            }
+            Value::Array(_) => list(&entry["command"]),
+            _ => entry
+                .get("cmd")
+                .and_then(Value::as_str)
+                .map(|c| vec![c.to_owned()])
+                .unwrap_or_default(),
         };
         argv.extend(list(&entry["args"]));
         if argv.first().is_some_and(|p| same_program(p, &self.program))
@@ -111,16 +130,30 @@ const VARS: [&str; 8] = [
     "SHELL",
 ];
 
+fn load_manual_locations(
+    root: &Path,
+    isolated_root: Option<&Path>,
+) -> std::collections::BTreeMap<String, PathBuf> {
+    read_text(&root.join("settings.json"))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .map(|obj| crate::core::client_installations::manual_locations(&obj, isolated_root))
+        .unwrap_or_default()
+}
+
 impl Machine {
     fn current(root: &Path) -> Machine {
         let (windows, mac) = (cfg!(windows), cfg!(target_os = "macos"));
         if std::env::args().any(|arg| arg == "--pilot-root") {
             let home = root.join("client-home");
+            let manual = load_manual_locations(root, Some(root));
             return Machine {
                 windows,
                 mac,
                 apps: vec![home.join("Applications")],
-                discovery: Discovery::for_home(&home),
+                discovery: Discovery::for_home(&home).with_manual_locations(manual),
                 home,
                 vars: vec![],
                 path: vec![],
@@ -144,6 +177,7 @@ impl Machine {
         } else {
             vec![]
         };
+        let manual = load_manual_locations(root, None);
         let mut machine = Machine {
             windows,
             mac,
@@ -151,7 +185,7 @@ impl Machine {
             vars,
             path: vec![],
             apps,
-            discovery: Discovery::system(),
+            discovery: Discovery::system().with_manual_locations(manual),
             isolated: false,
         };
         static PATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
@@ -346,6 +380,8 @@ enum Shape {
     Stdio,
     ClaudeCode,
     Copilot,
+    OpenCode,
+    Zed,
 }
 impl Shape {
     fn entry(self, l: &Launch) -> Value {
@@ -358,6 +394,14 @@ impl Shape {
             Shape::Copilot => {
                 json!({"type": "local", "command": l.program, "args": l.args, "env": {}, "tools": ["*"]})
             }
+            Shape::OpenCode => {
+                let mut command = vec![l.program.clone()];
+                command.extend(l.args.iter().cloned());
+                json!({"type": "local", "command": command, "enabled": true})
+            }
+            Shape::Zed => {
+                json!({"source": "custom", "command": {"path": l.program, "args": l.args, "env": {}}})
+            }
         }
     }
 }
@@ -368,11 +412,85 @@ enum Format {
     Json(&'static [&'static str], Shape),
     /// Codex 的 `config.toml`，条目在 `[mcp_servers.xwx-phone]`。
     Toml,
+    /// Goose 的 `config.yaml`，条目在 `extensions.xwx-phone`。
+    YamlGoose,
+    /// Hermes 等标准 YAML 配置，条目在 `mcp_servers.xwx-phone`。
+    YamlMcpServers,
 }
 
 fn parse_toml(text: &str) -> Result<toml_edit::DocumentMut, String> {
     text.parse()
         .map_err(|e: toml_edit::TomlError| format!("TOML 格式错误：{}", e.message()))
+}
+
+fn parse_yaml(text: &str) -> Result<serde_yaml_ng::Value, String> {
+    if text.trim().is_empty() {
+        return Ok(serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new()));
+    }
+    serde_yaml_ng::from_str(text).map_err(|e| format!("YAML 格式错误：{e}"))
+}
+
+fn yaml_entry_to_json(val: &serde_yaml_ng::Value) -> Value {
+    serde_json::to_value(val).unwrap_or(Value::Null)
+}
+
+fn put_yaml(text: &str, section: &str, goose: bool, l: &Launch) -> Result<String, String> {
+    use serde_yaml_ng::{Mapping, Value as Yaml};
+    let mut doc = parse_yaml(text)?;
+    if doc.is_null() {
+        doc = Yaml::Mapping(Mapping::new());
+    }
+    let root = doc.as_mapping_mut().ok_or("YAML 根节点不是映射对象")?;
+    let sec_key = Yaml::String(section.to_owned());
+    let sec = root
+        .entry(sec_key)
+        .or_insert_with(|| Yaml::Mapping(Mapping::new()));
+    if sec.is_null() {
+        *sec = Yaml::Mapping(Mapping::new());
+    }
+    let sec_map = sec
+        .as_mapping_mut()
+        .ok_or_else(|| format!("{section} 不是映射对象"))?;
+    let entry_json = if goose {
+        json!({
+            "name": ENTRY,
+            "type": "stdio",
+            "cmd": l.program,
+            "args": l.args,
+            "enabled": true,
+        })
+    } else {
+        json!({
+            "command": l.program,
+            "args": l.args,
+        })
+    };
+    let entry_yaml: Yaml =
+        serde_yaml_ng::to_value(entry_json).map_err(|e| format!("YAML 编码失败：{e}"))?;
+    sec_map.insert(Yaml::String(ENTRY.to_owned()), entry_yaml);
+    serde_yaml_ng::to_string(&doc).map_err(|e| format!("YAML 序列化失败：{e}"))
+}
+
+fn take_yaml(text: &str, section: &str) -> Result<Option<String>, String> {
+    use serde_yaml_ng::Value as Yaml;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut doc = parse_yaml(text)?;
+    let Some(root) = doc.as_mapping_mut() else {
+        return Ok(None);
+    };
+    let sec_key = Yaml::String(section.to_owned());
+    let gone = root
+        .get_mut(&sec_key)
+        .and_then(Yaml::as_mapping_mut)
+        .and_then(|m| m.remove(Yaml::String(ENTRY.to_owned())));
+    match gone {
+        Some(_) => serde_yaml_ng::to_string(&doc)
+            .map(Some)
+            .map_err(|e| format!("YAML 序列化失败：{e}")),
+        None => Ok(None),
+    }
 }
 
 impl Format {
@@ -388,12 +506,28 @@ impl Format {
                     json!({"command": server.get("command").and_then(|c| c.as_str()), "args": args})
                 }))
             }
+            Format::YamlGoose | Format::YamlMcpServers => {
+                let section = match self {
+                    Format::YamlGoose => "extensions",
+                    _ => "mcp_servers",
+                };
+                let doc = parse_yaml(text)?;
+                let found = doc
+                    .as_mapping()
+                    .and_then(|m| m.get(serde_yaml_ng::Value::String(section.to_owned())))
+                    .and_then(serde_yaml_ng::Value::as_mapping)
+                    .and_then(|m| m.get(serde_yaml_ng::Value::String(ENTRY.to_owned())))
+                    .map(yaml_entry_to_json);
+                Ok(found)
+            }
         }
     }
     fn put(self, text: &str, l: &Launch) -> Result<String, String> {
         match self {
             Format::Json(at, shape) => jsonc::set(text, at, ENTRY, &shape.entry(l)),
             Format::Toml => put_toml(text, l),
+            Format::YamlGoose => put_yaml(text, "extensions", true, l),
+            Format::YamlMcpServers => put_yaml(text, "mcp_servers", false, l),
         }
     }
     fn take(self, text: &str) -> Result<Option<String>, String> {
@@ -407,6 +541,8 @@ impl Format {
                     .and_then(|t| t.remove(ENTRY));
                 Ok(gone.map(|_| doc.to_string()))
             }
+            Format::YamlGoose => take_yaml(text, "extensions"),
+            Format::YamlMcpServers => take_yaml(text, "mcp_servers"),
         }
     }
 }
@@ -927,12 +1063,13 @@ impl Effect {
 }
 
 struct Client {
-    id: &'static str,
-    label: &'static str,
-    icon: &'static str,
+    id: String,
+    label: String,
+    icon: String,
     /// 「客户端管理」中对应的客户端。
-    managed_as: &'static str,
+    managed_as: String,
     found: bool,
+    custom: bool,
     /// 可能存放条目的配置文件。第一个是新接入时写入的位置；其他文件已有条目时就地修改，避免出现两份。
     targets: Vec<Target>,
     installer: Option<Installer>,
@@ -945,18 +1082,19 @@ struct Client {
 
 impl Client {
     fn base(
-        id: &'static str,
-        label: &'static str,
-        icon: &'static str,
-        managed_as: &'static str,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        icon: impl Into<String>,
+        managed_as: impl Into<String>,
         effect: Effect,
     ) -> Self {
         Client {
-            id,
-            label,
-            icon,
-            managed_as,
+            id: id.into(),
+            label: label.into(),
+            icon: icon.into(),
+            managed_as: managed_as.into(),
             found: false,
+            custom: false,
             targets: vec![],
             installer: None,
             guide: None,
@@ -965,6 +1103,50 @@ impl Client {
             approval: None,
         }
     }
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+    } else {
+        a == b
+    }
+}
+
+fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![];
+    for p in paths {
+        if !out.iter().any(|existing| same_file_path(existing, &p)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// 按磁盘已有文件或父目录优先排序候选配置路径，保留其余路径做兼容就地修改。
+fn prefer_existing_targets(mut targets: Vec<Target>) -> Vec<Target> {
+    if targets.len() <= 1 {
+        return targets;
+    }
+    if let Some(pos) = targets.iter().position(|t| t.file.is_file()) {
+        if pos > 0 {
+            let preferred = targets.remove(pos);
+            targets.insert(0, preferred);
+        }
+        return targets;
+    }
+    if let Some(pos) = targets
+        .iter()
+        .position(|t| t.file.parent().is_some_and(Path::is_dir))
+    {
+        if pos > 0 {
+            let preferred = targets.remove(pos);
+            targets.insert(0, preferred);
+        }
+    }
+    targets
 }
 
 fn catalog(m: &Machine) -> Vec<Client> {
@@ -1048,7 +1230,10 @@ fn catalog(m: &Machine) -> Vec<Client> {
     } else {
         vec![h.join(".local/bin/claude"), h.join(".claude/local/claude")]
     };
-    claude_code.found = claude_cli.locate(m).is_some() || claude_json.exists();
+    claude_code.found = claude_cli.locate(m).is_some()
+        || m.discovery.installed("claude-code")
+        || claude_json.exists()
+        || claude_dir.join("settings.json").exists();
     claude_code.targets = vec![Target::new(
         claude_json,
         Format::Json(&["mcpServers"], Shape::ClaudeCode),
@@ -1070,10 +1255,31 @@ fn catalog(m: &Machine) -> Vec<Client> {
     claude_desktop.targets = vec![Target::json(desktop.join("claude_desktop_config.json"))];
     claude_desktop.desktop = Some(desktop);
 
+    let mut antigravity = Client::base(
+        "antigravity",
+        "Antigravity",
+        "antigravity",
+        "antigravity-cli",
+        Effect::Restart,
+    );
+    let agy_config = h.join(".gemini/config/mcp_config.json");
+    let agy_legacy = h.join(".gemini/antigravity/mcp_config.json");
+    antigravity.found = m.discovery.installed("antigravity-cli")
+        || m.has_app(&["Antigravity", "Antigravity IDE", "Google Antigravity"])
+        || agy_config.exists()
+        || agy_legacy.exists()
+        || h.join(".gemini/antigravity").is_dir()
+        || h.join(".gemini/config/config.json").exists();
+    antigravity.targets =
+        prefer_existing_targets(vec![Target::json(agy_config), Target::json(agy_legacy)]);
+    antigravity.guide = Some(agents.clone());
+
     let mut cursor = Client::base("cursor", "Cursor", "cursor", "cursor", Effect::Restart);
     let cursor_file = h.join(".cursor/mcp.json");
-    cursor.found =
-        m.discovery.installed("cursor") || m.has_app(&["Cursor"]) || cursor_file.exists();
+    cursor.found = m.discovery.installed("cursor")
+        || m.has_app(&["Cursor"])
+        || cursor_file.exists()
+        || h.join(".cursor").is_dir();
     cursor.targets = vec![Target::json(cursor_file)];
     cursor.guide = Some(agents.clone());
 
@@ -1092,7 +1298,9 @@ fn catalog(m: &Machine) -> Vec<Client> {
         Effect::NewSession,
     );
     let copilot_cli = Installer::new("copilot", false, true);
-    copilot.found = copilot_cli.locate(m).is_some();
+    copilot.found = copilot_cli.locate(m).is_some()
+        || m.discovery.installed("copilot-cli")
+        || copilot_home.join("mcp-config.json").exists();
     copilot.targets = vscode_targets();
     copilot.installer = Some(copilot_cli);
     copilot.guide = Some(
@@ -1126,7 +1334,7 @@ fn catalog(m: &Machine) -> Vec<Client> {
         windsurf_dir.join("skills")
     });
 
-    // ~/.gemini 也属于 Antigravity，只有命令能说明装了 Gemini CLI。
+    // ~/.gemini 也属于 Antigravity，只按真实命令或安装检测识别 Gemini CLI，避免误报。
     let mut gemini = Client::base(
         "gemini-cli",
         "Gemini CLI",
@@ -1135,22 +1343,349 @@ fn catalog(m: &Machine) -> Vec<Client> {
         Effect::NewSession,
     );
     let gemini_cli = Installer::new("gemini", true, false);
-    gemini.found = gemini_cli.locate(m).is_some();
+    gemini.found = gemini_cli.locate(m).is_some() || m.discovery.installed("gemini-cli");
     gemini.targets = vec![Target::json(gemini_home.join("settings.json"))];
     gemini.installer = Some(gemini_cli);
-    gemini.guide = Some(agents);
+    gemini.guide = Some(agents.clone());
     gemini.approval = Some(Approval::Gemini(gemini_home.join("settings.json")));
+
+    let mut kiro = Client::base("kiro", "Kiro", "kiro", "kiro", Effect::Restart);
+    let kiro_dir = h.join(".kiro");
+    let kiro_file = kiro_dir.join("settings/mcp.json");
+    kiro.found = m.has_app(&["Kiro"])
+        || m.program("kiro", &[]).is_some()
+        || m.program("kiro-cli", &[]).is_some()
+        || kiro_file.exists()
+        || kiro_dir.is_dir()
+        || m.app_config().join("Kiro").is_dir();
+    kiro.targets = vec![Target::json(kiro_file)];
+    kiro.guide = Some(kiro_dir.join("skills"));
+
+    let mut opencode = Client::base(
+        "opencode",
+        "OpenCode",
+        "opencode",
+        "opencode",
+        Effect::NewSession,
+    );
+    let opencode_paths = dedup_paths(vec![
+        m.xdg().join("opencode/opencode.json"),
+        h.join(".config/opencode/opencode.json"),
+    ]);
+    opencode.found = m.discovery.installed("opencode")
+        || m.discovery.installed("openchamber")
+        || m.has_app(&["OpenCode", "OpenChamber"])
+        || opencode_paths
+            .iter()
+            .any(|p| p.exists() || p.parent().is_some_and(Path::is_dir));
+    opencode.targets = prefer_existing_targets(
+        opencode_paths
+            .into_iter()
+            .map(|p| Target::new(p, Format::Json(&["mcp"], Shape::OpenCode)))
+            .collect(),
+    );
+    opencode.guide = Some(agents.clone());
+
+    let mut cline = Client::base("cline", "Cline", "cline", "cline", Effect::Restart);
+    let cline_legacy = m
+        .app_config()
+        .join("Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json");
+    let cline_modern = m
+        .app_config()
+        .join("Code/User/globalStorage/cline.cline/settings/cline_mcp_settings.json");
+    cline.found = m.discovery.installed("cline")
+        || cline_legacy.exists()
+        || cline_modern.exists()
+        || cline_legacy
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(Path::is_dir)
+        || cline_modern
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(Path::is_dir);
+    cline.targets =
+        prefer_existing_targets(vec![Target::json(cline_legacy), Target::json(cline_modern)]);
+    cline.guide = Some(agents.clone());
+
+    let mut cline_cli = Client::base(
+        "cline-cli",
+        "Cline CLI",
+        "cline",
+        "cline",
+        Effect::NewSession,
+    );
+    let cline_cli_file = h.join(".cline/data/settings/cline_mcp_settings.json");
+    cline_cli.found = m.program("cline", &[]).is_some()
+        || cline_cli_file.exists()
+        || h.join(".cline/data").is_dir();
+    cline_cli.targets = vec![Target::json(cline_cli_file)];
+    cline_cli.guide = Some(agents.clone());
+
+    let mut trae = Client::base("trae", "TRAE", "trae", "trae", Effect::Restart);
+    let trae_global = m.app_config().join("Trae/User/mcp.json");
+    let trae_cn = m.app_config().join("Trae CN/User/mcp.json");
+    trae.found = m.discovery.installed("trae")
+        || m.has_app(&["Trae", "TRAE", "Trae CN"])
+        || trae_global.exists()
+        || trae_cn.exists()
+        || trae_global.parent().is_some_and(Path::is_dir)
+        || trae_cn.parent().is_some_and(Path::is_dir);
+    trae.targets = prefer_existing_targets(vec![Target::json(trae_global), Target::json(trae_cn)]);
+    trae.guide = Some(h.join(".trae/skills"));
+
+    let mut zed = Client::base("zed", "Zed", "zed", "zed", Effect::NextMessage);
+    let zed_file = if m.windows {
+        m.roaming().join("Zed/settings.json")
+    } else {
+        m.xdg().join("zed/settings.json")
+    };
+    zed.found = m.discovery.installed("zed")
+        || m.has_app(&["Zed"])
+        || zed_file.exists()
+        || zed_file.parent().is_some_and(Path::is_dir);
+    zed.targets = vec![Target::new(
+        zed_file,
+        Format::Json(&["context_servers"], Shape::Zed),
+    )];
+
+    let mut goose = Client::base("goose", "Goose", "goose", "goose", Effect::NewSession);
+    let goose_file = if m.windows {
+        m.roaming().join("Block/goose/config/config.yaml")
+    } else {
+        m.xdg().join("goose/config.yaml")
+    };
+    goose.found = m.discovery.installed("goose")
+        || m.has_app(&["Goose"])
+        || goose_file.exists()
+        || goose_file.parent().is_some_and(Path::is_dir);
+    goose.targets = vec![Target::new(goose_file, Format::YamlGoose)];
+
+    let mut qwen = Client::base(
+        "qwen-code",
+        "Qwen Code",
+        "qwen",
+        "qwen-code",
+        Effect::NewSession,
+    );
+    let qwen_file = h.join(".qwen/settings.json");
+    qwen.found =
+        m.discovery.installed("qwen-code") || qwen_file.exists() || h.join(".qwen").is_dir();
+    qwen.targets = vec![Target::json(qwen_file)];
+    qwen.guide = Some(agents.clone());
+
+    let mut kimi = Client::base(
+        "kimi-code",
+        "Kimi Code",
+        "kimi",
+        "kimi-code",
+        Effect::NewSession,
+    );
+    let kimi_primary = h.join(".kimi/mcp.json");
+    let kimi_modern = h.join(".kimi-code/mcp.json");
+    kimi.found = m.discovery.installed("kimi-code")
+        || kimi_primary.exists()
+        || kimi_modern.exists()
+        || h.join(".kimi").is_dir()
+        || h.join(".kimi-code").is_dir();
+    kimi.targets =
+        prefer_existing_targets(vec![Target::json(kimi_primary), Target::json(kimi_modern)]);
+    kimi.guide = Some(agents.clone());
+
+    let mut droid = Client::base(
+        "droid",
+        "Factory Droid",
+        "factory",
+        "droid",
+        Effect::NewSession,
+    );
+    let droid_file = h.join(".factory/mcp.json");
+    droid.found =
+        m.discovery.installed("droid") || droid_file.exists() || h.join(".factory").is_dir();
+    droid.targets = vec![Target::new(
+        droid_file,
+        Format::Json(&["mcpServers"], Shape::Stdio),
+    )];
+    droid.guide = Some(agents.clone());
+
+    let mut codebuddy = Client::base(
+        "codebuddy-code",
+        "CodeBuddy Code",
+        "codebuddy",
+        "codebuddy-code",
+        Effect::NewSession,
+    );
+    let cb_dir_file = h.join(".codebuddy/mcp.json");
+    let cb_root_file = h.join(".codebuddy.json");
+    codebuddy.found = m.discovery.installed("codebuddy-code")
+        || cb_dir_file.exists()
+        || cb_root_file.exists()
+        || h.join(".codebuddy").is_dir();
+    codebuddy.targets =
+        prefer_existing_targets(vec![Target::json(cb_dir_file), Target::json(cb_root_file)]);
+    codebuddy.guide = Some(agents.clone());
+
+    let mut hermes = Client::base(
+        "hermes-agent",
+        "Hermes Agent",
+        "hermes",
+        "hermes-agent",
+        Effect::NewSession,
+    );
+    let hermes_file = h.join(".hermes/config.yaml");
+    hermes.found =
+        m.discovery.installed("hermes-agent") || hermes_file.exists() || h.join(".hermes").is_dir();
+    hermes.targets = vec![Target::new(hermes_file, Format::YamlMcpServers)];
+    hermes.guide = Some(agents);
 
     vec![
         codex,
         claude_code,
         claude_desktop,
+        antigravity,
         cursor,
         vscode,
         copilot,
         windsurf,
         gemini,
+        kiro,
+        opencode,
+        cline,
+        cline_cli,
+        trae,
+        zed,
+        goose,
+        qwen,
+        kimi,
+        droid,
+        codebuddy,
+        hermes,
     ]
+}
+
+// ---------- 自定义配置文件 ----------
+
+const CUSTOM_TARGETS_FILE: &str = "device-tool/custom-mcp-targets.json";
+const MAX_CUSTOM_TARGETS: usize = 24;
+
+fn custom_id(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let normalized = if cfg!(windows) {
+        path.to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    } else {
+        path.to_string_lossy().into_owned()
+    };
+    let digest = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+    format!("custom-{}", &digest[..16])
+}
+
+fn custom_label(path: &Path) -> String {
+    let file = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let parent = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty());
+    match parent {
+        Some(dir) => format!("{dir}/{file}"),
+        None => file,
+    }
+}
+
+fn detect_custom_format(path: &Path) -> Format {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "toml" {
+        return Format::Toml;
+    }
+    if ext == "yaml" || ext == "yml" {
+        if let Ok(Some(text)) = read_text(path) {
+            if let Ok(doc) = parse_yaml(&text) {
+                let has_ext = doc
+                    .as_mapping()
+                    .and_then(|m| m.get(serde_yaml_ng::Value::String("extensions".into())))
+                    .is_some();
+                let has_mcp = doc
+                    .as_mapping()
+                    .and_then(|m| m.get(serde_yaml_ng::Value::String("mcp_servers".into())))
+                    .is_some();
+                if has_ext && !has_mcp {
+                    return Format::YamlGoose;
+                }
+            }
+        }
+        return Format::YamlMcpServers;
+    }
+    if let Ok(Some(text)) = read_text(path) {
+        if let Ok(doc) = jsonc::read(&text) {
+            if let Some(obj) = doc.as_object() {
+                if obj.contains_key("context_servers") && !obj.contains_key("mcpServers") {
+                    return Format::Json(&["context_servers"], Shape::Zed);
+                }
+                if obj.contains_key("servers") && !obj.contains_key("mcpServers") {
+                    return Format::Json(&["servers"], Shape::Stdio);
+                }
+                if obj.contains_key("mcp") && !obj.contains_key("mcpServers") {
+                    return Format::Json(&["mcp"], Shape::OpenCode);
+                }
+            }
+        }
+    }
+    Format::Json(&["mcpServers"], Shape::Plain)
+}
+
+fn load_custom_paths(root: &Path) -> Vec<PathBuf> {
+    read_text(&root.join(CUSTOM_TARGETS_FILE))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.file_name().is_some())
+        .collect()
+}
+
+fn save_custom_paths(root: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    let list: Vec<String> = dedup_paths(paths.to_vec())
+        .into_iter()
+        .take(MAX_CUSTOM_TARGETS)
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let payload = serde_json::to_vec_pretty(&list).map_err(|e| e.to_string())?;
+    replace_file(&root.join(CUSTOM_TARGETS_FILE), &payload)
+}
+
+fn custom_client_for(path: PathBuf) -> Client {
+    let id = custom_id(&path);
+    let label = custom_label(&path);
+    let format = detect_custom_format(&path);
+    let mut client = Client::base(id, label, "custom", "", Effect::Restart);
+    client.found = true;
+    client.custom = true;
+    client.targets = vec![Target::new(path, format)];
+    client
+}
+
+fn all_clients(root: &Path, m: &Machine) -> Vec<Client> {
+    let mut all = catalog(m);
+    for path in load_custom_paths(root) {
+        let already_builtin = all
+            .iter()
+            .any(|c| c.targets.iter().any(|t| same_file_path(&t.file, &path)));
+        if !already_builtin {
+            all.push(custom_client_for(path));
+        }
+    }
+    all
 }
 
 // ---------- 状态、接入与移除 ----------
@@ -1203,6 +1738,9 @@ impl Client {
         };
         let mut row = json!({"id": self.id, "label": self.label, "icon": self.icon, "client": self.managed_as, "found": self.found,
             "hint": hint, "settings": settings, "state": state, "note": note});
+        if self.custom {
+            row["custom"] = json!(true);
+        }
         if extension {
             row["extension"] = json!(true);
         }
@@ -1227,11 +1765,11 @@ impl Client {
                 });
             if batch_shim {
                 // Windows 下 npm 的 .cmd 包装遇到含空格的 XwX Deck.exe 或括号路径容易拆参出错，直接按语法树写目标配置。
-                edit_file(root, self.id, &target.file, |text| {
+                edit_file(root, &self.id, &target.file, |text| {
                     target.format.put(text, l).map(Some)
                 })?;
             } else {
-                backup_existing(root, self.id, &target.file)?;
+                backup_existing(root, &self.id, &target.file)?;
                 // 多数客户端的 add 不接受已有的名字，先移除旧条目。
                 if entry.is_some() {
                     installer.call(m, &exe, &installer.remove())?;
@@ -1246,7 +1784,7 @@ impl Client {
                 }
             }
         } else {
-            edit_file(root, self.id, &target.file, |text| {
+            edit_file(root, &self.id, &target.file, |text| {
                 target.format.put(text, l).map(Some)
             })?;
         }
@@ -1260,7 +1798,7 @@ impl Client {
 
     fn approve(&self, root: &Path, on: bool) -> Result<(), String> {
         match &self.approval {
-            Some(approval) => edit_file(root, self.id, approval.file(), |text| {
+            Some(approval) => edit_file(root, &self.id, approval.file(), |text| {
                 approval.rewrite(text, on)
             }),
             None => Ok(()),
@@ -1280,9 +1818,11 @@ impl Client {
                         ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
                     });
                 if batch_shim {
-                    edit_file(root, self.id, &target.file, |text| target.format.take(text))?;
+                    edit_file(root, &self.id, &target.file, |text| {
+                        target.format.take(text)
+                    })?;
                 } else {
-                    backup_existing(root, self.id, &target.file)?;
+                    backup_existing(root, &self.id, &target.file)?;
                     installer.call(m, &exe, &installer.remove())?;
                     if target.load()?.is_some() {
                         return Err(format!(
@@ -1293,7 +1833,9 @@ impl Client {
                     }
                 }
             } else {
-                edit_file(root, self.id, &target.file, |text| target.format.take(text))?;
+                edit_file(root, &self.id, &target.file, |text| {
+                    target.format.take(text)
+                })?;
             }
         }
         if !found
@@ -1323,6 +1865,19 @@ impl Client {
 }
 
 /// 列出每个客户端的状态，顺带把旧版 Deck 写入的说明更新到当前版本（只改 Deck 自己的文件，不新建）。
+fn rows_with_root(root: &Path, m: &Machine, l: &Launch) -> Value {
+    let all = all_clients(root, m);
+    let mut dirs: Vec<_> = all.iter().filter_map(|c| c.guide.as_ref()).collect();
+    dirs.dedup();
+    for dir in dirs {
+        if guide_state(dir) == Guide::Outdated {
+            let _ = replace_file(&guide_file(dir), GUIDE.as_bytes());
+        }
+    }
+    Value::Array(all.iter().map(|c| c.row(l)).collect())
+}
+
+#[cfg(test)]
 fn rows(m: &Machine, l: &Launch) -> Value {
     let all = catalog(m);
     let mut dirs: Vec<_> = all.iter().filter_map(|c| c.guide.as_ref()).collect();
@@ -1335,9 +1890,20 @@ fn rows(m: &Machine, l: &Launch) -> Value {
     Value::Array(all.iter().map(|c| c.row(l)).collect())
 }
 
+/// 返回当前设备对应的 MCP 启动参数，供「手动配置 → 复制标准配置」使用。
+pub(super) fn launch_info(platform: &str, device: &str) -> Result<Value, String> {
+    let l = Launch::for_device(platform, device)?;
+    Ok(json!({
+        "entry": ENTRY,
+        "command": l.program,
+        "args": l.args,
+    }))
+}
+
 /// 每个客户端的接入状态。只读文件，不运行客户端命令，以免启动它们配置的所有 MCP 服务器。
 pub(super) fn status(root: &Path, platform: &str, device: &str) -> Result<Value, String> {
-    Ok(rows(
+    Ok(rows_with_root(
+        root,
         &Machine::current(root),
         &Launch::for_device(platform, device)?,
     ))
@@ -1361,15 +1927,94 @@ pub(super) fn apply(
     )
 }
 
+/// 接入或移除用户手动指定的任意 MCP 配置文件（支持 JSON / JSONC / TOML / YAML）。
+pub(super) fn apply_custom(
+    root: &Path,
+    raw_path: &str,
+    platform: &str,
+    device: &str,
+    linked: bool,
+) -> Result<Value, String> {
+    apply_custom_on(
+        root,
+        &Machine::current(root),
+        &Launch::for_device(platform, device)?,
+        raw_path,
+        linked,
+    )
+}
+
+fn apply_custom_on(
+    root: &Path,
+    m: &Machine,
+    l: &Launch,
+    raw_path: &str,
+    linked: bool,
+) -> Result<Value, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("请填写配置文件路径".into());
+    }
+    let path = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        m.home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err("请提供有效的配置文件绝对路径".into());
+    }
+    if path.is_dir() {
+        return Err("请选择具体的配置文件，而不是目录".into());
+    }
+    let all = all_clients(root, m);
+    if let Some(builtin) = all
+        .iter()
+        .find(|c| !c.custom && c.targets.iter().any(|t| same_file_path(&t.file, &path)))
+    {
+        let mut result = apply_on(root, m, l, &builtin.id, linked)?;
+        result["id"] = json!(builtin.id);
+        result["label"] = json!(builtin.label);
+        return Ok(result);
+    }
+    let client = custom_client_for(path.clone());
+    let mut result = if linked {
+        client.link(root, m, l)?
+    } else {
+        client.unlink(root, m, &all)?
+    };
+    let mut paths = load_custom_paths(root);
+    let target_id = custom_id(&path);
+    if linked {
+        if !paths.iter().any(|p| custom_id(p) == target_id) {
+            paths.push(path);
+        }
+    } else {
+        paths.retain(|p| custom_id(p) != target_id);
+    }
+    save_custom_paths(root, &paths)?;
+    result["id"] = json!(target_id);
+    result["label"] = json!(client.label);
+    result["clients"] = rows_with_root(root, m, l);
+    Ok(result)
+}
+
 fn apply_on(root: &Path, m: &Machine, l: &Launch, id: &str, linked: bool) -> Result<Value, String> {
-    let all = catalog(m);
+    let all = all_clients(root, m);
     let client = all.iter().find(|c| c.id == id).ok_or("不支持此客户端")?;
     let mut result = if linked {
         client.link(root, m, l)?
     } else {
         client.unlink(root, m, &all)?
     };
-    result["clients"] = rows(m, l);
+    if !linked && client.custom {
+        let mut paths = load_custom_paths(root);
+        paths.retain(|p| custom_id(p) != client.id);
+        let _ = save_custom_paths(root, &paths);
+    }
+    result["clients"] = rows_with_root(root, m, l);
     Ok(result)
 }
 
@@ -1628,5 +2273,189 @@ mod tests {
         assert!(read_text(&home.join("claude/.claude.json"))
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn launch_accepts_harmony_platform() {
+        let launch = Launch::for_device("harmony", "harmony:MJE0223A28001647").unwrap();
+        assert_eq!(
+            launch.args,
+            vec!["--device-mcp", "harmony", "harmony:MJE0223A28001647"]
+        );
+        let info = launch_info("harmony", "harmony:MJE0223A28001647").unwrap();
+        assert_eq!(info["entry"], ENTRY);
+        assert_eq!(
+            info["args"],
+            json!(["--device-mcp", "harmony", "harmony:MJE0223A28001647"])
+        );
+    }
+
+    #[test]
+    fn extended_clients_detect_and_edit_native_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, root) = (dir.path().join("home"), dir.path().join("data"));
+        let m = machine(&home, vec![]);
+
+        // Antigravity: .gemini/config/mcp_config.json 优先，且不会误报 gemini-cli。
+        let agy_cfg = home.join(".gemini/config/mcp_config.json");
+        write(&agy_cfg, "{\"mcpServers\":{}}\n");
+        let list = rows(&m, &phone("U1"));
+        assert_eq!(row(&list, "antigravity")["found"], true);
+        assert_eq!(row(&list, "gemini-cli")["found"], false);
+        apply_on(&root, &m, &phone("U1"), "antigravity", true).unwrap();
+        assert_eq!(
+            row(&rows(&m, &phone("U1")), "antigravity")["state"],
+            "linked"
+        );
+        assert!(text(&agy_cfg).contains("\"xwx-phone\""));
+
+        // OpenCode: mcp.xwx-phone 使用 type=local 与 command 数组。
+        let oc_cfg = m.xdg().join("opencode/opencode.json");
+        write(
+            &oc_cfg,
+            "{\"$schema\":\"https://opencode.ai/config.json\"}\n",
+        );
+        assert_eq!(row(&rows(&m, &phone("U1")), "opencode")["found"], true);
+        apply_on(&root, &m, &phone("U1"), "opencode", true).unwrap();
+        let oc_json = jsonc::read(&text(&oc_cfg)).unwrap();
+        assert_eq!(oc_json["mcp"][ENTRY]["type"], "local");
+        assert_eq!(oc_json["mcp"][ENTRY]["enabled"], true);
+        assert_eq!(oc_json["mcp"][ENTRY]["command"][0], "/deck/XwX Deck");
+        assert_eq!(row(&rows(&m, &phone("U1")), "opencode")["state"], "linked");
+        assert_eq!(
+            row(&rows(&m, &phone("U2")), "opencode")["note"],
+            "已接入其他设备"
+        );
+        apply_on(&root, &m, &phone("U1"), "opencode", false).unwrap();
+        assert_eq!(row(&rows(&m, &phone("U1")), "opencode")["state"], "none");
+
+        // Zed: context_servers.xwx-phone 使用嵌套 command.path + command.args。
+        let zed_cfg = if m.windows {
+            m.roaming().join("Zed/settings.json")
+        } else {
+            m.xdg().join("zed/settings.json")
+        };
+        write(
+            &zed_cfg,
+            "{\n  // Zed 注释\n  \"theme\": \"One Light\"\n}\n",
+        );
+        apply_on(&root, &m, &phone("U1"), "zed", true).unwrap();
+        let zed_text = text(&zed_cfg);
+        assert!(zed_text.contains("// Zed 注释"));
+        let zed_json = jsonc::read(&zed_text).unwrap();
+        assert_eq!(zed_json["context_servers"][ENTRY]["source"], "custom");
+        assert_eq!(
+            zed_json["context_servers"][ENTRY]["command"]["path"],
+            "/deck/XwX Deck"
+        );
+        assert_eq!(row(&rows(&m, &phone("U1")), "zed")["state"], "linked");
+        assert_eq!(
+            row(&rows(&m, &phone("U2")), "zed")["note"],
+            "已接入其他设备"
+        );
+
+        // Goose: YAML extensions.xwx-phone。
+        let goose_cfg = if m.windows {
+            m.roaming().join("Block/goose/config/config.yaml")
+        } else {
+            m.xdg().join("goose/config.yaml")
+        };
+        write(&goose_cfg, "GOOSE_MODEL: sonnet\n");
+        apply_on(&root, &m, &phone("U1"), "goose", true).unwrap();
+        assert_eq!(row(&rows(&m, &phone("U1")), "goose")["state"], "linked");
+        assert!(text(&goose_cfg).contains("GOOSE_MODEL: sonnet"));
+        apply_on(&root, &m, &phone("U1"), "goose", false).unwrap();
+        assert_eq!(row(&rows(&m, &phone("U1")), "goose")["state"], "none");
+        assert!(text(&goose_cfg).contains("GOOSE_MODEL: sonnet"));
+
+        // Hermes Agent: YAML mcp_servers.xwx-phone。
+        let hermes_cfg = home.join(".hermes/config.yaml");
+        write(&hermes_cfg, "model: default\n");
+        apply_on(&root, &m, &phone("U1"), "hermes-agent", true).unwrap();
+        assert_eq!(
+            row(&rows(&m, &phone("U1")), "hermes-agent")["state"],
+            "linked"
+        );
+        apply_on(&root, &m, &phone("U1"), "hermes-agent", false).unwrap();
+        assert_eq!(
+            row(&rows(&m, &phone("U1")), "hermes-agent")["state"],
+            "none"
+        );
+
+        // Kiro 与 TRAE CN 均能就地识别并写入。
+        let kiro_cfg = home.join(".kiro/settings/mcp.json");
+        write(&kiro_cfg, "{\"mcpServers\":{}}\n");
+        let trae_cn = m.app_config().join("Trae CN/User/mcp.json");
+        write(&trae_cn, "{\"mcpServers\":{}}\n");
+        apply_on(&root, &m, &phone("U1"), "kiro", true).unwrap();
+        apply_on(&root, &m, &phone("U1"), "trae", true).unwrap();
+        assert_eq!(row(&rows(&m, &phone("U1")), "kiro")["state"], "linked");
+        assert_eq!(row(&rows(&m, &phone("U1")), "trae")["state"], "linked");
+        assert!(text(&trae_cn).contains("\"xwx-phone\""));
+    }
+
+    #[test]
+    fn custom_config_files_auto_detect_format_persist_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, root) = (dir.path().join("home"), dir.path().join("data"));
+        let m = machine(&home, vec![]);
+
+        // 空路径、相对路径和目录均直接报错。
+        assert!(apply_custom_on(&root, &m, &phone("U1"), "  ", true).is_err());
+        assert!(apply_custom_on(&root, &m, &phone("U1"), "relative/mcp.json", true).is_err());
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(apply_custom_on(&root, &m, &phone("U1"), &home.to_string_lossy(), true).is_err());
+
+        // JSON (servers) + TOML + YAML 分别自动识别。
+        let custom_json = home.join("my-ide/mcp.json");
+        write(&custom_json, "{\"servers\": {}}\n");
+        let res = apply_custom_on(
+            &root,
+            &m,
+            &phone("U1"),
+            &custom_json.to_string_lossy(),
+            true,
+        )
+        .unwrap();
+        let cid = res["id"].as_str().unwrap().to_owned();
+        assert!(cid.starts_with("custom-"));
+        assert_eq!(row(&res["clients"], &cid)["state"], "linked");
+        assert_eq!(row(&res["clients"], &cid)["custom"], true);
+        assert!(text(&custom_json).contains("\"servers\""));
+        assert!(text(&custom_json).contains("\"xwx-phone\""));
+
+        // 通过 apply_on 按 custom id 卸载，同时清理已记录的自定义路径。
+        let removed = apply_on(&root, &m, &phone("U1"), &cid, false).unwrap();
+        assert!(removed["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != cid));
+        assert!(!text(&custom_json).contains("xwx-phone"));
+
+        // 手动添加内置客户端的路径（如 ~/.cursor/mcp.json）时复用内置客户端，不产生重复条目。
+        let cursor_cfg = home.join(".cursor/mcp.json");
+        write(&cursor_cfg, "{\"mcpServers\":{}}\n");
+        let builtin_res =
+            apply_custom_on(&root, &m, &phone("U1"), &cursor_cfg.to_string_lossy(), true).unwrap();
+        assert_eq!(builtin_res["id"], "cursor");
+        assert_eq!(row(&builtin_res["clients"], "cursor")["state"], "linked");
+        assert!(load_custom_paths(&root).is_empty());
+
+        // TOML 自定义文件。
+        let custom_toml = home.join("my-cli/config.toml");
+        write(&custom_toml, "title = \"demo\"\n");
+        let toml_res = apply_custom_on(
+            &root,
+            &m,
+            &phone("U1"),
+            &custom_toml.to_string_lossy(),
+            true,
+        )
+        .unwrap();
+        let tid = toml_res["id"].as_str().unwrap().to_owned();
+        assert!(tid.starts_with("custom-"));
+        assert_eq!(row(&toml_res["clients"], &tid)["state"], "linked");
+        assert!(text(&custom_toml).contains("[mcp_servers.xwx-phone]"));
     }
 }

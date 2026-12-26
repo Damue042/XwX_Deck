@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -21,6 +21,10 @@ mod wireless;
 const VERSION: &str = "37.0.3";
 const SERVER_PORT: u16 = 5037;
 const MAX_FRAME: usize = 12 * 1024 * 1024;
+/// 无线配对 24 小时未连接后自动移除本机记录，避免公用测试机被长期远程连接。
+const WIRELESS_PAIRING_TTL_SECS: u64 = 24 * 60 * 60;
+/// 已过期无凭证提示最多保留 7 天，之后自动清理。
+const EXPIRED_NOTICE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const REMOTE_TEXT_HELPER: &str = "/data/local/tmp/xwx-deck-text-v1.jar";
 
 #[cfg(target_os = "macos")]
@@ -71,6 +75,7 @@ pub(crate) struct Android {
     install: Mutex<Option<Adb>>,
     inventory: Mutex<()>,
     pairing: Mutex<Option<wireless::QrPairing>>,
+    harmony_probed: Mutex<BTreeSet<String>>,
 }
 
 #[derive(Clone)]
@@ -121,44 +126,160 @@ fn mdns_serial(service: &str) -> Option<&str> {
     (!serial.is_empty() && !suffix.is_empty()).then_some(serial)
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn file_mtime_secs(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn wireless_expired(last_used_at: u64, now_secs: u64) -> bool {
+    last_used_at == 0 || now_secs.saturating_sub(last_used_at) >= WIRELESS_PAIRING_TTL_SECS
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 struct PairedDevice {
     name: String,
     model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    brand: String,
     os: String,
+    /// 旧版双框架鸿蒙（HarmonyOS 2 / 3 / 4，通过 ADB 调试）的系统版本号（`hw_sc.build.platform.version`）。
+    #[serde(
+        default,
+        rename = "harmonyOs",
+        skip_serializing_if = "String::is_empty"
+    )]
+    harmony_os: String,
     wifi: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     endpoint: String,
+    #[serde(default, rename = "lastUsedAt", skip_serializing_if = "is_zero")]
+    last_used_at: u64,
+    #[serde(default, rename = "expiredAt", skip_serializing_if = "is_zero")]
+    expired_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DisplayMetrics {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    /// 四角物理圆角半径（px）：[TopLeft, TopRight, BottomRight, BottomLeft]。
+    pub(super) corners: [u32; 4],
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) brand: String,
 }
 
 impl PairedDevice {
+    fn is_expired(&self) -> bool {
+        self.wifi && self.expired_at > 0
+    }
     fn row(&self, serial: &str, state: &str) -> Value {
-        json!({
+        let effective_state = if self.is_expired() { "expired" } else { state };
+        let mut row = json!({
             "id": format!("android:{serial}"),
             "platform": "android",
             "name": self.name,
             "model": self.model,
             "os": self.os,
             "connection": if self.wifi { "wifi" } else { "usb" },
-            "endpoint": self.endpoint,
-            "state": state,
-            "setup": if state == "unauthorized" { "android_usb_trust" } else { "" },
+            "endpoint": if self.is_expired() { "" } else { self.endpoint.as_str() },
+            "state": effective_state,
+            "setup": if effective_state == "unauthorized" { "android_usb_trust" } else { "" },
             "detail": "",
             "line": "",
             "status": "",
             "companion": false,
-        })
+        });
+        if !self.brand.is_empty() {
+            row["brand"] = json!(self.brand);
+        }
+        if !self.harmony_os.is_empty() {
+            row["osFamily"] = json!("harmony");
+            row["harmonyOs"] = json!(self.harmony_os);
+        }
+        if self.wifi && self.last_used_at > 0 {
+            row["wirelessExpiresAt"] =
+                json!(self.last_used_at.saturating_add(WIRELESS_PAIRING_TTL_SECS));
+        }
+        row
     }
 }
 
-fn read_paired(root: &Path) -> Result<BTreeMap<String, PairedDevice>, String> {
-    match std::fs::read(root.join("android-devices.json")) {
+fn read_paired_raw(root: &Path) -> Result<(BTreeMap<String, PairedDevice>, u64), String> {
+    let path = root.join("android-devices.json");
+    match std::fs::read(&path) {
         Ok(bytes) => {
-            serde_json::from_slice(&bytes).map_err(|e| format!("无法读取 Android 设备记录：{e}"))
+            let parsed = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("无法读取 Android 设备记录：{e}"))?;
+            Ok((parsed, file_mtime_secs(&path)))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((BTreeMap::new(), 0)),
         Err(e) => Err(e.to_string()),
     }
+}
+
+type PrunedPaired = (BTreeMap<String, PairedDevice>, Vec<(String, String)>);
+
+fn read_paired_pruned_at(root: &Path, now_secs: u64) -> Result<PrunedPaired, String> {
+    let (mut paired, mtime) = read_paired_raw(root)?;
+    let mut expired = Vec::new();
+    let mut mutated = false;
+    paired.retain(|id, entry| {
+        if !entry.wifi {
+            return true;
+        }
+        if entry.expired_at > 0 {
+            if now_secs.saturating_sub(entry.expired_at) >= EXPIRED_NOTICE_TTL_SECS {
+                mutated = true;
+                return false;
+            }
+            if !entry.endpoint.is_empty() {
+                expired.push((id.clone(), std::mem::take(&mut entry.endpoint)));
+                mutated = true;
+            }
+            return true;
+        }
+        let used = if entry.last_used_at > 0 {
+            entry.last_used_at
+        } else {
+            mtime
+        };
+        if wireless_expired(used, now_secs) {
+            let old_ep = std::mem::take(&mut entry.endpoint);
+            entry.last_used_at = used;
+            entry.expired_at = now_secs;
+            expired.push((id.clone(), old_ep));
+            mutated = true;
+            return true;
+        }
+        if entry.last_used_at == 0 {
+            entry.last_used_at = used;
+        }
+        true
+    });
+    if mutated {
+        write_paired(root, &paired)?;
+    }
+    Ok((paired, expired))
+}
+
+fn read_paired(root: &Path) -> Result<BTreeMap<String, PairedDevice>, String> {
+    Ok(read_paired_pruned_at(root, now_unix_secs())?.0)
 }
 
 pub(super) fn remembered(root: &Path) -> Result<Vec<Value>, String> {
@@ -172,6 +293,7 @@ fn write_paired(root: &Path, paired: &BTreeMap<String, PairedDevice>) -> Result<
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let mut temp = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
     serde_json::to_writer(temp.as_file_mut(), paired).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
     temp.persist(root.join("android-devices.json"))
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -345,7 +467,25 @@ impl Android {
 
     pub(super) async fn devices(&self, root: &Path, adb: &Adb) -> Result<Vec<Value>, String> {
         let _lock = self.inventory.lock().await;
-        let mut paired = read_paired(root)?;
+        let now = now_unix_secs();
+        let (mut paired, expired) = read_paired_pruned_at(root, now)?;
+        let mut expired_ids = BTreeSet::new();
+        let mut expired_endpoints = BTreeSet::new();
+        for (id, ep) in expired {
+            if !ep.is_empty() {
+                let _ = adb.disconnect_endpoint(&ep).await;
+                expired_endpoints.insert(ep);
+            }
+            if id.contains(':') {
+                let _ = adb.disconnect_endpoint(&id).await;
+            }
+            expired_ids.insert(id);
+        }
+        for (id, entry) in &paired {
+            if entry.is_expired() {
+                expired_ids.insert(id.clone());
+            }
+        }
         let output = adb.list().await?;
         let mut rows = BTreeMap::<String, Value>::new();
         let mut changed = false;
@@ -354,6 +494,10 @@ impl Android {
         live.sort_by_key(|transport| !transport.wifi);
         for transport in live {
             let online = transport.status == "device";
+            if transport.wifi && expired_endpoints.contains(transport.serial) {
+                let _ = adb.disconnect_endpoint(transport.serial).await;
+                continue;
+            }
             let id = if online && transport.wifi {
                 match adb.wireless_id(transport.serial).await {
                     Ok(id) => id,
@@ -373,6 +517,10 @@ impl Android {
             } else {
                 transport.serial.to_owned()
             };
+            if transport.wifi && expired_ids.contains(&id) {
+                let _ = adb.disconnect_endpoint(transport.serial).await;
+                continue;
+            }
             let mut entry = paired.get(&id).cloned().unwrap_or_else(|| {
                 let model = transport.model.replace('_', " ");
                 PairedDevice {
@@ -382,35 +530,93 @@ impl Android {
                         model.clone()
                     },
                     model,
+                    brand: String::new(),
                     os: String::new(),
+                    harmony_os: String::new(),
                     wifi: transport.wifi,
                     endpoint: String::new(),
+                    last_used_at: now,
+                    expired_at: 0,
                 }
             });
-            if online && (entry.os.is_empty() || entry.name == "Android 设备") {
-                if let Ok(name) = adb
-                    .property(transport.serial, "ro.product.marketname")
-                    .await
-                {
-                    if !name.is_empty() {
-                        entry.name = name;
+            if entry.last_used_at == 0 || (!transport.wifi && online) {
+                entry.last_used_at = now;
+                entry.expired_at = 0;
+            }
+            let need_harmony_probe = online
+                && entry.harmony_os.is_empty()
+                && !self.harmony_probed.lock().await.contains(&id);
+            if online
+                && (entry.os.is_empty()
+                    || entry.name == "Android 设备"
+                    || entry.brand.is_empty()
+                    || need_harmony_probe)
+            {
+                if entry.os.is_empty() || entry.name == "Android 设备" || entry.brand.is_empty() {
+                    if let Ok(name) = adb
+                        .property(transport.serial, "ro.product.marketname")
+                        .await
+                    {
+                        if !name.is_empty() {
+                            entry.name = name;
+                        }
                     }
-                }
-                if entry.model.is_empty() {
-                    if let Ok(model) = adb.property(transport.serial, "ro.product.model").await {
-                        if !model.is_empty() {
-                            entry.model = model.clone();
-                            if entry.name == "Android 设备" {
-                                entry.name = model;
+                    if entry.name == "Android 设备" || entry.name == entry.model {
+                        if let Ok(name) = adb
+                            .property(transport.serial, "ro.config.marketing_name")
+                            .await
+                        {
+                            if !name.is_empty() {
+                                entry.name = name;
                             }
                         }
                     }
+                    if entry.brand.is_empty() {
+                        if let Ok(brand) = adb.property(transport.serial, "ro.product.brand").await
+                        {
+                            if !brand.is_empty() {
+                                entry.brand = brand;
+                            }
+                        }
+                    }
+                    if entry.model.is_empty() {
+                        if let Ok(model) = adb.property(transport.serial, "ro.product.model").await
+                        {
+                            if !model.is_empty() {
+                                entry.model = model.clone();
+                                if entry.name == "Android 设备" {
+                                    entry.name = model;
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(os) = adb
+                        .property(transport.serial, "ro.build.version.release")
+                        .await
+                    {
+                        entry.os = os;
+                    }
                 }
-                if let Ok(os) = adb
-                    .property(transport.serial, "ro.build.version.release")
-                    .await
-                {
-                    entry.os = os;
+                if need_harmony_probe {
+                    if let Ok(ver) = adb
+                        .property(transport.serial, "hw_sc.build.platform.version")
+                        .await
+                    {
+                        if !ver.is_empty() {
+                            entry.harmony_os = ver;
+                            if entry.name == "Android 设备" || entry.name == entry.model {
+                                if let Ok(name) = adb
+                                    .property(transport.serial, "ro.config.marketing_name")
+                                    .await
+                                {
+                                    if !name.is_empty() {
+                                        entry.name = name;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.harmony_probed.lock().await.insert(id.clone());
                 }
             }
             // USB 授权提示不会盖住这台设备已有的无线连接。
@@ -425,7 +631,9 @@ impl Android {
                 && paired.get(&id).is_none_or(|old| {
                     old.name != entry.name
                         || old.model != entry.model
+                        || old.brand != entry.brand
                         || old.os != entry.os
+                        || old.harmony_os != entry.harmony_os
                         || old.wifi != entry.wifi
                         || old.endpoint != entry.endpoint
                 })
@@ -448,6 +656,24 @@ impl Android {
         Ok(result)
     }
 
+    pub(super) async fn touch_device(&self, root: &Path, raw_id: &str) {
+        let id = raw_id.strip_prefix("android:").unwrap_or(raw_id).trim();
+        if id.is_empty() {
+            return;
+        }
+        let _lock = self.inventory.lock().await;
+        let Ok((mut paired, _)) = read_paired_raw(root) else {
+            return;
+        };
+        if let Some(entry) = paired.get_mut(id) {
+            if entry.is_expired() {
+                return;
+            }
+            entry.last_used_at = now_unix_secs();
+            let _ = write_paired(root, &paired);
+        }
+    }
+
     pub(super) async fn connect_wireless(
         &self,
         root: &Path,
@@ -457,13 +683,17 @@ impl Android {
         let (address, _) = parse_endpoint(raw_address, "连接地址")?;
         adb.connect_endpoint(&address).await?;
         let id = adb.wait_wireless_id(&address).await?;
-        if let Ok(paired) = read_paired(root) {
-            if let Some(old) = paired
-                .get(&id)
-                .map(|d| d.endpoint.as_str())
-                .filter(|old| !old.is_empty() && *old != address)
-            {
-                let _ = adb.disconnect_endpoint(old).await;
+        {
+            let _lock = self.inventory.lock().await;
+            if let Ok((mut paired, _)) = read_paired_raw(root) {
+                if let Some(entry) = paired.get_mut(&id) {
+                    if !entry.endpoint.is_empty() && entry.endpoint != address {
+                        let _ = adb.disconnect_endpoint(&entry.endpoint).await;
+                    }
+                    entry.last_used_at = now_unix_secs();
+                    entry.expired_at = 0;
+                    let _ = write_paired(root, &paired);
+                }
             }
         }
         let devices = self.devices(root, adb).await?;
@@ -760,6 +990,23 @@ impl Adb {
             .await?;
         frame_size(&image)?;
         Ok(image)
+    }
+
+    pub(super) async fn display_metrics(&self, serial: &str) -> Option<DisplayMetrics> {
+        let output = timeout(
+            Duration::from_millis(2500),
+            self.shell(serial, "dumpsys display"),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let mut metrics = parse_display_metrics(&output)?;
+        if metrics.brand.is_empty() {
+            if let Ok(brand) = self.property(serial, "ro.product.brand").await {
+                metrics.brand = brand;
+            }
+        }
+        Some(metrics)
     }
 
     pub(crate) async fn input(&self, serial: &str, args: &[&str]) -> Result<(), String> {
@@ -1515,6 +1762,109 @@ fn build_text_helper_jar() -> Vec<u8> {
     zip.finish().expect("finish jar").into_inner()
 }
 
+fn parse_dim_pair(segment: &str) -> Option<(u32, u32)> {
+    let mut best: Option<(u32, u32)> = None;
+    let tokens: Vec<&str> = segment
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for win in tokens.windows(3) {
+        if win[1].eq_ignore_ascii_case("x") {
+            if let (Ok(w), Ok(h)) = (win[0].parse::<u32>(), win[2].parse::<u32>()) {
+                if (200..=10000).contains(&w) && (200..=10000).contains(&h) {
+                    best = Some((w, h));
+                    break;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn parse_rounded_corners(block: &str) -> Option<[u32; 4]> {
+    let start = block.find("RoundedCorners{")?;
+    let tail = &block[start..];
+    let end = tail
+        .find("}]")
+        .map(|i| i + 2)
+        .unwrap_or(tail.len().min(600));
+    let section = &tail[..end];
+    let mut corners = [0u32; 4];
+    let mut found = false;
+    for chunk in section.split("RoundedCorner{").skip(1) {
+        let idx = if chunk.contains("TopLeft") {
+            Some(0)
+        } else if chunk.contains("TopRight") {
+            Some(1)
+        } else if chunk.contains("BottomRight") {
+            Some(2)
+        } else if chunk.contains("BottomLeft") {
+            Some(3)
+        } else {
+            None
+        };
+        let Some(slot) = idx else {
+            continue;
+        };
+        if let Some(pos) = chunk.find("radius=") {
+            let digits: String = chunk[pos + 7..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(r) = digits.parse::<u32>() {
+                corners[slot] = r;
+                found = true;
+            }
+        }
+    }
+    found.then_some(corners)
+}
+
+fn parse_display_metrics(dump: &str) -> Option<DisplayMetrics> {
+    let mut best: Option<(u8, DisplayMetrics)> = None;
+    for marker in ["DisplayDeviceInfo{", "DisplayInfo{"] {
+        let is_device_info = marker.starts_with("DisplayDeviceInfo");
+        for block in dump.split(marker).skip(1) {
+            let capped = &block[..block.len().min(3200)];
+            let Some(corners) = parse_rounded_corners(capped) else {
+                continue;
+            };
+            let dims = capped
+                .find("real ")
+                .and_then(|pos| parse_dim_pair(&capped[pos..capped.len().min(pos + 32)]))
+                .or_else(|| parse_dim_pair(&capped[..capped.len().min(200)]));
+            let Some((width, height)) = dims else {
+                continue;
+            };
+            let is_on = capped.contains("state ON");
+            let is_internal = capped.contains("type INTERNAL")
+                || capped.contains("FLAG_DEFAULT_DISPLAY")
+                || capped.contains("displayId 0");
+            let score = (if is_on { 4 } else { 0 })
+                + (if is_internal { 2 } else { 0 })
+                + (if is_device_info { 1 } else { 0 });
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best = Some((
+                    score,
+                    DisplayMetrics {
+                        width,
+                        height,
+                        corners,
+                        brand: String::new(),
+                    },
+                ));
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(_, metrics)| metrics)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1540,9 +1890,13 @@ emulator-5554 device
         let device = PairedDevice {
             name: "Android 测试设备".into(),
             model: "Example".into(),
+            brand: String::new(),
             os: "16".into(),
+            harmony_os: String::new(),
             wifi: true,
             endpoint: "192.0.2.8:41234".into(),
+            last_used_at: now_unix_secs(),
+            expired_at: 0,
         };
         write_paired(root.path(), &BTreeMap::from([("usb123".into(), device)])).unwrap();
         let rows = remembered(root.path()).unwrap();
@@ -1556,17 +1910,17 @@ emulator-5554 device
     #[test]
     fn endpoint_validation_checks_host_and_port() {
         assert_eq!(
-            parse_endpoint(" 192.0.2.23:38912 ", "配对地址").unwrap(),
-            ("192.0.2.23:38912".into(), "192.0.2.23".into())
+            parse_endpoint(" 198.51.100.23:38912 ", "配对地址").unwrap(),
+            ("198.51.100.23:38912".into(), "198.51.100.23".into())
         );
         assert_eq!(
             parse_endpoint("[fe80::1]:45555", "连接地址").unwrap(),
             ("[fe80::1]:45555".into(), "[fe80::1]".into())
         );
         assert!(parse_endpoint("", "配对地址").is_err());
-        assert!(parse_endpoint("192.0.2.23", "配对地址").is_err());
-        assert!(parse_endpoint("192.0.2.23:0", "配对地址").is_err());
-        assert!(parse_endpoint("192.0.2.23:70000", "配对地址").is_err());
+        assert!(parse_endpoint("198.51.100.23", "配对地址").is_err());
+        assert!(parse_endpoint("198.51.100.23:0", "配对地址").is_err());
+        assert!(parse_endpoint("198.51.100.23:70000", "配对地址").is_err());
         assert!(parse_endpoint("-bad:1234", "配对地址").is_err());
     }
 
@@ -1594,23 +1948,149 @@ emulator-5554 device
         let dir = tempfile::tempdir().unwrap();
         let mut paired = BTreeMap::new();
         paired.insert(
-            "test-phone".to_owned(),
+            "8f8958eb".to_owned(),
             PairedDevice {
-                name: "Test phone".into(),
-                model: "Example".into(),
+                name: "REDMI Note 15".into(),
+                model: "25098RA98C".into(),
+                brand: "Redmi".into(),
                 os: "16".into(),
+                harmony_os: String::new(),
                 wifi: true,
-                endpoint: "192.0.2.42:41000".into(),
+                endpoint: "198.51.100.245:39649".into(),
+                last_used_at: now_unix_secs(),
+                expired_at: 0,
             },
         );
         write_paired(dir.path(), &paired).unwrap();
         assert_eq!(remembered(dir.path()).unwrap().len(), 1);
         let android = Android::default();
         let remaining = android
-            .remove_device(dir.path(), "android:test-phone")
+            .remove_device(dir.path(), "android:8f8958eb")
             .await
             .unwrap();
         assert!(remaining.is_empty());
         assert!(read_paired(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wireless_paired_device_expires_after_24_hours_while_usb_and_fresh_remain() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_800_000_000u64;
+        let mut paired = BTreeMap::new();
+        paired.insert(
+            "fresh-wifi".to_owned(),
+            PairedDevice {
+                name: "Fresh".into(),
+                model: "M1".into(),
+                brand: String::new(),
+                os: "16".into(),
+                harmony_os: String::new(),
+                wifi: true,
+                endpoint: "10.0.0.1:41000".into(),
+                last_used_at: now - 3600,
+                expired_at: 0,
+            },
+        );
+        paired.insert(
+            "stale-wifi".to_owned(),
+            PairedDevice {
+                name: "Stale".into(),
+                model: "M2".into(),
+                brand: String::new(),
+                os: "16".into(),
+                harmony_os: String::new(),
+                wifi: true,
+                endpoint: "10.0.0.2:41001".into(),
+                last_used_at: now - WIRELESS_PAIRING_TTL_SECS,
+                expired_at: 0,
+            },
+        );
+        paired.insert(
+            "usb-old".to_owned(),
+            PairedDevice {
+                name: "USB".into(),
+                model: "M3".into(),
+                brand: String::new(),
+                os: "16".into(),
+                harmony_os: String::new(),
+                wifi: false,
+                endpoint: String::new(),
+                last_used_at: now - WIRELESS_PAIRING_TTL_SECS * 10,
+                expired_at: 0,
+            },
+        );
+        write_paired(dir.path(), &paired).unwrap();
+
+        let (remaining, expired) = read_paired_pruned_at(dir.path(), now).unwrap();
+        assert!(!remaining["fresh-wifi"].is_expired());
+        assert!(!remaining["usb-old"].is_expired());
+        assert!(
+            remaining["stale-wifi"].is_expired(),
+            "stale wireless entry must be marked expired"
+        );
+        assert!(
+            remaining["stale-wifi"].endpoint.is_empty(),
+            "expired wireless entry must wipe saved endpoint"
+        );
+        assert_eq!(
+            remaining["stale-wifi"].row("stale-wifi", "offline")["state"],
+            "expired"
+        );
+        assert_eq!(
+            expired,
+            vec![("stale-wifi".to_owned(), "10.0.0.2:41001".to_owned())]
+        );
+
+        // 7 天后过期占位也会被彻底清理。
+        let (after_week, _) =
+            read_paired_pruned_at(dir.path(), now + EXPIRED_NOTICE_TTL_SECS).unwrap();
+        assert!(!after_week.contains_key("stale-wifi"));
+    }
+
+    #[test]
+    fn parses_active_display_metrics_including_foldable_dual_screens() {
+        let dump = r#"
+  DisplayDeviceInfo{"Cover Screen": uniqueId="local:1", 904 x 2316, modeId 1, state OFF, roundedCorners RoundedCorners{[RoundedCorner{position=TopLeft, radius=24, center=Point(24, 24)}, RoundedCorner{position=TopRight, radius=88, center=Point(816, 88)}, RoundedCorner{position=BottomRight, radius=88, center=Point(816, 2228)}, RoundedCorner{position=BottomLeft, radius=24, center=Point(24, 2292)}]}, type INTERNAL}
+  DisplayDeviceInfo{"Main Screen": uniqueId="local:2", 1812 x 2176, modeId 2, state ON, roundedCorners=RoundedCorners{[RoundedCorner{position=TopLeft, radius=42, center=Point(42, 42)}, RoundedCorner{position=TopRight, radius=42, center=Point(1770, 42)}, RoundedCorner{position=BottomRight, radius=42, center=Point(1770, 2134)}, RoundedCorner{position=BottomLeft, radius=42, center=Point(42, 2134)}]}, type INTERNAL}
+"#;
+        let metrics = parse_display_metrics(dump).expect("must parse active foldable screen");
+        assert_eq!(metrics.width, 1812);
+        assert_eq!(metrics.height, 2176);
+        assert_eq!(metrics.corners, [42, 42, 42, 42]);
+
+        let folded = dump
+            .replace("state OFF", "state ON_TEMP")
+            .replace("state ON,", "state OFF,")
+            .replace("state ON_TEMP", "state ON");
+        let cover = parse_display_metrics(&folded).expect("must parse active cover screen");
+        assert_eq!(cover.width, 904);
+        assert_eq!(cover.height, 2316);
+        assert_eq!(cover.corners, [24, 88, 88, 24]);
+
+        assert_eq!(
+            parse_display_metrics("DisplayDeviceInfo{\"Old\": 1080 x 1920, state ON}"),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_harmonyos_adb_device_exposes_harmony_family_and_version() {
+        let device = PairedDevice {
+            name: "HUAWEI Mate 40 Pro".into(),
+            model: "NOH-AN00".into(),
+            brand: "HUAWEI".into(),
+            os: "12".into(),
+            harmony_os: "4.2.0".into(),
+            wifi: false,
+            endpoint: String::new(),
+            last_used_at: now_unix_secs(),
+            expired_at: 0,
+        };
+        let row = device.row("HW420", "online");
+        assert_eq!(row["id"], "android:HW420");
+        assert_eq!(row["platform"], "android");
+        assert_eq!(row["osFamily"], "harmony");
+        assert_eq!(row["harmonyOs"], "4.2.0");
+        assert_eq!(row["os"], "12");
     }
 }

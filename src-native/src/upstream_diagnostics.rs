@@ -14,17 +14,20 @@ fn origin(endpoint: &str) -> String {
         .unwrap_or_else(|_| "[invalid-url]".into())
 }
 pub(super) fn redact(message: &str, secrets: &[&str]) -> String {
+    static URLS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static CREDENTIALS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let mut safe = message.to_owned();
     for secret in secrets.iter().filter(|s| !s.is_empty()) {
         safe = safe.replace(secret, "[redacted]");
     }
-    let urls = regex::Regex::new(r#"https?://[^\s<>\"')]+"#).unwrap();
+    let urls = URLS.get_or_init(|| regex::Regex::new(r#"https?://[^\s<>\"')]+"#).unwrap());
     safe = urls
         .replace_all(&safe, |captures: &regex::Captures<'_>| origin(&captures[0]))
         .into_owned();
-    let credentials =
+    let credentials = CREDENTIALS.get_or_init(|| {
         regex::Regex::new(r"(?i)(bearer\s+|(?:api[_-]?key|token|password|secret)=)[^\s,;&]+")
-            .unwrap();
+            .unwrap()
+    });
     safe = credentials.replace_all(&safe, "$1[redacted]").into_owned();
     safe.chars().take(1024).collect()
 }

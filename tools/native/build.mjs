@@ -2,7 +2,7 @@ import {editionBuild,assertEditionArtifact} from './edition/build.mjs';
 import { cp, mkdir, writeFile, readFile, lstat, readdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {createHash} from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { sourceFingerprint, directoryFingerprint } from './source-fingerprint.mjs';
@@ -61,39 +61,116 @@ function run(command, args) {
   if (result.error) throw result.error;
   if (result.status) process.exit(result.status);
 }
-run(process.execPath, [resolve(pilot, 'prepare.mjs')]);
-if (!skipTests) run(process.execPath, [resolve(pilot, 'shared-fonts-test.mjs')]);
-const metadataRun=spawnSync(cargo,['metadata','--locked','--format-version','1','--filter-platform',process.platform==='win32'?'x86_64-pc-windows-msvc':process.arch==='arm64'?'aarch64-apple-darwin':'x86_64-apple-darwin','--manifest-path',resolve(root,'src-native/Cargo.toml')],{cwd:root,env,encoding:'utf8',maxBuffer:32*1024*1024});
-if(metadataRun.status) throw new Error(metadataRun.stderr);
-const metadata=JSON.parse(metadataRun.stdout);const resolved=new Set(metadata.resolve.nodes.map(n=>n.id));const licenseTexts=await Promise.all(['LICENSE','NOTICE',editionBuild.noticesFile,'docs/licenses/nsis.txt','docs/licenses/magpie-MIT.txt','docs/licenses/magpie-community-MIT.txt'].map(async name=>({label:name,text:await readFile(resolve(root,name),'utf8')})));
-const notices=[];
-notices.push('Urbanist and Noto Sans SC — SIL Open Font License 1.1');
-for (const name of ['urbanist-OFL.txt', 'notosanssc-OFL.txt']) licenseTexts.push({label:name,text:await readFile(resolve(root,'assets/fonts',name),'utf8')});
-for(const pkg of metadata.packages.filter(p=>resolved.has(p.id)&&p.source)){
-  notices.push(`${pkg.name} ${pkg.version} — ${pkg.license??'see license file'} — ${pkg.repository??''}`);
-  const directory=resolve(pkg.manifest_path,'..');const names=await readdir(directory);
-  for(const name of names.filter(n=>/^(LICENSE|LICENCE|COPYING|NOTICE)([._-]|$)/i.test(n))){const source=join(directory,name);if((await lstat(source)).isFile()) licenseTexts.push({label:`${pkg.name} ${pkg.version} / ${name}`,text:await readFile(source,'utf8')});}
+function runAsync(command, args, capture = false, extraEnv = null) {
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawn(command, args, {
+      cwd: root,
+      env: extraEnv ? { ...env, ...extraEnv } : env,
+      stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    if (capture) {
+      child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
+      child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    }
+    child.on('error', rejectRun);
+    child.on('close', status => resolveRun({ status, stdout, stderr }));
+  });
 }
-const frontendPackages=new Set();const pending=['react','react-dom','lucide-react','@base-ui/react','clsx','tailwind-merge','class-variance-authority','@fontsource-variable/geist-mono','tailwindcss'];
-while(pending.length){const name=pending.pop();if(frontendPackages.has(name))continue;frontendPackages.add(name);const directory=resolve(root,'node_modules',name);if(!existsSync(join(directory,'package.json')))continue;const pkg=JSON.parse(await readFile(join(directory,'package.json'),'utf8'));notices.push(`${pkg.name} ${pkg.version} — ${typeof pkg.license==='string'?pkg.license:JSON.stringify(pkg.license??'see license file')}`);pending.push(...Object.keys(pkg.dependencies??{}));for(const name of (await readdir(directory)).filter(n=>/^(LICENSE|LICENCE|COPYING|NOTICE|OFL)([._-]|$)/i.test(n))){const file=join(directory,name);if((await lstat(file)).isFile())licenseTexts.push({label:`${pkg.name} ${pkg.version} / ${name}`,text:await readFile(file,'utf8')});}}
-const editMenuSource=await readFile(resolve(root,'src/shared/edit-context-menu.browser.js'),'utf8');
-await writeFile(resolve(root,'test-results/native-frontend/licenses.html'),renderLicenseDocument(notices,licenseTexts).replace('</body>','<script>'+editMenuSource+'</script></body>'));
-const embeddedFrontendSha256 = await directoryFingerprint(resolve(root, 'test-results/native-frontend'));
-const embeddedAssetsSha256 = await directoryFingerprint(resolve(root, 'test-results/native-assets'));
+
+async function collectLicenseData() {
+  const [metadataRun, baseLicenseTexts, fontLicenseTexts, editMenuSource] = await Promise.all([
+    runAsync(cargo, ['metadata', '--locked', '--format-version', '1', '--filter-platform', process.platform === 'win32' ? 'x86_64-pc-windows-msvc' : process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin', '--manifest-path', resolve(root, 'src-native/Cargo.toml')], true),
+    Promise.all(['LICENSE', 'NOTICE', editionBuild.noticesFile, 'docs/licenses/nsis.txt', 'docs/licenses/magpie-MIT.txt', 'docs/licenses/magpie-community-MIT.txt'].map(async name => ({ label: name, text: await readFile(resolve(root, name), 'utf8') }))),
+    Promise.all(['katagami-OFL.txt', 'paper-mono-OFL.txt', 'notosanssc-OFL.txt', 'urbanist-OFL.txt'].map(async name => ({ label: name, text: await readFile(resolve(root, 'assets/fonts', name), 'utf8') }))),
+    readFile(resolve(root, 'src/shared/edit-context-menu.browser.js'), 'utf8'),
+  ]);
+  if (metadataRun.status) throw new Error(metadataRun.stderr);
+  const metadata = JSON.parse(metadataRun.stdout);
+  const resolved = new Set(metadata.resolve.nodes.map(n => n.id));
+  const licenseTexts = [...baseLicenseTexts, ...fontLicenseTexts];
+  const notices = ['Katagami Round, Paper Mono, Noto Sans SC, and Urbanist — SIL Open Font License 1.1'];
+  const thirdPartyPkgs = metadata.packages.filter(p => resolved.has(p.id) && p.source);
+  const cargoLicenseEntries = await Promise.all(thirdPartyPkgs.map(async pkg => {
+    const notice = `${pkg.name} ${pkg.version} — ${pkg.license ?? 'see license file'} — ${pkg.repository ?? ''}`;
+    const directory = resolve(pkg.manifest_path, '..');
+    const names = (await readdir(directory)).filter(n => /^(LICENSE|LICENCE|COPYING|NOTICE)([._-]|$)/i.test(n));
+    const texts = [];
+    for (const name of names) {
+      const source = join(directory, name);
+      if ((await lstat(source)).isFile()) texts.push({ label: `${pkg.name} ${pkg.version} / ${name}`, text: await readFile(source, 'utf8') });
+    }
+    return { notice, texts };
+  }));
+  for (const item of cargoLicenseEntries) {
+    notices.push(item.notice);
+    licenseTexts.push(...item.texts);
+  }
+  const frontendPackages = new Set();
+  const pending = ['react', 'react-dom', 'lucide-react', '@base-ui/react', 'clsx', 'tailwind-merge', 'class-variance-authority', 'tailwindcss'];
+  while (pending.length) {
+    const name = pending.pop();
+    if (frontendPackages.has(name)) continue;
+    frontendPackages.add(name);
+    const directory = resolve(root, 'node_modules', name);
+    if (!existsSync(join(directory, 'package.json'))) continue;
+    const pkg = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'));
+    notices.push(`${pkg.name} ${pkg.version} — ${typeof pkg.license === 'string' ? pkg.license : JSON.stringify(pkg.license ?? 'see license file')}`);
+    pending.push(...Object.keys(pkg.dependencies ?? {}));
+    for (const fileName of (await readdir(directory)).filter(n => /^(LICENSE|LICENCE|COPYING|NOTICE|OFL)([._-]|$)/i.test(n))) {
+      const file = join(directory, fileName);
+      if ((await lstat(file)).isFile()) licenseTexts.push({ label: `${pkg.name} ${pkg.version} / ${fileName}`, text: await readFile(file, 'utf8') });
+    }
+  }
+  return { notices, licenseTexts, editMenuSource };
+}
+
+const [, { notices, licenseTexts, editMenuSource }] = await Promise.all([
+  (async () => {
+    const prep = await runAsync(process.execPath, [resolve(pilot, 'prepare.mjs')]);
+    if (prep.status) process.exit(prep.status);
+    if (!skipTests) {
+      const fonts = await runAsync(process.execPath, [resolve(pilot, 'shared-fonts-test.mjs')]);
+      if (fonts.status) process.exit(fonts.status);
+    }
+  })(),
+  collectLicenseData(),
+]);
+const licensesPath = resolve(root, 'test-results/native-frontend/licenses.html');
+const licensesContent = renderLicenseDocument(notices, licenseTexts).replace('</body>', '<script>' + editMenuSource + '</script></body>');
+const existingLicenses = await readFile(licensesPath, 'utf8').catch(error => error.code === 'ENOENT' ? null : Promise.reject(error));
+if (existingLicenses !== licensesContent) await writeFile(licensesPath, licensesContent);
+const [embeddedFrontendSha256, embeddedAssetsSha256] = await Promise.all([
+  directoryFingerprint(resolve(root, 'test-results/native-frontend')),
+  directoryFingerprint(resolve(root, 'test-results/native-assets')),
+]);
 const cargoRequestedFeatures=updateValidation?['update-validation']:acceptance?['manual-acceptance']:[];
 const cargoFeatureArgs=cargoRequestedFeatures.length?['--features',cargoRequestedFeatures.join(',')]:[];
-run(cargo, ['build', '--locked', '--release', '--bin', editionBuild.nativeBinary, ...cargoFeatureArgs, '--manifest-path', resolve(root, 'src-native/Cargo.toml')]);
-if (signed && automaticMacUpdate) run(cargo, ['build', '--locked', '--release', '--bin', editionBuild.helperBinary, ...cargoFeatureArgs, '--manifest-path', resolve(root, 'src-native/Cargo.toml')]);
-await assertEditionArtifact(resolve(env.CARGO_TARGET_DIR,'release',editionBuild.nativeBinary+(process.platform==='win32'?'.exe':'')),root);
-if (embeddedFrontendSha256 !== await directoryFingerprint(resolve(root, 'test-results/native-frontend')) || embeddedAssetsSha256 !== await directoryFingerprint(resolve(root, 'test-results/native-assets'))) throw Error('原生编译期间嵌入资源发生变化，未登记候选；请重新构建。');
+const useFastProfile=isolated && !signed && !process.argv.includes('--strict-size');
+const cargoProfileDir=useFastProfile?'release-fast':'release';
+const cargoProfileArgs=useFastProfile?['--profile','release-fast']:['--release'];
+run(cargo, ['build', '--locked', ...cargoProfileArgs, '--bin', editionBuild.nativeBinary, ...cargoFeatureArgs, '--manifest-path', resolve(root, 'src-native/Cargo.toml')]);
+if (signed && automaticMacUpdate) run(cargo, ['build', '--locked', ...cargoProfileArgs, '--bin', editionBuild.helperBinary, ...cargoFeatureArgs, '--manifest-path', resolve(root, 'src-native/Cargo.toml')]);
+await assertEditionArtifact(resolve(env.CARGO_TARGET_DIR,cargoProfileDir,editionBuild.nativeBinary+(process.platform==='win32'?'.exe':'')),root);
+const [postFrontendSha256, postAssetsSha256] = await Promise.all([
+  directoryFingerprint(resolve(root, 'test-results/native-frontend')),
+  directoryFingerprint(resolve(root, 'test-results/native-assets')),
+]);
+if (embeddedFrontendSha256 !== postFrontendSha256 || embeddedAssetsSha256 !== postAssetsSha256) throw Error('原生编译期间嵌入资源发生变化，未登记候选；请重新构建。');
 if (process.platform !== 'darwin') {
   if (process.platform === 'win32') {
     const destination = resolve(root, isolated ? 'test-results/native-package' : 'release', 'XwX Deck.exe');
     await mkdir(resolve(destination, '..'), { recursive:true });
-    await cp(resolve(env.CARGO_TARGET_DIR, 'release/'+editionBuild.nativeBinary+'.exe'), destination);
+    await cp(resolve(env.CARGO_TARGET_DIR, cargoProfileDir+'/'+editionBuild.nativeBinary+'.exe'), destination);
     await standardWindowsArtifact(destination);
     const installer = isolated ? null : await buildWindowsSetup({ root, binary: destination, output: resolve(root,'release/XwX Deck Setup.exe'), version });
-    const finalSource = await sourceFingerprint(root);
+    const [finalSource, bytes, signature] = await Promise.all([
+      sourceFingerprint(root),
+      readFile(destination),
+      runAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop; (Get-AuthenticodeSignature -LiteralPath $env:XWX_NATIVE_CANDIDATE).Status.ToString()"], true, { XWX_NATIVE_CANDIDATE: destination }),
+    ]);
     const commit = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' });
     if (commit.status !== 0 || initialSource.sha256 !== finalSource.sha256 || initialGit.stdout.trim() !== commit.stdout.trim()) {
       throw Error('源码在原生构建期间发生变化，未登记 Windows 候选；请重新构建。');
@@ -101,12 +178,8 @@ if (process.platform !== 'darwin') {
     const branch = spawnSync('git', ['branch', '--show-current'], { cwd: root, encoding: 'utf8' });
     const status = spawnSync('git', ['status', '--porcelain=v1'], { cwd: root, encoding: 'utf8' });
     if (branch.status !== 0 || status.status !== 0) throw Error('无法核对 Windows 候选来源。');
-    const bytes = await readFile(destination);
     const pe = bytes.readUInt32LE(0x3c);
     if (bytes.toString('ascii', pe, pe + 4) !== 'PE\0\0' || bytes.readUInt16LE(pe + 4) !== 0x8664) throw Error('Windows 候选不是原生 x64 PE。');
-    const signature = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop; (Get-AuthenticodeSignature -LiteralPath $env:XWX_NATIVE_CANDIDATE).Status.ToString()"], {
-      cwd: root, env: { ...env, XWX_NATIVE_CANDIDATE: destination }, encoding: 'utf8', windowsHide: true
-    });
     if (signature.status !== 0) throw Error('无法核对 Windows 候选签名。');
     const report = {
       platform: process.platform, arch: process.arch,
@@ -115,7 +188,7 @@ if (process.platform !== 'darwin') {
       embeddedFrontendSha256, embeddedAssetsSha256,
       candidate: { binary: destination, binaryBytes: bytes.length, binarySha256: createHash('sha256').update(bytes).digest('hex'), architecture: 'x86_64', bundleId: appId,
         signature: signature.stdout.trim(), integrityLabel: 'medium', externalRuntime: 'Microsoft Edge WebView2 (system installed)' },
-      installer, sizeBudget: checkNativeArtifactSize({exeBytes:bytes.length}), buildMode, validationOnly:updateValidation, candidateOnly:productionCandidate, cargoRequestedFeatures, cargoDefaultFeatures:true, testsSkipped: skipTests, productionReady: readiness.productionReady, installed: false, published: false, scope
+      installer, sizeBudget: useFastProfile ? { skippedForIsolatedFastProfile: true, bytes: bytes.length } : checkNativeArtifactSize({exeBytes:bytes.length}), buildMode, cargoProfile: cargoProfileDir, validationOnly:updateValidation, candidateOnly:productionCandidate, cargoRequestedFeatures, cargoDefaultFeatures:true, testsSkipped: skipTests, productionReady: readiness.productionReady, installed: false, published: false, scope
     };
     await writeFile(resolve(destination, '..', 'native-build-report.json'), JSON.stringify(report, null, 2) + '\n');
     await writeFile(destination + '.sha256', report.candidate.binarySha256 + '  XwX Deck.exe\n');
@@ -128,7 +201,7 @@ const app = resolve(output, `${productName}.app`);
 await rm(app,{recursive:true,force:true});
 await mkdir(resolve(app, 'Contents/MacOS'), { recursive: true });
 await mkdir(resolve(app, 'Contents/Resources'), { recursive: true });
-await cp(resolve(env.CARGO_TARGET_DIR, 'release/'+editionBuild.nativeBinary), resolve(app, 'Contents/MacOS/'+editionBuild.nativeBinary));
+await cp(resolve(env.CARGO_TARGET_DIR, cargoProfileDir+'/'+editionBuild.nativeBinary), resolve(app, 'Contents/MacOS/'+editionBuild.nativeBinary));
 run('/usr/bin/lipo', [resolve(app, 'Contents/MacOS/'+editionBuild.nativeBinary), '-verify_arch', process.arch === 'arm64' ? 'arm64' : 'x86_64']);
 await cp(resolve(root, 'assets/icon.icns'), resolve(app, 'Contents/Resources/icon.icns'));
 await writeFile(resolve(app, 'Contents/Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
@@ -156,7 +229,7 @@ if (signed) {
   const helperDirectory = await mkdtemp(join(await realpath(tmpdir()), 'xwx-update-helper-signing-'));
   try {
     const helper = join(helperDirectory, 'update-helper');
-    await cp(resolve(env.CARGO_TARGET_DIR, 'release/'+editionBuild.helperBinary), helper);
+    await cp(resolve(env.CARGO_TARGET_DIR, cargoProfileDir+'/'+editionBuild.helperBinary), helper);
     await signMac(helper, apple, true, appId + '.update-helper');
     checkNativeArtifactSize({ helperBytes: (await lstat(helper)).size });
     await mkdir(resolve(app, 'Contents/Helpers'), { recursive: true });
@@ -170,8 +243,8 @@ if (signed) {
 } else run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', '--timestamp=none', app]);
 run('/usr/bin/codesign', ['--verify', '--deep', '--strict', app]);
 const dmg = resolve(output, isolated ? `XwX-Deck-Rust-Pilot-${process.arch}.dmg` : editionBuild.macArtifact(process.arch));
-const { compression, layout: dmgLayout } = await buildMacDmg({ root, app, dmg, productName, isolated, acceptance, signed, config: packageJson.nativePackaging.dmg });
-checkNativeArtifactSize({ appBytes: await size(app), dmgBytes: await size(dmg) });
+const { compression, layout: dmgLayout } = await buildMacDmg({ root, app, dmg, productName, config: packageJson.nativePackaging.dmg });
+if (!useFastProfile) checkNativeArtifactSize({ appBytes: await size(app), dmgBytes: await size(dmg) });
 if (signed) {
   await signMac(dmg, apple);
   notarization.dmg = await notarizeMac(dmg, apple, resolve(output, 'dmg-notarization.json'));
@@ -226,7 +299,7 @@ const measurements={platform:process.platform,arch:process.arch,version,branch:b
   validationOnly:updateValidation,candidateOnly:productionCandidate,cargoRequestedFeatures,cargoDefaultFeatures:true,productionReady:readiness.productionReady,compression,dmgLayout,signed:signed?'developer-id':'adhoc',notarized:Boolean(notarization),notarization,
   automaticUpdate:signed && automaticMacUpdate?{format:'signed-notarized-dmg',teamId:apple.teamId,replacement:'atomic-bundle-swap'}:null,installed:false,published:false
 };
-measurements.sizeBudget = checkNativeArtifactSize(measurements.candidate);
+measurements.sizeBudget = useFastProfile ? { skippedForIsolatedFastProfile: true, appBytes: measurements.candidate.appBytes, dmgBytes: measurements.candidate.dmgBytes } : checkNativeArtifactSize(measurements.candidate);
 if(measurements.candidate.containsNode||measurements.candidate.containsChromium)throw Error('原生交付包含禁止的运行时');
 await writeFile(dmg + '.sha256', measurements.candidate.dmgSha256 + '  ' + dmg.split('/').at(-1) + '\n');
 await writeFile(resolve(output,'native-build-report.json'),JSON.stringify(measurements,null,2)+'\n');

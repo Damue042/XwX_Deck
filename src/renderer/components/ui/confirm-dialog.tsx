@@ -110,20 +110,20 @@ export function ConfirmDialogProvider({ children }: { children: React.ReactNode 
         <AlertDialog.Portal>
           <AlertDialog.Backdrop
             className={cn(
-              "fixed inset-0 z-(--z-dialog) bg-black/32 backdrop-blur-[2px] transition-opacity duration-180",
-              "data-starting-style:opacity-0 data-ending-style:opacity-0 dark:bg-black/55",
+              "fixed inset-x-0 bottom-0 top-(--titlebar-h) z-(--z-dialog) bg-[rgb(var(--shadow-rgb)/.26)] backdrop-blur-[2px] transition-opacity duration-180 [transition-timing-function:var(--ease-enter)] data-ending-style:duration-95 data-ending-style:[transition-timing-function:var(--ease-exit)] motion-reduce:duration-150 motion-reduce:data-ending-style:duration-150",
+              "data-starting-style:opacity-0 data-ending-style:opacity-0 dark:bg-[rgb(var(--shadow-rgb)/.55)]",
             )}
           />
           <AlertDialog.Popup
             initialFocus={cancelRef}
             finalFocus={state.returnFocus}
             className={cn(
-              "fixed top-1/2 left-1/2 z-(--z-dialog) w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2",
+              "fixed top-[calc(var(--titlebar-h)+(100%-var(--titlebar-h))/2)] left-1/2 z-(--z-dialog) max-h-[calc(100%-var(--titlebar-h)-32px)] w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto",
               state.size === "wide" ? "max-w-[440px]" : "max-w-90",
-              "rounded-xl border border-border bg-popover p-5 text-popover-foreground shadow-lg/10",
-              "transition-[opacity,transform] duration-180 [transition-timing-function:cubic-bezier(.22,1,.36,1)]",
-              "data-starting-style:scale-[.97] data-starting-style:opacity-0",
-              "data-ending-style:scale-[.97] data-ending-style:opacity-0",
+              "rounded-xl border border-border bg-popover p-5 text-popover-foreground shadow-[var(--shadow-key)]",
+              "transition-[opacity,transform] duration-180 [transition-timing-function:var(--ease-enter)] data-ending-style:duration-95 data-ending-style:[transition-timing-function:var(--ease-exit)] motion-reduce:transition-opacity motion-reduce:duration-150 motion-reduce:data-ending-style:duration-150",
+              "data-starting-style:scale-[.97] data-starting-style:opacity-0 motion-reduce:data-starting-style:scale-100",
+              "data-ending-style:scale-[.97] data-ending-style:opacity-0 motion-reduce:data-ending-style:scale-100",
             )}
           >
             <AlertDialog.Title className="text-[15px] font-semibold tracking-[-.01em]">

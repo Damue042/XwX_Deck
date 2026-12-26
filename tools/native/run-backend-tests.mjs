@@ -79,6 +79,7 @@ const suites = [
   "claude-subscriptions-test.mjs",
   "claude-secure-store-test.mjs",
   "cursor-subscriptions-test.mjs",
+  "kiro-subscriptions-test.mjs",
   "official-test.mjs",
   "official-websocket-proxy-test.mjs",
   "trace-native-sessions-test.mjs",

@@ -216,7 +216,7 @@ try {
   state = await rpc('resumeTracing'); assert.equal(state.backgroundGatewayActive, true);
   await rpc('toggleClient', 'qwen-code'); assert.equal((await rpc('getClientRoute', 'qwen-code')).enabled, false);
   assert.equal(await readFile(paths['qwen-code'], 'utf8'), original['qwen-code']);
-  assert.equal((await post('qwen-code', '/v1/responses', { model, input: 'disabled' })).status, 404);
+  assert.equal((await post('qwen-code', '/v1/responses', { model, input: 'disabled' })).status, 409);
   pass('crash recovery restores configurations, remembers routes, resumes Trace and independently disables a client');
   await rpc('toggleTracing', false);
   const latest = await rpc('getClientRoute', 'opencode'); await writeFile(paths.opencode, original.opencode);

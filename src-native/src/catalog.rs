@@ -439,12 +439,416 @@ pub(super) fn published_protocols(id: &str) -> Option<Value> {
                 .map(|r| r["protocols"].clone())
         })
 }
+fn is_generic_vendor(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if !trimmed.is_ascii() {
+        return false;
+    }
+    let key: String = trimmed
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    matches!(
+        key.as_str(),
+        "" | "system"
+            | "custom"
+            | "default"
+            | "user"
+            | "unknown"
+            | "other"
+            | "organizationowner"
+            | "openaiinternal"
+            | "oneapi"
+            | "newapi"
+            | "litellm"
+            | "sub2api"
+            | "relay"
+            | "proxy"
+            | "gateway"
+            | "openrouter"
+            | "together"
+            | "togetherai"
+            | "fireworks"
+            | "fireworksai"
+            | "siliconflow"
+            | "groq"
+            | "cerebras"
+    )
+}
+
+fn canonical_known_vendor(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "智谱" | "智谱AI" | "智谱清言" => return Some("智谱"),
+        "千问" | "通义千问" | "通义" | "阿里云" => return Some("千问"),
+        "豆包" | "字节" | "字节跳动" => return Some("豆包"),
+        "小米" => return Some("小米"),
+        "阶跃星辰" => return Some("StepFun"),
+        "腾讯" | "混元" | "腾讯混元" => return Some("Tencent"),
+        "月之暗面" => return Some("Kimi"),
+        "深度求索" => return Some("DeepSeek"),
+        "百度" | "文心" | "文心一言" => return Some("Baidu"),
+        "零一万物" => return Some("01.AI"),
+        "百灵" => return Some("Bailing"),
+        "百川" => return Some("Baichuan"),
+        "书生" => return Some("InternLM"),
+        _ => {}
+    }
+    let key: String = trimmed
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    match key.as_str() {
+        "anthropic" | "claude" => Some("Anthropic"),
+        "openai" => Some("OpenAI"),
+        "google" | "googlevertex" | "googledeepmind" | "gemini" => Some("Google"),
+        "deepseek" => Some("DeepSeek"),
+        "xai" | "grok" => Some("xAI"),
+        "kimi" | "moonshot" | "moonshotai" | "moonshotaicn" => Some("Kimi"),
+        "minimax" | "minimaxcn" => Some("MiniMax"),
+        "zhipu" | "zhipuai" | "zai" | "bigmodel" | "glm" => Some("智谱"),
+        "qwen" | "alibaba" | "alibabacn" | "alibabacloud" | "dashscope" | "tongyi" => Some("千问"),
+        "doubao" | "volcengine" | "volcenginecn" | "bytedance" | "bytedanceseed" => Some("豆包"),
+        "xiaomi" | "mimo" => Some("小米"),
+        "amazon" | "amazonnova" => Some("Amazon"),
+        "microsoft" | "msft" => Some("Microsoft"),
+        "ibm" | "ibmgranite" => Some("IBM"),
+        "baidu" | "ernie" => Some("Baidu"),
+        "01ai" | "zerooneai" => Some("01.AI"),
+        "mistral" | "mistralai" => Some("Mistral"),
+        "cohere" => Some("Cohere"),
+        "meta" | "metallama" => Some("Meta"),
+        "stepfun" | "stepfunai" => Some("StepFun"),
+        "tencent" | "hunyuan" => Some("Tencent"),
+        "nvidia" => Some("NVIDIA"),
+        "perplexity" => Some("Perplexity"),
+        "longcat" | "meituan" => Some("LongCat"),
+        "ai21" | "ai21labs" => Some("AI21"),
+        "inception" | "inceptionlabs" => Some("Inception"),
+        "bailing" | "inclusionai" => Some("Bailing"),
+        "nousresearch" => Some("NousResearch"),
+        "upstage" => Some("Upstage"),
+        "reka" | "rekaai" => Some("Reka"),
+        "liquid" | "liquidai" => Some("Liquid"),
+        "writer" => Some("Writer"),
+        "allenai" => Some("AllenAI"),
+        "aionlabs" => Some("AionLabs"),
+        "arcee" | "arceeai" => Some("Arcee"),
+        "sakana" | "sakanaai" => Some("Sakana"),
+        "poolside" => Some("Poolside"),
+        "thinkingmachines" => Some("ThinkingMachines"),
+        "morph" => Some("Morph"),
+        "relace" => Some("Relace"),
+        "perceptron" => Some("Perceptron"),
+        "baichuan" => Some("Baichuan"),
+        "internlm" => Some("InternLM"),
+        _ => None,
+    }
+}
+
+fn infer_vendor_from_id(id: &str) -> Option<&'static str> {
+    let normalized = normalize_id(id);
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut bare = normalized.rsplit('/').next().unwrap_or(&normalized);
+    for prefix in [
+        "us.",
+        "eu.",
+        "ap.",
+        "global.",
+        "anthropic.",
+        "amazon.",
+        "meta.",
+        "mistral.",
+        "cohere.",
+        "deepseek.",
+        "google.",
+        "openai.",
+        "qwen.",
+        "moonshot.",
+        "zhipu.",
+        "minimax.",
+    ] {
+        if let Some(rest) = bare.strip_prefix(prefix) {
+            bare = rest;
+        }
+    }
+    let is_openai_o_series = bare.starts_with('o')
+        && bare.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        && matches!(bare.as_bytes().get(2), None | Some(b'-' | b'.' | b'_'));
+    let by_family = if bare.starts_with("claude") {
+        Some("Anthropic")
+    } else if bare.starts_with("gpt-")
+        || bare == "gpt"
+        || bare.starts_with("gpt4")
+        || bare.starts_with("gpt5")
+        || bare.starts_with("gpt6")
+        || bare.starts_with("chatgpt")
+        || bare.starts_with("codex")
+        || is_openai_o_series
+        || bare.starts_with("text-embedding-3")
+        || bare.starts_with("text-embedding-ada")
+        || bare.starts_with("davinci")
+        || bare.starts_with("babbage")
+        || bare.starts_with("whisper")
+        || bare.starts_with("dall-e")
+        || bare.starts_with("sora")
+    {
+        Some("OpenAI")
+    } else if bare.starts_with("gemini")
+        || bare.starts_with("gemma")
+        || bare.starts_with("imagen")
+        || bare.starts_with("veo")
+    {
+        Some("Google")
+    } else if bare.starts_with("deepseek") {
+        Some("DeepSeek")
+    } else if bare.starts_with("grok") {
+        Some("xAI")
+    } else if bare.starts_with("kimi") || bare.starts_with("moonshot") {
+        Some("Kimi")
+    } else if bare.starts_with("minimax") || bare.starts_with("abab") {
+        Some("MiniMax")
+    } else if bare.starts_with("glm-")
+        || bare == "glm"
+        || bare.starts_with("glm4")
+        || bare.starts_with("glm5")
+        || bare.starts_with("chatglm")
+        || bare.starts_with("codegeex")
+        || bare.starts_with("cogview")
+        || bare.starts_with("cogvideo")
+    {
+        Some("智谱")
+    } else if bare.starts_with("qwen")
+        || bare.starts_with("qwq")
+        || bare.starts_with("qvq")
+        || bare.starts_with("wanx")
+        || bare.starts_with("wan2")
+        || bare == "gui-plus"
+        || bare.starts_with("gui-plus-")
+        || matches!(
+            bare,
+            "text-embedding-v1" | "text-embedding-v2" | "text-embedding-v3" | "text-embedding-v4"
+        )
+    {
+        Some("千问")
+    } else if bare.starts_with("doubao")
+        || bare.starts_with("seed-")
+        || bare.starts_with("seed1")
+        || bare.starts_with("seed2")
+    {
+        Some("豆包")
+    } else if bare == "mimo" || bare.starts_with("mimo-") || bare.starts_with("mimo_") {
+        Some("小米")
+    } else if bare.starts_with("amazon-") || bare.starts_with("nova-") || bare.starts_with("titan-")
+    {
+        Some("Amazon")
+    } else if bare.starts_with("phi-")
+        || bare.starts_with("phi3")
+        || bare.starts_with("phi4")
+        || bare.starts_with("wizardlm-")
+    {
+        Some("Microsoft")
+    } else if bare.starts_with("granite-") {
+        Some("IBM")
+    } else if bare.starts_with("ernie-") {
+        Some("Baidu")
+    } else if bare.starts_with("yi-") {
+        Some("01.AI")
+    } else if [
+        "mistral",
+        "codestral",
+        "devstral",
+        "magistral",
+        "mixtral",
+        "ministral",
+        "pixtral",
+        "voxtral",
+        "open-mistral",
+        "open-mixtral",
+    ]
+    .iter()
+    .any(|prefix| bare.starts_with(prefix))
+    {
+        Some("Mistral")
+    } else if bare.starts_with("command-") || bare.starts_with("c4ai-command") {
+        Some("Cohere")
+    } else if bare.starts_with("llama") || bare.starts_with("meta-llama") {
+        Some("Meta")
+    } else if bare.starts_with("step-") || bare.starts_with("stepaudio-") {
+        Some("StepFun")
+    } else if bare.starts_with("hunyuan") {
+        Some("Tencent")
+    } else if bare.starts_with("nemotron") {
+        Some("NVIDIA")
+    } else if bare == "sonar" || bare.starts_with("sonar-") {
+        Some("Perplexity")
+    } else if bare.starts_with("longcat") {
+        Some("LongCat")
+    } else if bare.starts_with("jamba-") {
+        Some("AI21")
+    } else if bare.starts_with("mercury-") {
+        Some("Inception")
+    } else if bare.starts_with("ling-") || bare.starts_with("ring-") {
+        Some("Bailing")
+    } else if bare.starts_with("hermes-") {
+        Some("NousResearch")
+    } else if bare.starts_with("solar-") {
+        Some("Upstage")
+    } else if bare.starts_with("reka-") {
+        Some("Reka")
+    } else if bare.starts_with("lfm-") {
+        Some("Liquid")
+    } else if bare.starts_with("palmyra-") {
+        Some("Writer")
+    } else if bare.starts_with("olmo-") || bare.starts_with("molmo-") {
+        Some("AllenAI")
+    } else if bare.starts_with("aion-") {
+        Some("AionLabs")
+    } else if bare.starts_with("sakana-") {
+        Some("Sakana")
+    } else if bare.starts_with("laguna-") {
+        Some("Poolside")
+    } else if bare == "inkling" || bare.starts_with("inkling-") {
+        Some("ThinkingMachines")
+    } else if bare.starts_with("morph-") {
+        Some("Morph")
+    } else if bare.starts_with("relace-") {
+        Some("Relace")
+    } else if bare.starts_with("perceptron-") {
+        Some("Perceptron")
+    } else if bare.starts_with("baichuan") {
+        Some("Baichuan")
+    } else if bare.starts_with("internlm") {
+        Some("InternLM")
+    } else {
+        None
+    };
+    by_family.or_else(|| {
+        normalized
+            .split_once('/')
+            .and_then(|(namespace, _)| canonical_known_vendor(namespace))
+    })
+}
+
+pub(super) fn provider_fallback_vendor(p: &Provider) -> String {
+    let sub = p.subscription_account_id.as_str();
+    if !sub.is_empty() {
+        return if sub.starts_with("cursor-") {
+            "Cursor 订阅"
+        } else if sub.starts_with("kiro-") {
+            "Kiro 订阅"
+        } else if sub.starts_with("claude-subscription-") {
+            "Claude 订阅"
+        } else if sub.starts_with("copilot-") {
+            "GitHub Copilot 订阅"
+        } else if sub.starts_with("grok-") {
+            "Grok 订阅"
+        } else if sub.starts_with("official-chatgpt") {
+            "ChatGPT 官方登录"
+        } else {
+            "ChatGPT API 授权"
+        }
+        .into();
+    }
+    p.display_name.trim().to_owned()
+}
+
+pub(super) fn resolve_official_vendor(id: &str, fallback: &str) -> String {
+    infer_vendor_from_id(id)
+        .map(str::to_owned)
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+fn extract_row_vendor(row: &Value, id: &str, p: &Provider) -> String {
+    for pointer in ["/vendor", "/capabilities/vendor"] {
+        if let Some(raw) = row
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_generic_vendor(s))
+        {
+            return canonical_known_vendor(raw)
+                .map(str::to_owned)
+                .unwrap_or_else(|| raw.to_owned());
+        }
+    }
+    if let Some(inferred) = infer_vendor_from_id(id) {
+        return inferred.to_owned();
+    }
+    let aggregator = extension::automatic_adapter(&p.adapter);
+    for pointer in ["/provider", "/provider_name", "/organization", "/owned_by"] {
+        if let Some(raw) = row
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_generic_vendor(s))
+        {
+            if let Some(canonical) = canonical_known_vendor(raw) {
+                return canonical.to_owned();
+            }
+            if !aggregator {
+                return raw.to_owned();
+            }
+        }
+    }
+    provider_fallback_vendor(p)
+}
+
+fn resolve_entry_vendor(
+    entry: &mut Value,
+    reference_owner: Option<&str>,
+    fallback_vendor: Option<&str>,
+    force_provider_fallback: bool,
+) {
+    let current = entry["vendor"].as_str().map(str::trim).unwrap_or("");
+    if matches!(current, "已配置" | "导入配置") {
+        return;
+    }
+    if let Some(inferred) = infer_vendor_from_id(text(entry, "id")) {
+        if entry["vendor"].as_str() != Some(inferred) {
+            entry["vendor"] = json!(inferred);
+        }
+        return;
+    }
+    if let Some(canonical) = canonical_known_vendor(current) {
+        if entry["vendor"].as_str() != Some(canonical) {
+            entry["vendor"] = json!(canonical);
+        }
+        return;
+    }
+    if let Some(inferred) = reference_owner.and_then(canonical_known_vendor) {
+        entry["vendor"] = json!(inferred);
+        return;
+    }
+    if let Some(fallback) = fallback_vendor.map(str::trim).filter(|s| !s.is_empty()) {
+        if (current.is_empty() || is_generic_vendor(current) || force_provider_fallback)
+            && entry["vendor"].as_str() != Some(fallback)
+        {
+            entry["vendor"] = json!(fallback);
+        }
+    }
+}
+
+#[cfg(test)]
 fn remote_capability(remote: &Value, source: &str, id: &str) -> Value {
     model_metadata::resolve(remote, source, id)
 }
+#[cfg(test)]
 fn enrich(entry: Value, remote: &Value) -> Value {
-    let models = remote_capability(remote, "modelsDev", text(&entry, "id"));
-    enrich_with_capabilities(entry, remote, models)
+    let id = text(&entry, "id");
+    let models = remote_capability(remote, "modelsDev", id);
+    let reference_owner = model_metadata::resolve_owner(remote, id);
+    enrich_with_capabilities(entry, remote, models, reference_owner, None, false)
 }
 
 fn endpoint_clients(kind: &str) -> Value {
@@ -461,18 +865,66 @@ fn endpoint_clients(kind: &str) -> Value {
     clients
 }
 
+#[cfg(test)]
 fn enrich_models(entries: impl IntoIterator<Item = Value>, remote: &Value) -> Vec<Value> {
+    enrich_models_with_fallback(entries, remote, None, false)
+}
+
+fn enrich_models_for_provider(
+    p: &Provider,
+    entries: impl IntoIterator<Item = Value>,
+    remote: &Value,
+) -> Vec<Value> {
+    let fallback = provider_fallback_vendor(p);
+    let force_provider_fallback =
+        !p.subscription_account_id.is_empty() || extension::automatic_adapter(&p.adapter);
+    enrich_models_with_fallback(
+        entries,
+        remote,
+        (!fallback.is_empty()).then_some(fallback.as_str()),
+        force_provider_fallback,
+    )
+}
+
+fn enrich_models_with_fallback(
+    entries: impl IntoIterator<Item = Value>,
+    remote: &Value,
+    fallback_vendor: Option<&str>,
+    force_provider_fallback: bool,
+) -> Vec<Value> {
     let index = model_metadata::ReferenceIndex::new(remote);
     entries
         .into_iter()
         .map(|entry| {
-            let models = index.capability(text(&entry, "id"));
-            enrich_with_capabilities(entry, remote, models)
+            let id = text(&entry, "id");
+            let models = index.capability(id);
+            let reference_owner = index.owner(id);
+            enrich_with_capabilities(
+                entry,
+                remote,
+                models,
+                reference_owner,
+                fallback_vendor,
+                force_provider_fallback,
+            )
         })
         .collect()
 }
 
-fn enrich_with_capabilities(mut entry: Value, remote: &Value, models: Value) -> Value {
+fn enrich_with_capabilities(
+    mut entry: Value,
+    remote: &Value,
+    models: Value,
+    reference_owner: Option<&str>,
+    fallback_vendor: Option<&str>,
+    force_provider_fallback: bool,
+) -> Value {
+    resolve_entry_vendor(
+        &mut entry,
+        reference_owner,
+        fallback_vendor,
+        force_provider_fallback,
+    );
     // Older Gemini-only caches predate the Responses bridge. Upgrade only the
     // previously assigned client set, never an explicit empty/foreign set.
     if entry["catalogEndpoints"] == json!(["gemini"]) && entry["clients"] == json!(["excel"]) {
@@ -664,6 +1116,15 @@ fn merge(entries: impl IntoIterator<Item = Value>) -> Vec<Value> {
             if entry["protocolsDeclared"] == true {
                 old["protocolsDeclared"] = json!(true);
             }
+            let old_vendor = text(old, "vendor");
+            let new_vendor = text(&entry, "vendor");
+            if !new_vendor.is_empty()
+                && (old_vendor.is_empty()
+                    || (canonical_known_vendor(old_vendor).is_none()
+                        && canonical_known_vendor(new_vendor).is_some()))
+            {
+                old["vendor"] = entry["vendor"].clone();
+            }
             if let Some(cap) = entry["providerCapabilities"].as_object() {
                 if !old["providerCapabilities"].is_object() {
                     old["providerCapabilities"] = json!({});
@@ -771,9 +1232,10 @@ impl Catalog {
         }
         entries
     }
-    fn enrich_subscription(&self, p: &Provider, entries: Value) -> Result<Value> {
+    pub(super) fn enrich_subscription(&self, p: &Provider, entries: Value) -> Result<Value> {
         let remote = model_metadata::cached_capabilities(&self.root)?;
-        let rows = enrich_models(
+        let rows = enrich_models_for_provider(
+            p,
             entries
                 .as_array()
                 .ok_or("订阅模型目录格式无效")?
@@ -800,18 +1262,19 @@ impl Catalog {
                     .as_array()
                     .cloned()
                     .ok_or("模型缓存目录格式无效")?;
-                let entries = self.client_defaults(p, enrich_models(entries, &remote));
+                let entries =
+                    self.client_defaults(p, enrich_models_for_provider(p, entries, &remote));
                 return super::retired_models::overlay(&self.root, p, json!(entries));
             }
         }
         if let Some(cached) = extension::cached_catalog(&self.root, p)? {
             let entries = cached.as_array().cloned().ok_or("模型目录格式无效")?;
-            let entries = self.client_defaults(p, enrich_models(entries, &remote));
+            let entries = self.client_defaults(p, enrich_models_for_provider(p, entries, &remote));
             return Ok(json!(entries));
         }
         let imported = self.imported.get(&p.id).and_then(Value::as_array);
         let entries = imported.into_iter().flatten().filter_map(Value::as_str).map(|id|json!({"id":id,"vendor":"导入配置","catalogEndpoints":[],"protocols":[if p.codex_api_format=="responses"{"openai-responses"}else{&p.codex_api_format}],"protocolsDeclared":false}));
-        let entries = self.client_defaults(p, enrich_models(entries, &remote));
+        let entries = self.client_defaults(p, enrich_models_for_provider(p, entries, &remote));
         super::retired_models::overlay(&self.root, p, json!(entries))
     }
     pub(super) async fn connection_catalog(&self, p: &Provider, network: bool) -> Result<Value> {
@@ -863,7 +1326,8 @@ impl Catalog {
             let page=rows.iter().filter_map(|r|r["id"].as_str().or_else(||r["name"].as_str()).map(|id| {
                 let id=if *kind=="gemini"{id.strip_prefix("models/").unwrap_or(id)}else{id};let declared=protocols(r);
                 let defaults=match *kind {"anthropic"=>json!(["anthropic-messages"]),"gemini"=>json!(["gemini"]),"openai"=>json!(["openai-responses","chat-completions"]),_=>json!([if p.codex_api_format=="responses"{"openai-responses"}else{p.codex_api_format.as_str()}])};
-                let mut entry = json!({"id":id,"vendor":r["owned_by"].as_str().unwrap_or(&p.display_name),"protocols":if declared.is_empty(){defaults}else{json!(declared)},"protocolsDeclared":!declared.is_empty(),"catalogEndpoints":if kind.is_empty(){json!([])}else{json!([kind])},"clients":endpoint_clients(kind)});
+                let vendor = extract_row_vendor(r, id, p);
+                let mut entry = json!({"id":id,"vendor":vendor,"protocols":if declared.is_empty(){defaults}else{json!(declared)},"protocolsDeclared":!declared.is_empty(),"catalogEndpoints":if kind.is_empty(){json!([])}else{json!([kind])},"clients":endpoint_clients(kind)});
                 if *kind == "gemini" {
                     // Google lists embedding/image models at the same endpoint.
                     // An explicit method list must actually offer generation.
@@ -915,7 +1379,7 @@ impl Catalog {
                 format!("模型列表刷新失败：{}", errors.join("；"))
             });
         }
-        let entries = enrich_models(merge(entries), &remote);
+        let entries = enrich_models_for_provider(p, merge(entries), &remote);
         let entries = self.client_defaults(p, entries);
         let entries = super::retired_models::overlay(&self.root, p, json!(entries))?;
         self.publish_catalog(p, entries.as_array().unwrap())?;
@@ -926,7 +1390,7 @@ impl Catalog {
             return Ok(());
         }
         write(&self.cache_path(p),&json!({"version":3,"connectionId":identity(p),"baseUrl":p.base_url,"adapter":p.adapter,"entries":entries}).to_string())?;
-        if self.selected == p.id {
+        if self.selected == p.id && publishes_codex_catalog(p) {
             self.publish_codex_catalog(p, entries, self.trace_enabled)?;
         }
         Ok(())
@@ -940,8 +1404,9 @@ impl Catalog {
         let mut rows = entries.to_vec();
         if !p.codex_model.is_empty() && !rows.iter().any(|r| r["id"] == p.codex_model) {
             let remote = model_metadata::cached_capabilities(&self.root)?;
-            rows.push(enrich(
-                json!({"id":p.codex_model,"vendor":p.display_name}),
+            rows.extend(enrich_models_for_provider(
+                p,
+                [json!({"id":p.codex_model,"vendor":provider_fallback_vendor(p)})],
                 &remote,
             ));
         }
@@ -1002,7 +1467,7 @@ impl Catalog {
 }
 
 impl Pilot {
-    fn catalog_context(&self) -> Catalog {
+    pub(super) fn catalog_context(&self) -> Catalog {
         Catalog {
             root: self.root.clone(),
             codex_home: self.codex_home(),
@@ -1106,13 +1571,21 @@ impl Pilot {
             return Err("连接已更改，未应用迟到目录；请重新加载".into());
         }
         if job.subscription.is_some() {
-            return self.catalog_context().enrich_subscription(current, entries);
+            let enriched = self
+                .catalog_context()
+                .enrich_subscription(current, entries)?;
+            if publishes_codex_catalog(current) {
+                let rows = enriched.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                self.catalog_context().publish_catalog(current, rows)?;
+            }
+            return Ok(enriched);
         }
         // A reference-data refresh is not a user cache repair. Keep validated
         // service facts, but consume the current reference and native defaults.
         let entries = if job.generation != self.catalog_generation {
             let remote = model_metadata::cached_capabilities(&self.root)?;
-            let rows = enrich_models(
+            let rows = enrich_models_for_provider(
+                current,
                 entries
                     .as_array()
                     .ok_or("模型目录格式无效")?
@@ -1182,30 +1655,110 @@ impl CatalogJob {
     }
 }
 
-fn cached_entry(root: &Path, p: &Provider, model: &str) -> Option<Value> {
-    let cache = root.join(format!(
+struct CachedProviderCatalog {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    digest: String,
+    connection_id: String,
+    adapter: String,
+    entries: Vec<Value>,
+    by_id: std::collections::HashMap<String, usize>,
+}
+
+fn provider_catalog_cache(
+) -> &'static std::sync::RwLock<std::collections::HashMap<PathBuf, Arc<CachedProviderCatalog>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<PathBuf, Arc<CachedProviderCatalog>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+pub(super) fn cached_provider_entry(
+    root: &Path,
+    p: &Provider,
+    model: &str,
+    require_adapter: bool,
+) -> Option<Value> {
+    let path = root.join(format!(
         "provider-{}-models.json",
         &storage::digest(p.id.as_bytes())[..24]
     ));
-    let cache = read(&cache)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or(Value::Null);
-    let entry = if cache["connectionId"] == identity(p) {
-        cache["entries"]
-            .as_array()
-            .and_then(|a| a.iter().find(|r| r["id"].as_str() == Some(model)))
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let stable_mtime = modified
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age > std::time::Duration::from_secs(1));
+    let cache_lock = provider_catalog_cache();
+    let cached = if stable_mtime {
+        cache_lock.read().ok().and_then(|map| {
+            map.get(&path)
+                .filter(|c| c.len == len && c.modified == modified)
+                .cloned()
+        })
     } else {
         None
     };
-    entry.cloned()
+    let catalog = match cached {
+        Some(hit) => hit,
+        None => {
+            let source = read(&path).ok()??;
+            let hash = storage::digest(source.as_bytes());
+            if let Some(hit) = cache_lock
+                .read()
+                .ok()
+                .and_then(|map| map.get(&path).filter(|c| c.digest == hash).cloned())
+            {
+                hit
+            } else {
+                let value: Value = serde_json::from_str(&source).ok()?;
+                let entries = value["entries"].as_array().cloned().unwrap_or_default();
+                let mut by_id = std::collections::HashMap::with_capacity(entries.len());
+                for (idx, row) in entries.iter().enumerate() {
+                    if let Some(id) = row["id"].as_str() {
+                        by_id.entry(id.to_owned()).or_insert(idx);
+                    }
+                }
+                let arc = Arc::new(CachedProviderCatalog {
+                    len,
+                    modified,
+                    digest: hash,
+                    connection_id: text(&value, "connectionId").to_owned(),
+                    adapter: text(&value, "adapter").to_owned(),
+                    entries,
+                    by_id,
+                });
+                if let Ok(mut map) = cache_lock.write() {
+                    if map.len() >= 64 {
+                        map.clear();
+                    }
+                    map.insert(path, Arc::clone(&arc));
+                }
+                arc
+            }
+        }
+    };
+    if catalog.connection_id != identity(p) || (require_adapter && catalog.adapter != p.adapter) {
+        return None;
+    }
+    catalog
+        .by_id
+        .get(model)
+        .and_then(|&idx| catalog.entries.get(idx))
+        .cloned()
+}
+
+fn cached_entry(root: &Path, p: &Provider, model: &str) -> Option<Value> {
+    cached_provider_entry(root, p, model, false)
 }
 
 pub(super) fn output_limit(root: &Path, p: &Provider, model: &str) -> Option<u64> {
     // Read the current reference first: a provider catalog can still contain
     // yesterday's limit while metadata has already refreshed.
-    if let Ok(remote) = model_metadata::cached_capabilities(root) {
+    if let Ok(remote) = model_metadata::cached_capabilities_arc(root) {
         if let Some(limit) = model_metadata::resolve(&remote, "modelsDev", model)["maxOutputTokens"]
             .as_u64()
             .filter(|limit| *limit > 0)
@@ -2213,7 +2766,8 @@ mod client_contract_tests {
             "toolCalling":false,"structuredOutput":false,"temperature":true});
         let entry = json!({"id":"exact-model","protocols":["openai-responses"],
             "protocolsDeclared":true,"providerCapabilities":raw});
-        let resolved = enrich_with_capabilities(entry.clone(), &Value::Null, reference);
+        let resolved =
+            enrich_with_capabilities(entry.clone(), &Value::Null, reference, None, None, false);
         assert_eq!(resolved["contextWindow"], 1050000);
         assert_eq!(resolved["maxInputTokens"], 922000);
         assert_eq!(resolved["maxOutputTokens"], 128000);
@@ -2230,11 +2784,21 @@ mod client_contract_tests {
             entry.clone(),
             &Value::Null,
             json!({"vision":false,"inputModalities":["text"],"reasoning":true,"levels":[],"toolCalling":false}),
+            None,
+            None,
+            false,
         );
         assert_eq!(empty["vision"], false);
         assert_eq!(empty["toolCalling"], false);
         assert_eq!(empty["reasoningLevels"], json!([]));
-        let unknown = enrich_with_capabilities(entry, &json!({"modelsDev":[]}), json!({}));
+        let unknown = enrich_with_capabilities(
+            entry,
+            &json!({"modelsDev":[]}),
+            json!({}),
+            None,
+            None,
+            false,
+        );
         assert!(unknown.get("vision").is_none());
         assert!(unknown.get("inputModalities").is_none());
         assert!(unknown.get("reasoningLevels").is_none());
@@ -2242,5 +2806,198 @@ mod client_contract_tests {
             .as_array()
             .unwrap()
             .contains(&json!("vision")));
+    }
+
+    #[test]
+    fn real_vendor_resolution_prefers_model_maker_over_relay_owned_by_and_fallback() {
+        let provider = Provider {
+            display_name: "Relay Service".into(),
+            adapter: "auto".into(),
+            ..Provider::default()
+        };
+        assert_eq!(
+            extract_row_vendor(
+                &json!({"id":"gui-plus","vendor":"千问","owned_by":"relay-llm-hub"}),
+                "gui-plus",
+                &provider
+            ),
+            "千问"
+        );
+        assert_eq!(
+            extract_row_vendor(
+                &json!({"id":"gpt-6.3-astra","vendor":"OpenAI","owned_by":"relay-llm-hub"}),
+                "gpt-6.3-astra",
+                &provider
+            ),
+            "OpenAI"
+        );
+        for (id, expected) in [
+            ("claude-opus-5-5", "Anthropic"),
+            ("us.anthropic.claude-fable-5-1", "Anthropic"),
+            ("gemini-3.5-flash", "Google"),
+            ("gpt-6.1-sol", "OpenAI"),
+            ("codex-auto-review", "OpenAI"),
+            ("o3-mini", "OpenAI"),
+            ("deepseek-v4-pro", "DeepSeek"),
+            ("grok-4.6", "xAI"),
+            ("kimi-k3", "Kimi"),
+            ("MiniMax-M3", "MiniMax"),
+            ("glm-5.3", "智谱"),
+            ("qwen3.8-max", "千问"),
+            ("doubao-seed-2-0-pro", "豆包"),
+            ("mimo-v2.5-pro", "小米"),
+            ("gui-plus", "千问"),
+            ("amazon-ergo", "Amazon"),
+            ("amazon/nova-2-lite-v1", "Amazon"),
+            ("microsoft/phi-4", "Microsoft"),
+            ("ibm-granite/granite-4.2-8b", "IBM"),
+            ("inclusionai/ling-3.0-flash", "Bailing"),
+            ("ernie-4.5-turbo", "Baidu"),
+            ("yi-lightning", "01.AI"),
+            ("nousresearch/hermes-4-405b", "NousResearch"),
+            ("upstage/solar-pro-3", "Upstage"),
+            ("rekaai/reka-flash-3", "Reka"),
+            ("liquid/lfm-2.5-2.6b:free", "Liquid"),
+            ("writer/palmyra-x5", "Writer"),
+            ("mistral-large-4", "Mistral"),
+            ("meta-llama/llama-3.3-70b", "Meta"),
+        ] {
+            assert_eq!(
+                extract_row_vendor(
+                    &json!({"id": id, "owned_by": "relay-llm-hub"}),
+                    id,
+                    &provider
+                ),
+                expected,
+                "{id}"
+            );
+            assert_eq!(
+                extract_row_vendor(&json!({"id": id}), id, &provider),
+                expected,
+                "no owned_by: {id}"
+            );
+        }
+        assert_eq!(
+            extract_row_vendor(
+                &json!({"id":"private-custom","owned_by":"system"}),
+                "private-custom",
+                &provider
+            ),
+            "Relay Service"
+        );
+        assert_eq!(
+            extract_row_vendor(
+                &json!({"id":"private-custom","owned_by":"AcmeLab"}),
+                "private-custom",
+                &provider
+            ),
+            "AcmeLab"
+        );
+
+        let remote = json!({"modelsDev":[{
+            "modelId":"mercury-coder",
+            "providerId":"inception",
+            "canonicalModelId":"inception/mercury-coder",
+            "aliases":["inception/mercury-coder","mercury-coder"],
+            "referencePriority":0,
+            "capability":{"contextWindow":128000}
+        }]});
+        let stale = vec![
+            json!({"id":"claude-opus-5-5","vendor":"Relay Service"}),
+            json!({"id":"claude-sonnet-5-5","vendor":"openai"}),
+            json!({"id":"gpt-6.3-astra","vendor":"relay-llm-hub"}),
+            json!({"id":"mercury-coder","vendor":"relay-llm-hub"}),
+            json!({"id":"gui-plus","vendor":"千问"}),
+            json!({"id":"auto","vendor":"Cursor"}),
+            json!({"id":"gpt-5.4","vendor":"已配置"}),
+            json!({"id":"gpt-5.4","vendor":"导入配置"}),
+        ];
+        let enriched = enrich_models(stale.clone(), &remote);
+        let single: Vec<_> = stale.into_iter().map(|row| enrich(row, &remote)).collect();
+        assert_eq!(enriched, single);
+        let vendors: Vec<_> = enriched
+            .iter()
+            .map(|row| row["vendor"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            vendors,
+            vec![
+                "Anthropic",
+                "Anthropic",
+                "OpenAI",
+                "Inception",
+                "千问",
+                "Cursor",
+                "已配置",
+                "导入配置",
+            ]
+        );
+
+        let merged = merge(vec![
+            json!({"id":"gui-plus","vendor":"Relay Service","protocols":["anthropic-messages"],"catalogEndpoints":["anthropic"],"clients":["claude"]}),
+            json!({"id":"gui-plus","vendor":"千问","protocols":["chat-completions"],"catalogEndpoints":["openai"],"clients":["codex"]}),
+        ]);
+        assert_eq!(merged[0]["vendor"], "千问");
+
+        // Dynamic selected-provider fallback: unknown models fall back to the
+        // currently selected provider (including official subscription channels),
+        // never a hard-coded service name.
+        let chatgpt_official = Provider {
+            display_name: "Personal Account".into(),
+            subscription_account_id: "official-chatgpt-1".into(),
+            ..Provider::default()
+        };
+        assert_eq!(
+            provider_fallback_vendor(&chatgpt_official),
+            "ChatGPT 官方登录"
+        );
+        let chatgpt_rows = enrich_models_for_provider(
+            &chatgpt_official,
+            vec![
+                json!({"id":"gpt-6-astra","vendor":"ChatGPT 官方登录"}),
+                json!({"id":"experimental-router","vendor":"OpenAI"}),
+                json!({"id":"custom-preview","vendor":""}),
+            ],
+            &json!({"modelsDev":[]}),
+        );
+        assert_eq!(chatgpt_rows[0]["vendor"], "OpenAI");
+        assert_eq!(chatgpt_rows[1]["vendor"], "OpenAI");
+        assert_eq!(chatgpt_rows[2]["vendor"], "ChatGPT 官方登录");
+
+        let kiro = Provider {
+            display_name: "Kiro".into(),
+            subscription_account_id: "kiro-1".into(),
+            ..Provider::default()
+        };
+        let kiro_rows = enrich_models_for_provider(
+            &kiro,
+            vec![
+                json!({"id":"auto","vendor":"Kiro"}),
+                json!({"id":"amazon-ergo","vendor":"Kiro"}),
+                json!({"id":"claude-opus-5.5","vendor":"Kiro"}),
+            ],
+            &json!({"modelsDev":[]}),
+        );
+        assert_eq!(kiro_rows[0]["vendor"], "Kiro 订阅");
+        assert_eq!(kiro_rows[1]["vendor"], "Amazon");
+        assert_eq!(kiro_rows[2]["vendor"], "Anthropic");
+
+        let custom_api = Provider {
+            display_name: "我的自建中转".into(),
+            adapter: "chat-completions".into(),
+            ..Provider::default()
+        };
+        let custom_rows = enrich_models_for_provider(
+            &custom_api,
+            vec![
+                json!({"id":"openrouter/auto","vendor":"openrouter"}),
+                json!({"id":"unknown-model","vendor":"system"}),
+                json!({"id":"deepseek-v4-pro","vendor":"system"}),
+            ],
+            &json!({"modelsDev":[]}),
+        );
+        assert_eq!(custom_rows[0]["vendor"], "我的自建中转");
+        assert_eq!(custom_rows[1]["vendor"], "我的自建中转");
+        assert_eq!(custom_rows[2]["vendor"], "DeepSeek");
     }
 }

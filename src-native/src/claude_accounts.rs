@@ -54,6 +54,10 @@ impl ClaudeAccounts {
             .await
             .map_err(|_| "读取 Claude 额度失败")?;
         if !response.status().is_success() {
+            if response.status().as_u16() == 401 {
+                self.mark_signed_out(id).await;
+                return Err("Claude 账号登录已失效，请重新登录".into());
+            }
             return Err(format!(
                 "读取 Claude 额度失败（HTTP {}）",
                 response.status().as_u16()
@@ -63,6 +67,18 @@ impl ClaudeAccounts {
             .json()
             .await
             .map_err(|_| "Claude 额度格式无法识别".into())
+    }
+    async fn mark_signed_out(&self, id: &str) {
+        let mut accounts = self.accounts.lock().await;
+        let mut next = accounts.clone();
+        if let Some(account) = next.iter_mut().find(|a| a.id == id) {
+            if !account.signed_out {
+                account.signed_out = true;
+                if self.save(&next).is_ok() {
+                    *accounts = next;
+                }
+            }
+        }
     }
     pub fn open(root: &Path, test: bool, base: &str) -> Result<Self> {
         let path = root.join("claude-subscription-accounts.json");
@@ -462,7 +478,16 @@ impl ClaudeAccounts {
             };
             match outcome {
                 Ok(mut account) => {
-                    if old.is_none() {
+                    let matched = old.or_else(|| {
+                        accounts
+                            .iter()
+                            .find(|a| a.email.eq_ignore_ascii_case(&account.email))
+                            .cloned()
+                    });
+                    if let Some(prev) = &matched {
+                        account.id = prev.id.clone();
+                        account.label = prev.label.clone();
+                    } else {
                         account.label = format!("Claude-{}", accounts.len() + 1);
                     }
                     let mut next = accounts.clone();
@@ -473,8 +498,8 @@ impl ClaudeAccounts {
                             *accounts = next;
                             flow.status = "complete".into();
                             flow.account_id = account.id;
-                            if let Some(old) = old {
-                                engine.clear_home(&old.directory);
+                            if let Some(prev) = matched {
+                                engine.clear_home(&prev.directory);
                             }
                         }
                         Err(error) => {
@@ -532,16 +557,31 @@ impl ClaudeAccounts {
         if accounts[index].signed_out {
             return Err("Claude 账号需要重新登录".into());
         }
-        let (mut value, keychain) = self.credentials(&accounts[index].directory)?;
+        let (mut value, keychain) = match self.credentials(&accounts[index].directory) {
+            Ok(creds) => creds,
+            Err(error) => {
+                if error == "Claude 账号需要重新登录" {
+                    let mut next = accounts.clone();
+                    next[index].signed_out = true;
+                    let _ = self.save(&next);
+                    *accounts = next;
+                }
+                return Err(error);
+            }
+        };
         let oauth = &value["claudeAiOauth"];
         if oauth["expiresAt"].as_u64().unwrap_or(0) < millis() as u64 + 60000 {
             let refresh = text(oauth, "refreshToken");
             if refresh.is_empty() {
+                let mut next = accounts.clone();
+                next[index].signed_out = true;
+                let _ = self.save(&next);
+                *accounts = next;
                 return Err("Claude 账号需要重新登录".into());
             }
             let response=self.client.post(&self.token_url).json(&json!({"grant_type":"refresh_token","refresh_token":refresh,"client_id":CLIENT_ID})).send().await.map_err(|_|"Claude 授权刷新连接失败")?;
             if !response.status().is_success() {
-                if [400, 401].contains(&response.status().as_u16()) {
+                if [400, 401, 403].contains(&response.status().as_u16()) {
                     let mut next = accounts.clone();
                     next[index].signed_out = true;
                     self.save(&next)?;
@@ -567,6 +607,10 @@ impl ClaudeAccounts {
         }
         let token = text(&value["claudeAiOauth"], "accessToken");
         if token.is_empty() {
+            let mut next = accounts.clone();
+            next[index].signed_out = true;
+            let _ = self.save(&next);
+            *accounts = next;
             return Err("Claude 账号需要重新登录".into());
         }
         Ok(token.into())

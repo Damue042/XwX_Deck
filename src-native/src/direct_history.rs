@@ -269,8 +269,14 @@ fn legacy_threads(home: &Path) -> Result<std::collections::HashMap<String, Strin
 
 impl Pilot {
     pub(in crate::core) fn repair_direct_threads(&self) -> Result<()> {
+        if self.settings.client_enabled["codex"] == false {
+            return Ok(());
+        }
+        self.repair_direct_threads_now()
+    }
+    pub(in crate::core) fn repair_direct_threads_now(&self) -> Result<()> {
         let dir = self.root.join("continuations");
-        if self.settings.client_enabled["codex"] == false || !dir.try_exists().map_err(err)? {
+        if !dir.try_exists().map_err(err)? {
             return Ok(());
         }
         let direct = self

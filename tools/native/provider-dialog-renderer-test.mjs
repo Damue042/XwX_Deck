@@ -16,7 +16,7 @@ const entry=resolve(base,'src/renderer/features/settings/AddConfigurationDialog.
 const result=await esbuild.build({stdin:{contents:"export {AddConfigurationDialog} from './src/renderer/features/settings/AddConfigurationDialog';export {setupWebsitesFor} from './src/shared/setupWebsites';",resolveDir:base},bundle:true,platform:'node',format:'cjs',write:false,alias:{'@':resolve(base,'src/renderer')},external:['react','react/*','react-dom','react-dom/*'],plugins:[{name:'dialog-fixture',setup(build){
  build.onResolve({filter:/^@\/(bridge\/store|lib\/i18n|lib\/toast)$/},args=>({path:args.path,namespace:'fixture'}));
  build.onResolve({filter:/^\.\/(EnhancementsPanel|SubscriptionAccountsPanel|ImportConfigurations)$/},args=>args.importer===entry?{path:args.path,namespace:'fixture'}:undefined);
- build.onLoad({filter:/.*/,namespace:'fixture'},args=>({loader:'js',contents:args.path.endsWith('store')?'export const useBridge=()=>globalThis.__providerDialogFixture':args.path.endsWith('i18n')?'export const t=(s,...args)=>s.replace(/\\{(\\d+)\\}/g,(_,n)=>args[n]??_);export const getLanguage=()=>"zh-CN";export const useLanguage=()=>{}':args.path.endsWith('toast')?'export const showToast=(...v)=>globalThis.__providerDialogFixture.notices.push(["success",...v]);export const showErrorToast=(...v)=>globalThis.__providerDialogFixture.notices.push(["error",...v]);':`import React from 'react';export const ${args.path.slice(2)}=()=>React.createElement('div',{'data-fixture-panel':'${args.path.slice(2)}'},'${args.path.slice(2)}');`}));
+ build.onLoad({filter:/.*/,namespace:'fixture'},args=>({loader:'js',contents:args.path.endsWith('store')?'export const useBridge=()=>globalThis.__providerDialogFixture':args.path.endsWith('i18n')?'export const t=(s,...args)=>s.replace(/\\{(\\d+)\\}/g,(_,n)=>args[n]??_);export const getLanguage=()=>"zh-CN";export const useLanguage=()=>{}':args.path.endsWith('toast')?'export const showToast=(...v)=>globalThis.__providerDialogFixture.notices.push(["success",...v]);export const showErrorToast=(...v)=>globalThis.__providerDialogFixture.notices.push(["error",...v]);export const openConfiguration=()=>{};export const openDiagnosticFeedback=()=>{};':`import React from 'react';export const ${args.path.slice(2)}=()=>React.createElement('div',{'data-fixture-panel':'${args.path.slice(2)}'},'${args.path.slice(2)}');`}));
 }}]});
 const mod={exports:{}};new Function('require','module','exports',result.outputFiles[0].text)(require,mod,mod.exports);const {AddConfigurationDialog,setupWebsitesFor}=mod.exports;
 globalThis.__providerDialogFixture.api.setupWebsites=setupWebsitesFor('darwin','arm64');
@@ -32,7 +32,9 @@ try{
  await click('.configuration-choice:not([data-service]):not([data-saved-provider])');assert.ok(document.querySelector('[data-fixture-panel="EnhancementsPanel"]'));
  await click('.configuration-management-actions button');await click('[data-service="custom"]');assert.ok(document.querySelector('#custom-editor'));assert.equal(document.querySelector('[data-fixture-panel="EnhancementsPanel"]'),null);
  await act(async()=>root.unmount());root=createRoot(document.getElementById('root'));await act(async()=>root.render(React.createElement(Harness,{initial:'saved'})));await flush();assert.ok(document.querySelector('[data-fixture-panel="EnhancementsPanel"]'));await click('.configuration-management-actions button');await click('[data-service="custom"]');assert.ok(document.querySelector('#custom-editor'));
- await click('#configuration-clients-tab');await click('[data-client-download="codex"]');
+ await click('#configuration-clients-tab');
+ assert.equal(document.querySelector('#configuration-clients input[type="search"]'),null,'client grid stays free of search input');
+ await click('[data-client-download="codex"]');
  const link=label=>document.querySelector(`#configuration-clients [aria-label="${label}"]`);
  assert.ok(link('ChatGPT Desktop 官网入口'));assert.equal(link('ChatGPT Desktop 官网入口').href,'https://learn.chatgpt.com/docs/app');
  assert.ok([...document.querySelectorAll('#configuration-clients details')].every(item=>!item.open));
@@ -49,6 +51,14 @@ try{
  checks.push('unverified clients stay outside management while Goose retains its official installation instructions');
  await click('[data-client-download="qwen-code"]');assert.equal(document.querySelectorAll('#configuration-clients .setup-card-download-groups').length,1);assert.equal(link('Qwen Code CLI 安装说明').href,'https://qwen.ai/qwencode');assert.equal(document.querySelector('#configuration-clients h4').textContent,'Qwen Code CLI');await click('#configuration-clients [aria-label="Qwen Code CLI 安装说明"]');assert.equal(opened.at(-1),'download-qwen-code');
  checks.push('Qwen Code exposes a single real terminal installation entry without inventing a Desktop app');
+ await click('[data-client-download="antigravity-cli"]');
+ assert.equal(document.querySelectorAll('#configuration-clients .setup-card-download-groups').length,2);
+ assert.equal(link('Antigravity Desktop 官网入口').href,'https://antigravity.google/download');
+ assert.equal(link('Antigravity CLI 安装说明').href,'https://www.antigravity.google/docs/cli/install/');
+ await click('#configuration-clients [aria-label="Antigravity Desktop 官网入口"]');assert.equal(opened.at(-1),'download-antigravity-cli');
+ await click('#configuration-clients [aria-label="Antigravity CLI 安装说明"]');assert.equal(opened.at(-1),'antigravity-cli-official');
+ assert.equal(document.querySelector('#configuration-clients input[type="search"]'),null,'client management browses the full list without a search box');
+ checks.push('Antigravity exposes both Desktop and CLI download entries under the unified product item and client management keeps the list free of search boxes');
  await click('[data-client-download="opencode"]');
  for(const [platform,arch,site]of [['Windows','x64','opencode-windows-x64-download'],['Windows','ARM64','opencode-windows-arm64-download'],['Mac','Apple Silicon','opencode-mac-arm64-download'],['Mac','Intel','opencode-mac-x64-download']]){
   const label=`${platform} ${arch} Desktop 官方下载`;assert.equal(link(label).href,globalThis.__providerDialogFixture.api.setupWebsites[site]);await click(`#configuration-clients [aria-label="${label}"]`);assert.equal(opened.at(-1),site);

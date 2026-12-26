@@ -10,72 +10,88 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const STEP_TOOLS: [&str; 11] = [
+pub(super) const STEP_TOOLS: [&str; 11] = [
     "tap", "hold", "swipe", "drag", "type", "input", "press", "home", "back", "open", "wait",
 ];
 
-pub(crate) fn definitions() -> Vec<Value> {
-    let text = json!({"type":"string","minLength":1});
-    let flag = json!({"type":"boolean"});
-    let ms = json!({"type":"integer","minimum":0,"maximum":60000});
-    let element =
-        json!({"type":"integer","minimum":1,"description":"屏幕列表中的元素编号，e5 填 5"});
-    let at = json!({"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"],"additionalProperties":false});
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
-        json!({
-            "name": name,
-            "description": description,
-            "inputSchema": {
-                "type": "object",
-                "properties": properties,
-                "required": required,
-                "additionalProperties": false,
+const BASE_TOOLS_JSON: &str = r#"[
+{"name":"begin","description":"开始一个任务并返回当前屏幕。task 是显示给用户的一句话；app 填 Android 应用包名时先打开该应用。","inputSchema":{"type":"object","properties":{"task":{"type":"string","minLength":1},"app":{"type":"string","minLength":1},"activity":{"type":"string","minLength":1}},"required":["task"],"additionalProperties":false}},
+{"name":"screen","description":"读取当前屏幕。每行一个元素，形如 e5 TextView「通用」(540,812)，坐标单位为像素。image 为 true 时附带截图；wait_ms 先等待页面加载。","inputSchema":{"type":"object","properties":{"image":{"type":"boolean"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":[],"additionalProperties":false}},
+{"name":"tap","description":"点击元素或坐标，hold 为 true 时长按约 0.8 秒。返回新屏幕。","inputSchema":{"type":"object","properties":{"element":{"type":"integer","minimum":1,"description":"屏幕列表中的元素编号，e5 填 5"},"x":{"type":"number"},"y":{"type":"number"},"hold":{"type":"boolean"},"duration_ms":{"type":"integer","minimum":0,"maximum":60000},"wait_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":[],"additionalProperties":false}},
+{"name":"swipe","description":"滑动。direction 是手指移动的方向，up 会看到下方内容；可用 element 限定在某个元素内，或直接给出 from 和 to。","inputSchema":{"type":"object","properties":{"direction":{"enum":["up","down","left","right"]},"element":{"type":"integer","minimum":1,"description":"屏幕列表中的元素编号，e5 填 5"},"from":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"],"additionalProperties":false},"to":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"],"additionalProperties":false},"duration_ms":{"type":"integer","minimum":0,"maximum":60000},"wait_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":[],"additionalProperties":false}},
+{"name":"drag","description":"按住起点，移动到 to 后松开，用于拖放和滑块。起点为 element 或 from。","inputSchema":{"type":"object","properties":{"element":{"type":"integer","minimum":1,"description":"屏幕列表中的元素编号，e5 填 5"},"from":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"],"additionalProperties":false},"to":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"],"additionalProperties":false},"hold_ms":{"type":"integer","minimum":0,"maximum":60000},"duration_ms":{"type":"integer","minimum":0,"maximum":60000},"wait_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":["to"],"additionalProperties":false}},
+{"name":"zoom","description":"缩放当前页面。scale 大于 1 放大，小于 1 缩小。","inputSchema":{"type":"object","properties":{"scale":{"type":"number","exclusiveMinimum":0},"wait_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":["scale"],"additionalProperties":false}},
+{"name":"type","description":"在 element 或当前焦点输入框中输入文字（支持中文与特殊符号）。默认替换原有文字，append 为 true 时追加；enter 为 true 时输入后回车。","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"element":{"type":"integer","minimum":1,"description":"屏幕列表中的元素编号，e5 填 5"},"append":{"type":"boolean"},"enter":{"type":"boolean"},"submit":{"type":"boolean"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":["text"],"additionalProperties":false}},
+{"name":"press","description":"按键：home、back、enter、delete、volume_up、volume_down 或 recent。","inputSchema":{"type":"object","properties":{"key":{"enum":["home","back","enter","delete","volume_up","volume_down","recent"]},"wait_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":["key"],"additionalProperties":false}},
+{"name":"open","description":"打开应用（填包名或 包名/Activity）或链接（https:// 或应用 Scheme），返回新屏幕。","inputSchema":{"type":"object","properties":{"target":{"type":"string","minLength":1},"wait_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":["target"],"additionalProperties":false}},
+{"name":"apps","description":"列出已安装的 Android 应用包名，filter 按包名筛选。","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}},"required":[],"additionalProperties":false}},
+{"name":"app_state","description":"查询应用是否在运行；quit 为 true 时强制结束该应用。","inputSchema":{"type":"object","properties":{"app":{"type":"string","minLength":1},"quit":{"type":"boolean"}},"required":["app"],"additionalProperties":false}},
+{"name":"wait","description":"等待 texts 中任一文字出现，gone 为 true 时等待全部消失。最长 45 秒，返回屏幕。","inputSchema":{"type":"object","properties":{"texts":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"gone":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":["texts"],"additionalProperties":false}},
+{"name":"device","description":"读取机型、Android 版本、屏幕方向和前台应用；rotate 切换屏幕方向。","inputSchema":{"type":"object","properties":{"rotate":{"enum":["portrait","landscape_left","landscape_right"]}},"required":[],"additionalProperties":false}},
+{"name":"steps","description":"按顺序执行最多 50 步，遇到失败即停止。每步为 {\"tool\": 名称, \"args\": {...}}，可用 tap、hold、swipe、drag、type、input、press、home、back、open 和 wait。","inputSchema":{"type":"object","properties":{"steps":{"type":"array","maxItems":50,"items":{"type":"object","properties":{"tool":{"enum":["tap","hold","swipe","drag","type","input","press","home","back","open","wait"]},"args":{"type":"object"}},"required":["tool"]}}},"required":["steps"],"additionalProperties":false}},
+{"name":"ask","description":"在 XwX Deck 中请用户确认，返回 approved 或 declined，以及用户的备注。它本身不授予任何权限。最多等待 45 秒，用户未回应时返回 ask_id，用相同参数加上 ask_id 再调用一次即可继续等待。","inputSchema":{"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":300},"details":{"type":"string","maxLength":2000},"ask_id":{"type":"string","minLength":1}},"required":["question"],"additionalProperties":false}},
+{"name":"hand_over","description":"请用户在手机上亲自操作，例如登录、输入验证码或解锁。用户在 XwX Deck 中交还后，返回备注和新屏幕。等待规则与 ask 相同。","inputSchema":{"type":"object","properties":{"reason":{"type":"string","minLength":1,"maxLength":300},"ask_id":{"type":"string","minLength":1}},"required":["reason"],"additionalProperties":false}},
+{"name":"finish","description":"结束任务并释放手机，summary 写本次结果。","inputSchema":{"type":"object","properties":{"summary":{"type":"string"}},"required":[],"additionalProperties":false}}
+]"#;
+
+pub(super) fn tool_definitions(is_harmony: bool) -> Vec<Value> {
+    let mut tools: Vec<Value> = serde_json::from_str(BASE_TOOLS_JSON).expect("static mcp tools");
+    if is_harmony {
+        for tool in &mut tools {
+            match tool["name"].as_str().unwrap_or("") {
+                "begin" => {
+                    tool["description"] = Value::String("开始一个任务并返回当前屏幕。task 是显示给用户的一句话；app 填鸿蒙应用 Bundle Name 时先打开该应用。".into());
+                    tool["inputSchema"]["properties"]["ability"] =
+                        json!({"type": "string", "minLength": 1});
+                }
+                "screen" => {
+                    tool["description"] = Value::String("读取当前屏幕。每行一个元素，形如 e5 Text「通用」(540,812)，坐标单位为像素。image 为 true 时附带截图；wait_ms 先等待页面加载。".into());
+                }
+                "open" => {
+                    tool["description"] = Value::String("打开应用（填 Bundle Name 或 BundleName/AbilityName）或链接（https:// 或应用 Scheme），返回新屏幕。".into());
+                }
+                "apps" => {
+                    tool["description"] = Value::String(
+                        "列出已安装的鸿蒙应用 Bundle Name，filter 按名称筛选。".into(),
+                    );
+                }
+                "device" => {
+                    tool["description"] =
+                        Value::String("读取机型、HarmonyOS 版本、屏幕方向和前台应用。".into());
+                }
+                _ => {}
             }
-        })
-    };
-    vec![
-        tool("begin", "开始一个任务并返回当前屏幕。task 是显示给用户的一句话；app 填 Android 应用包名时先打开该应用。", json!({"task":text,"app":text,"activity":text}), &["task"]),
-        tool("screen", "读取当前屏幕。每行一个元素，形如 e5 TextView「通用」(540,812)，坐标单位为像素。image 为 true 时附带截图；wait_ms 先等待页面加载。", json!({"image":flag,"wait_ms":ms}), &[]),
-        tool("tap", "点击元素或坐标，hold 为 true 时长按约 0.8 秒。返回新屏幕。", json!({"element":element,"x":{"type":"number"},"y":{"type":"number"},"hold":flag,"duration_ms":ms,"wait_ms":ms}), &[]),
-        tool("swipe", "滑动。direction 是手指移动的方向，up 会看到下方内容；可用 element 限定在某个元素内，或直接给出 from 和 to。", json!({"direction":{"enum":["up","down","left","right"]},"element":element,"from":at,"to":at,"duration_ms":ms,"wait_ms":ms}), &[]),
-        tool("drag", "按住起点，移动到 to 后松开，用于拖放和滑块。起点为 element 或 from。", json!({"element":element,"from":at,"to":at,"hold_ms":ms,"duration_ms":ms,"wait_ms":ms}), &["to"]),
-        tool("zoom", "缩放当前页面。scale 大于 1 放大，小于 1 缩小。", json!({"scale":{"type":"number","exclusiveMinimum":0},"wait_ms":ms}), &["scale"]),
-        tool("type", "在 element 或当前焦点输入框中输入文字（支持中文与特殊符号）。默认替换原有文字，append 为 true 时追加；enter 为 true 时输入后回车。", json!({"text":{"type":"string"},"element":element,"append":flag,"enter":flag,"submit":flag,"wait_ms":ms}), &["text"]),
-        tool("press", "按键：home、back、enter、delete、volume_up、volume_down 或 recent。", json!({"key":{"enum":["home","back","enter","delete","volume_up","volume_down","recent"]},"wait_ms":ms}), &["key"]),
-        tool("open", "打开应用（填包名或 包名/Activity）或链接（https:// 或应用 Scheme），返回新屏幕。", json!({"target":text,"wait_ms":ms}), &["target"]),
-        tool("apps", "列出已安装的 Android 应用包名，filter 按包名筛选。", json!({"filter":{"type":"string"}}), &[]),
-        tool("app_state", "查询应用是否在运行；quit 为 true 时强制结束该应用。", json!({"app":text,"quit":flag}), &["app"]),
-        tool("wait", "等待 texts 中任一文字出现，gone 为 true 时等待全部消失。最长 45 秒，返回屏幕。", json!({"texts":{"type":"array","items":text,"minItems":1},"gone":flag,"timeout_ms":ms}), &["texts"]),
-        tool("device", "读取机型、Android 版本、屏幕方向和前台应用；rotate 切换屏幕方向。", json!({"rotate":{"enum":["portrait","landscape_left","landscape_right"]}}), &[]),
-        tool("steps", "按顺序执行最多 50 步，遇到失败即停止。每步为 {\"tool\": 名称, \"args\": {...}}，可用 tap、hold、swipe、drag、type、input、press、home、back、open 和 wait。", json!({"steps":{"type":"array","maxItems":50,"items":{"type":"object","properties":{"tool":{"enum":STEP_TOOLS},"args":{"type":"object"}},"required":["tool"]}}}), &["steps"]),
-        tool("ask", "在 XwX Deck 中请用户确认，返回 approved 或 declined，以及用户的备注。它本身不授予任何权限。最多等待 45 秒，用户未回应时返回 ask_id，用相同参数加上 ask_id 再调用一次即可继续等待。", json!({"question":{"type":"string","minLength":1,"maxLength":300},"details":{"type":"string","maxLength":2000},"ask_id":text}), &["question"]),
-        tool("hand_over", "请用户在手机上亲自操作，例如登录、输入验证码或解锁。用户在 XwX Deck 中交还后，返回备注和新屏幕。等待规则与 ask 相同。", json!({"reason":{"type":"string","minLength":1,"maxLength":300},"ask_id":text}), &["reason"]),
-        tool("finish", "结束任务并释放手机，summary 写本次结果。", json!({"summary":{"type":"string"}}), &[]),
-    ]
+        }
+    }
+    tools
+}
+
+pub(crate) fn definitions() -> Vec<Value> {
+    tool_definitions(false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+pub(super) struct Rect {
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) w: i32,
+    pub(super) h: i32,
 }
 
 impl Rect {
-    fn center(&self) -> (i32, i32) {
+    pub(super) fn center(&self) -> (i32, i32) {
         (self.x + self.w / 2, self.y + self.h / 2)
     }
 }
 
-fn parse_bounds(raw: &str) -> Option<Rect> {
-    let rest = raw.strip_prefix('[')?;
+pub(super) fn parse_bounds(raw: &str) -> Option<Rect> {
+    let rest = raw.trim().strip_prefix('[')?;
     let (first, second) = rest.split_once("][")?;
     let second = second.strip_suffix(']')?;
     let (x1, y1) = first.split_once(',')?;
     let (x2, y2) = second.split_once(',')?;
-    let (x1, y1): (i32, i32) = (x1.parse().ok()?, y1.parse().ok()?);
-    let (x2, y2): (i32, i32) = (x2.parse().ok()?, y2.parse().ok()?);
+    let (x1, y1): (i32, i32) = (x1.trim().parse().ok()?, y1.trim().parse().ok()?);
+    let (x2, y2): (i32, i32) = (x2.trim().parse().ok()?, y2.trim().parse().ok()?);
     let (w, h) = (x2 - x1, y2 - y1);
     (w >= 2 && h >= 2).then_some(Rect { x: x1, y: y1, w, h })
 }
@@ -335,15 +351,15 @@ fn valid_package(pkg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/'))
 }
 
-fn arg_f64(args: &Value, key: &str) -> Option<f64> {
+pub(super) fn arg_f64(args: &Value, key: &str) -> Option<f64> {
     args[key].as_f64().filter(|v| v.is_finite())
 }
 
-fn wait_duration(args: &Value, default_ms: u64) -> Duration {
+pub(super) fn wait_duration(args: &Value, default_ms: u64) -> Duration {
     Duration::from_millis(args["wait_ms"].as_u64().unwrap_or(default_ms).min(10000))
 }
 
-fn text_content(s: String) -> Value {
+pub(super) fn text_content(s: String) -> Value {
     json!({"content":[{"type":"text","text":s}]})
 }
 

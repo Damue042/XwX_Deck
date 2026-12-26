@@ -23,6 +23,32 @@ pub fn request(udid: &str) -> Result<&'static str> {
     })
 }
 
+pub fn product_version(udid: &str) -> Result<String> {
+    with_wired_device(udid, |md, device, connected| unsafe {
+        if connected != 0 {
+            return Err(format!("无法连接 USB 设备（0x{connected:08X}）").into());
+        }
+        let start: Symbol<Operation> = md.get(b"AMDeviceStartSession")?;
+        let stop: Symbol<Operation> = md.get(b"AMDeviceStopSession")?;
+        let read: Symbol<unsafe extern "C" fn(Device, CFStringRef, CFStringRef) -> CFTypeRef> =
+            md.get(b"AMDeviceCopyValue")?;
+        let status = start(device);
+        if status != 0 {
+            return Err(format!("无法读取已信任设备的 iOS 版本（0x{status:08X}）").into());
+        }
+        let key = CFString::new("ProductVersion");
+        let value = read(device, std::ptr::null(), key.as_concrete_TypeRef());
+        stop(device);
+        if value.is_null() {
+            return Err("手机未返回 iOS 版本".into());
+        }
+        CFType::wrap_under_create_rule(value)
+            .downcast::<CFString>()
+            .map(|version| version.to_string())
+            .ok_or_else(|| "手机返回的 iOS 版本无效".into())
+    })
+}
+
 pub fn enable_wireless(udid: &str) -> Result<&'static str> {
     with_wired_device(udid, |md, device, connected| unsafe {
         if connected != 0 {
@@ -88,10 +114,10 @@ fn enable_if_needed(
     }
 }
 
-fn with_wired_device(
+fn with_wired_device<T>(
     udid: &str,
-    operation: impl FnOnce(&Library, Device, u32) -> Result<&'static str>,
-) -> Result<&'static str> {
+    operation: impl FnOnce(&Library, Device, u32) -> Result<T>,
+) -> Result<T> {
     crate::identifier(udid)?;
     // Load only Apple's system framework, and handle missing symbols as ordinary errors.
     unsafe {

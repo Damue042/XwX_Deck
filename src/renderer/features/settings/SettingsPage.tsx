@@ -4,22 +4,74 @@ import { changeLanguage, useLanguage, type Language, t } from '@/lib/i18n';
 import { ProvidersPanel } from './ProvidersPanel';
 import { DEFAULT_TRACE_LIMIT_GB, DEFAULT_TRACE_AUTO_CLEANUP } from '../../../shared/traceDefaults';
 import * as React from 'react';
-import { Pencil, ChevronRight, ArrowDownToLine, Check, LoaderCircle, Plus } from 'lucide-react';
+import { Pencil, ChevronRight, Plus } from 'lucide-react';
 import type { XwXDeckRuntimeState, XwXDeckUpdateState } from '@/bridge/types';
 import { useBridge } from '@/bridge/store';
 import { isDesktop } from '@/bridge/api';
 import { openConfiguration, showErrorToast, showToast } from '@/lib/toast';
 import { updateFailureDescription } from '../../../shared/updateFeedback';
 import { useConfirm, useConfirmChecked } from '@/components/ui/confirm-dialog';
-import { hostFromUrl, isValidServiceUrl } from '@/lib/utils';
 import { Toggle } from '@/features/shell/Toggle';
 import { Meter } from '@/components/ui/meter';
-import { Badge } from '@/components/ui/badge';
 import { RepairCenterSheet } from '@/features/settings/RepairCenterSheet';
 import { BackupHistorySheet } from '@/features/settings/BackupHistorySheet';
+import { OPEN_RELEASE_NOTES_EVENT, ReleaseNotesSheet } from '@/features/settings/ReleaseNotesSheet';
 import { announceAvailableUpdate } from '@/features/shell/UpdateNotification';
 import { useRememberedExpansion } from '@/lib/useRememberedExpansion';
+import { collectFollowingSiblings, useDisclosureMotion } from '@/lib/motion';
 import { LanguagePicker } from './LanguagePicker';
+
+const RING_RADIUS = 5.9;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+function UpdateAvailableIcon(): React.ReactElement {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="8" cy="8" r="6.1" />
+      <path d="M8 10.75V5.65" />
+      <path d="M5.75 7.75 8 5.5 10.25 7.75" />
+    </svg>
+  );
+}
+
+function UpdateProgressRing({ percent }: { percent: number }): React.ReactElement {
+  const clamped = Math.max(5, Math.min(100, percent));
+  const offset = RING_CIRCUMFERENCE * (1 - clamped / 100);
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <circle cx="8" cy="8" r={RING_RADIUS} stroke="currentColor" strokeOpacity="0.22" strokeWidth="1.75" />
+      <circle
+        cx="8"
+        cy="8"
+        r={RING_RADIUS}
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeDasharray={RING_CIRCUMFERENCE.toFixed(2)}
+        strokeDashoffset={offset.toFixed(2)}
+        transform="rotate(-90 8 8)"
+      />
+    </svg>
+  );
+}
+
+function UpdateReadyIcon(): React.ReactElement {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72" />
+      <path d="M13.5 2.85v2.8h-2.8" />
+    </svg>
+  );
+}
+
+function VersionArrowIcon(): React.ReactElement {
+  return (
+    <svg className="version-arrow" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2.2 6h7.2" />
+      <path d="M6.6 3.3 9.4 6 6.6 8.7" />
+    </svg>
+  );
+}
 
 interface Props {
   readonly active: boolean;
@@ -75,6 +127,14 @@ export function SettingsPage({ active }: Props): React.ReactElement {
   const [checkingUpdate, setCheckingUpdate] = React.useState(false);
   const [traceOpen, setTraceOpen] = useRememberedExpansion('trace');
   const [modelConfigOpen, setModelConfigOpen] = useRememberedExpansion('models');
+  const modelConfigRef = React.useRef<HTMLDivElement>(null);
+  const traceSettingsRef = React.useRef<HTMLDivElement>(null);
+  const appSettingsRef = React.useRef<HTMLDivElement>(null);
+  const releaseNotesTriggerRef = React.useRef<HTMLButtonElement>(null);
+  const groupSiblings = React.useCallback((el: HTMLElement) => collectFollowingSiblings(el.closest<HTMLElement>('.group')), []);
+  const prepareModelConfig = useDisclosureMotion(modelConfigRef, modelConfigOpen, { getSiblings: groupSiblings });
+  const prepareTraceSettings = useDisclosureMotion(traceSettingsRef, traceOpen, { getSiblings: groupSiblings });
+  const prepareAppSettings = useDisclosureMotion(appSettingsRef, applicationOpen, { getSiblings: groupSiblings });
   const [limitDraft, setLimitDraft] = React.useState(String(DEFAULT_TRACE_LIMIT_GB));
   const [editingLimit, setEditingLimit] = React.useState(false);
   const [savingStorage, setSavingStorage] = React.useState(false);
@@ -96,9 +156,20 @@ export function SettingsPage({ active }: Props): React.ReactElement {
   }, [editingLimit, storageLimitGB]);
   React.useEffect(() => {
     const showTraceSettings = () => setTraceOpen(true);
+    const showAppSettings = () => {
+      setApplicationOpen(true);
+      requestAnimationFrame(() => appSettingsRef.current?.scrollIntoView({ block: 'center' }));
+    };
+    const showReleaseNotesSection = () => setApplicationOpen(true);
     window.addEventListener('xwxdeck:open-trace-settings', showTraceSettings);
-    return () => window.removeEventListener('xwxdeck:open-trace-settings', showTraceSettings);
-  }, [setTraceOpen]);
+    window.addEventListener('xwxdeck:open-app-settings', showAppSettings);
+    window.addEventListener(OPEN_RELEASE_NOTES_EVENT, showReleaseNotesSection);
+    return () => {
+      window.removeEventListener('xwxdeck:open-trace-settings', showTraceSettings);
+      window.removeEventListener('xwxdeck:open-app-settings', showAppSettings);
+      window.removeEventListener(OPEN_RELEASE_NOTES_EVENT, showReleaseNotesSection);
+    };
+  }, [setTraceOpen, setApplicationOpen]);
   React.useEffect(() => {
     if (!traceOpen && editingLimit) {
       setEditingLimit(false);
@@ -112,7 +183,7 @@ export function SettingsPage({ active }: Props): React.ReactElement {
   const startupEnabled = startupSupported && (runtime?.startup?.desiredEnabled ?? runtime?.startup?.enabled) === true;
   const limitValue = Number(limitDraft);
   const limitValid = /^\d+$/.test(limitDraft) && Number.isSafeInteger(limitValue)
-    && limitValue > 0;
+    && limitValue >= 0;
   const storageExceeded = (runtime?.traceWarningGB ?? DEFAULT_TRACE_LIMIT_GB) > 0
     && (runtime?.traceStorageBytes ?? 0) > (runtime?.traceWarningGB ?? DEFAULT_TRACE_LIMIT_GB) * 1024 ** 3;
   const needsManualCleanup = storageExceeded && !runtime?.traceAutoCleanup;
@@ -133,9 +204,24 @@ export function SettingsPage({ active }: Props): React.ReactElement {
     }
   }, [bridge.api, bridge.patch, savingStorage]);
 
+  const enableUsageOnlyWithConfirm = React.useCallback(async () => {
+    const proceed = await confirmChecked({
+      title: t('切换为仅用量模式？'),
+      body: t('之后不再保存请求和响应内容，只保留 Token 用量与费用统计。已有记录默认保留；勾选清理时，详细内容将永久删除，统计仍保留。'),
+      confirmText: t('切换'),
+      cancelText: t('取消'),
+      checkboxLabel: t('同时删除已有 Trace 详细记录'),
+      checkboxDefaultChecked: false
+    });
+    if (!proceed.confirmed) return false;
+    await saveStorage({ usageOnly: true, ...(proceed.checked ? { clearDetails: true } : {}) });
+    return true;
+  }, [confirmChecked, saveStorage]);
+
   const commitLimit = React.useCallback(async () => {
     if (limitCommitPending.current) return;
     limitCommitPending.current = true;
+    let shouldRefresh = false;
     try {
       setEditingLimit(false);
       if (!limitValid) {
@@ -143,48 +229,48 @@ export function SettingsPage({ active }: Props): React.ReactElement {
         showToast(t('请输入正整数，单位 GB'), 'info');
         return;
       }
+      if (limitValue === 0) {
+        setLimitDraft(String(storageLimitGB));
+        if (!usageOnly) shouldRefresh = await enableUsageOnlyWithConfirm();
+        return;
+      }
       if (limitValue === runtime?.traceWarningGB && !runtime?.traceStorageNotice) return;
       await saveStorage({ limitGB: limitValue });
+      shouldRefresh = true;
     } finally {
       limitCommitPending.current = false;
     }
-    await bridge.refreshStats();
-  }, [bridge.refreshStats, limitValid, limitValue, runtime?.traceWarningGB, runtime?.traceStorageNotice, saveStorage, storageLimitGB]);
+    if (shouldRefresh) await bridge.refreshStats();
+  }, [bridge.refreshStats, enableUsageOnlyWithConfirm, limitValid, limitValue, runtime?.traceStorageNotice, runtime?.traceWarningGB, saveStorage, storageLimitGB, usageOnly]);
 
   const toggleUsageOnly = React.useCallback(async () => {
     if (limitCommitPending.current || savingStorage) return;
     limitCommitPending.current = true;
+    let shouldRefresh = false;
     try {
       if (usageOnly) {
         await saveStorage({ usageOnly: false });
+        shouldRefresh = true;
       } else {
-        const proceed = await confirmChecked({
-          title: t('切换为仅用量模式？'),
-          body: t('之后不再保存请求和响应内容，只保留 Token 用量与费用统计。已有记录默认保留；勾选清理时，详细内容将永久删除，统计仍保留。'),
-          confirmText: t('切换'),
-          cancelText: t('取消'),
-          checkboxLabel: t('同时删除已有 Trace 详细记录'),
-          checkboxDefaultChecked: false
-        });
-        if (!proceed.confirmed) return;
-        await saveStorage({ usageOnly: true, ...(proceed.checked ? { clearDetails: true } : {}) });
+        shouldRefresh = await enableUsageOnlyWithConfirm();
       }
     } finally {
       limitCommitPending.current = false;
     }
-    await bridge.refreshStats();
-  }, [savingStorage, usageOnly, storageLimitGB, saveStorage, confirmChecked, bridge.refreshStats]);
+    if (shouldRefresh) await bridge.refreshStats();
+  }, [bridge.refreshStats, enableUsageOnlyWithConfirm, saveStorage, savingStorage, usageOnly]);
 
   const limitControl = editingLimit ? (
     <span className="trace-storage-limit-editor">
       <input
         id="traceWarningGB"
         type="number"
-        min={1}
+        min={0}
         step={1}
         value={limitDraft}
         aria-label={t("Trace 存储上限，单位 GB")}
         aria-invalid={!limitValid}
+        aria-describedby={!limitValid ? 'traceWarningGBFeedback' : undefined}
         disabled={savingStorage || usageOnly}
         autoFocus
         onChange={event => setLimitDraft(event.target.value)}
@@ -323,19 +409,6 @@ export function SettingsPage({ active }: Props): React.ReactElement {
     }
   }, [bridge.api, confirmReadyUpdate, updateState]);
 
-  const handleCancelUpdate = React.useCallback(async () => {
-    const downloading = updateState?.status === 'downloading';
-    try {
-      const next = await bridge.api.cancelUpdate();
-      setUpdateState(next);
-      bridge.patch({ updateState: next });
-      promptedUpdateRef.current = '';
-      showToast(downloading ? t('已取消更新下载') : t('已取消待安装更新'), 'success');
-    } catch (error) {
-      showErrorToast(t('取消更新失败'), error);
-    }
-  }, [bridge.api, bridge.patch, updateState?.status]);
-
   React.useEffect(() => {
     const version = updateState?.targetVersion || '';
     if (updateState?.background || updateState?.status !== 'ready' || !version || promptedUpdateRef.current === version) return;
@@ -364,8 +437,16 @@ export function SettingsPage({ active }: Props): React.ReactElement {
         });
       } else if (next.updateAvailable) {
         // A manual repeat check should still show the actionable notice even
-        // when the automatic version notification was already shown.
-        announceAvailableUpdate(next, () => bridge.api.downloadUpdate(), downloaded => bridge.patch({ updateState: downloaded }));
+        // when the automatic version notification was already shown or ready.
+        announceAvailableUpdate(
+          next,
+          () => bridge.api.downloadUpdate(),
+          updated => {
+            setUpdateState(updated);
+            bridge.patch({ updateState: updated });
+          },
+          () => bridge.api.restartAndInstall(),
+        );
       } else if (next.status === 'up-to-date' || next.status === 'portable') {
         showToast(t('当前更新通道暂无可用新版本'), 'info');
       } else {
@@ -438,13 +519,13 @@ export function SettingsPage({ active }: Props): React.ReactElement {
         <div className="group">
           <div className="group-label provider-heading">
             <button type="button" className="trace-section-trigger" aria-expanded={modelConfigOpen}
-              aria-controls="model-config-content" onClick={() => setModelConfigOpen(!modelConfigOpen)}>
+              aria-controls="model-config-content" onClick={() => { prepareModelConfig(); setModelConfigOpen(!modelConfigOpen); }}>
               <span className="eyebrow">{t("模型配置")}</span>
               <ChevronRight size={15} className="trace-section-chevron" aria-hidden="true" />
             </button>
             <Button variant="ghost" size="sm" id="provider-add" type="button" className="provider-text-action" onClick={event => openConfiguration(event.currentTarget)}><Plus aria-hidden="true" />{t("添加配置")}</Button>
           </div>
-          <div id="model-config-content" hidden={!modelConfigOpen}>
+          <div ref={modelConfigRef} id="model-config-content" hidden={!modelConfigOpen}>
             <ProvidersPanel onRequestOpen={openModelConfig} />
           </div>
         </div>
@@ -457,15 +538,15 @@ export function SettingsPage({ active }: Props): React.ReactElement {
               className="trace-section-trigger"
               aria-expanded={traceOpen}
               aria-controls="trace-settings-content"
-              onClick={() => setTraceOpen(!traceOpen)}
+              onClick={() => { prepareTraceSettings(); setTraceOpen(!traceOpen); }}
             >
               <span className="eyebrow">Trace</span>
               <ChevronRight size={15} className="trace-section-chevron" aria-hidden="true" />
             </button>
             {usageOnly && !traceOpen && <span className="trace-mode-summary">{t("仅记录用量")}</span>}
-            {needsManualCleanup && <Badge variant="secondary">{t("超出上限")}</Badge>}
+            {needsManualCleanup && <span className="trace-mode-summary">{t("超出上限")}</span>}
           </div>
-          <div className="trace-list" id="trace-settings-content" hidden={!traceOpen}>
+          <div ref={traceSettingsRef} className="trace-list" id="trace-settings-content" hidden={!traceOpen}>
             <div className="trace-storage">
               <div className="trace-storage-capacity" data-disabled={usageOnly || undefined}>
                 <div className="trace-storage-heading">
@@ -478,6 +559,7 @@ export function SettingsPage({ active }: Props): React.ReactElement {
                 <Meter value={storagePercent} min={0} max={100}
                   aria-label={usageOnly ? t('仅用量模式，不保存详细 Trace') : t("Trace 记录占用 {0}，设置上限 {1} GB", storageUsedText, storageLimitGB)}
                   className="trace-storage-meter" />
+                {editingLimit && !limitValid && <p id="traceWarningGBFeedback" className="provider-field-error trace-storage-limit-error" role="status">{t('请输入正整数，单位 GB')}</p>}
               </div>
               <div className="trace-storage-controls trace-usage-only-row">
                 <label className="trace-storage-control-label" htmlFor="traceUsageOnly"
@@ -548,12 +630,12 @@ export function SettingsPage({ active }: Props): React.ReactElement {
           <div className="group-label">
             <button type="button" className="trace-section-trigger"
               aria-expanded={applicationOpen} aria-controls="application-settings-content"
-              onClick={() => setApplicationOpen(!applicationOpen)}>
+              onClick={() => { prepareAppSettings(); setApplicationOpen(!applicationOpen); }}>
               <span className="eyebrow">{t("应用")}</span>
               <ChevronRight size={15} className="trace-section-chevron" aria-hidden="true" />
             </button>
           </div>
-          <div id="application-settings-content" hidden={!applicationOpen}>
+          <div ref={appSettingsRef} id="application-settings-content" hidden={!applicationOpen}>
           {webCryptoStorage?.status === 'migration-required' && <div className="field-row">
             <span className="fr-label">{t('网页登录密钥')}</span>
             <div className="fr-value"><Button variant="outline" type="button" disabled={busyWebCrypto}
@@ -602,7 +684,9 @@ export function SettingsPage({ active }: Props): React.ReactElement {
                 type="button"
                 className="mono version-check"
                 id="currentVersion"
+                hidden={updateAvailable}
                 disabled={checkingUpdate || updateDownloading || updateState?.status === 'installing'}
+                data-reserve={t("检查中…")}
                 aria-label={t("点击检查更新")}
                 title={t("点击检查更新")}
                 onClick={checkForUpdates}
@@ -610,12 +694,12 @@ export function SettingsPage({ active }: Props): React.ReactElement {
                 {checkingUpdate ? (
                   <span>{t("检查中…")}</span>
                 ) : (
-                  updateState?.currentVersion || '—'
+                  <span>{updateState?.currentVersion || '—'}</span>
                 )}
               </button>
               <button
                 type="button"
-                className={`update-cue version-update-cue${updateDownloading ? ' is-downloading' : ''}`}
+                className={`update-cue version-update-cue${updateDownloading ? ' is-downloading' : updateState?.status === 'ready' ? ' is-ready' : ''}`}
                 id="versionUpdateCue"
                 hidden={!updateAvailable}
                 disabled={updateDownloading || updateState?.status === 'installing'}
@@ -625,24 +709,33 @@ export function SettingsPage({ active }: Props): React.ReactElement {
               >
                 {updateDownloading ? (
                   <>
-                    <LoaderCircle className="ic version-update-spinner" aria-hidden="true" />
-                    <span className="version-update-percent">{updatePercent}%</span>
+                    <UpdateProgressRing percent={updatePercent} />
+                    <span>{t("下载中")}</span>
                   </>
                 ) : updateState?.status === 'ready' ? (
-                  <Check className="ic" aria-hidden="true" />
+                  <>
+                    <UpdateReadyIcon />
+                    <span>{manualMacUpdate ? t("打开安装") : t("重启至")}</span>
+                    <span className="mono">{updateState.targetVersion}</span>
+                  </>
                 ) : (
-                  <ArrowDownToLine className="ic" aria-hidden="true" />
+                  <>
+                    <UpdateAvailableIcon />
+                    <span className="mono">{updateState?.currentVersion || '—'}</span>
+                    <VersionArrowIcon />
+                    <span className="mono">{updateState?.targetVersion}</span>
+                  </>
                 )}
               </button>
-              {updateState?.status === 'ready' || updateState?.status === 'downloading' ? (
-                <button
-                  type="button"
-                  className="version-cancel-update"
-                  onClick={handleCancelUpdate}
-                >
-                  {updateState.status === 'downloading' ? t('取消下载') : t('取消更新')}
-                </button>
-              ) : null}
+              <button
+                type="button"
+                className="rn-trigger"
+                id="releaseNotesTrigger"
+                ref={releaseNotesTriggerRef}
+                onClick={() => window.dispatchEvent(new Event(OPEN_RELEASE_NOTES_EVENT))}
+              >
+                {t("更新说明")}
+              </button>
             </div>
           </div>
           </div>
@@ -650,6 +743,11 @@ export function SettingsPage({ active }: Props): React.ReactElement {
 
         <BackupHistorySheet />
         <RepairCenterSheet onOpenReset={() => void handleReset()} />
+        <ReleaseNotesSheet
+          updateState={updateState}
+          onPrimaryAction={handleUpdateClick}
+          finalFocus={releaseNotesTriggerRef}
+        />
       </div>
     </section>
   );

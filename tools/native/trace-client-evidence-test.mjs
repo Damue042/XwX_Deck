@@ -100,7 +100,7 @@ async function interrupted(stopGateway) {
   if (stopGateway) {
     const remaining = (async () => { for (;;) { const chunk = await reader.read(); if (chunk.done) break; raw += new TextDecoder().decode(chunk.value); } })();
     await rpc('toggleTracing', false, true); await remaining;
-    assert.match(raw, /Gateway 已停止/);
+    assert.match(raw, /Trace 已关闭|Trace was turned off/);
     assert.equal((await rpc('getState')).backgroundGatewayActive, false);
     assert.doesNotMatch(await readFile(join(root, 'codex/config.toml'), 'utf8'), /127\.0\.0\.1:4423[3-9]|127\.0\.0\.1:4424[0-2]/);
   } else await reader.cancel();

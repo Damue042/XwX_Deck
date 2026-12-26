@@ -80,7 +80,7 @@ fn valid_label(text: &str) -> bool {
     }
     true
 }
-pub(super) fn validate_generated(source: &str) -> Result<(), String> {
+pub fn validate_generated(source: &str) -> Result<(), String> {
     static NODE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"^  (N[0-9]+)\["(.*)"\]$"#).unwrap());
     static EDGE: LazyLock<Regex> =
@@ -249,7 +249,7 @@ fn unwrap_markdown(text: &str) -> String {
         lines[1..lines.len() - 1].join("\n").trim().into()
     }
 }
-pub(super) fn description(reply: &str) -> Result<String, String> {
+pub fn description(reply: &str) -> Result<String, String> {
     let content = unwrap_markdown(reply);
     let normalized = content.replace("\r\n", "\n");
     let trimmed = normalized.trim();
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn shared_graph_contract() {
         let cases: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../assets/excel-flowchart-contract.json"
+            "../../../assets/excel-flowchart-contract.json"
         ))
         .unwrap();
         for case in cases.as_array().unwrap() {

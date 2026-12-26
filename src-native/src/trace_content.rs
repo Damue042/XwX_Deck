@@ -185,6 +185,138 @@ pub(super) fn decode(log: &Path, record: Value) -> Result<Value> {
     decode_selected(log, record, |_| true, true)
 }
 
+/// Short-lived per-search decoder that reuses one read-only SQLite connection
+/// per log file and memoizes whether each content hash contains `needle_lower`.
+/// Dropped as soon as the search call finishes so no file handle stays open.
+pub(super) struct SearchDecoder {
+    connections: BTreeMap<PathBuf, Connection>,
+    hash_matches: BTreeMap<(PathBuf, String), bool>,
+    cached_values: BTreeMap<(PathBuf, String), Value>,
+    cached_bytes: usize,
+}
+
+impl SearchDecoder {
+    const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
+
+    pub(super) fn new() -> Self {
+        Self {
+            connections: BTreeMap::new(),
+            hash_matches: BTreeMap::new(),
+            cached_values: BTreeMap::new(),
+            cached_bytes: 0,
+        }
+    }
+
+    pub(super) fn decode_matching(
+        &mut self,
+        log: &Path,
+        mut record: Value,
+        needle_lower: &str,
+        matcher: impl Fn(&Value, &str) -> bool,
+    ) -> Result<Value> {
+        if record.get(MARKER).is_none() {
+            return Ok(record);
+        }
+        if needle_lower.is_empty() || needle_lower.contains('\n') {
+            return decode(log, record);
+        }
+        let metadata = record.get(MARKER).ok_or("Trace 正文引用无效")?;
+        if metadata["version"] != 1 {
+            return Err("Trace 正文引用版本无效".into());
+        }
+        let refs: Vec<(String, String)> = metadata["refs"]
+            .as_object()
+            .ok_or("Trace 正文引用无效")?
+            .iter()
+            .map(|(pointer, hash)| {
+                let hash = hash
+                    .as_str()
+                    .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or("Trace 正文哈希无效")?;
+                Ok((pointer.clone(), hash.to_owned()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let log_key = log.to_path_buf();
+        for (pointer, hash) in refs {
+            let cache_key = (log_key.clone(), hash.clone());
+            if let Some(&matched) = self.hash_matches.get(&cache_key) {
+                if !matched {
+                    continue;
+                }
+                if let Some(value) = self.cached_values.get(&cache_key) {
+                    if let Some(slot) = record.pointer_mut(&pointer).filter(|s| s.is_null()) {
+                        *slot = value.clone();
+                    }
+                    continue;
+                }
+            }
+            let db = match self.connections.entry(log_key.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                    open(log, false).map_err(|error| format!("Trace 正文库无法读取：{error}"))?,
+                ),
+            };
+            let (length, compressed): (i64, Vec<u8>) = db
+                .query_row(
+                    "SELECT bytes,zstd FROM content WHERE hash=?1",
+                    [&hash],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|error| format!("Trace 正文块缺失或损坏：{error}"))?;
+            if length < 0 || length > MAX_BYTES as i64 || compressed.len() > MAX_BYTES {
+                return Err("Trace 正文块大小无效".into());
+            }
+            let mut bytes = Vec::new();
+            zstd::stream::read::Decoder::new(compressed.as_slice())
+                .map_err(err)?
+                .take(length as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(err)?;
+            if bytes.len() as i64 != length || digest(&bytes) != hash {
+                return Err("Trace 正文块校验失败，原文件已保留".into());
+            }
+            let val: Value = serde_json::from_slice(&bytes).map_err(err)?;
+            let raw_hit = std::str::from_utf8(&bytes)
+                .ok()
+                .is_some_and(|raw| contains_case_insensitive_str(raw, needle_lower));
+            let matched = raw_hit || matcher(&val, needle_lower);
+            self.hash_matches.insert(cache_key.clone(), matched);
+            if matched {
+                if self.cached_bytes + bytes.len() <= Self::MAX_CACHED_BYTES {
+                    self.cached_bytes += bytes.len();
+                    self.cached_values.insert(cache_key, val.clone());
+                }
+                if let Some(slot) = record.pointer_mut(&pointer).filter(|s| s.is_null()) {
+                    *slot = val;
+                }
+            }
+        }
+        record
+            .as_object_mut()
+            .ok_or("Trace 记录无效")?
+            .remove(MARKER);
+        Ok(record)
+    }
+}
+
+fn contains_case_insensitive_str(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_empty() || needle_lower.is_empty() {
+        return false;
+    }
+    if needle_lower.is_ascii() {
+        let hay = haystack.as_bytes();
+        let needle = needle_lower.as_bytes();
+        if needle.len() > hay.len() {
+            return false;
+        }
+        return hay
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 // Resolve only references intersecting the requested JSON paths. Inline fields
 // need no SQLite connection; selected chunks retain the full integrity checks.
 pub(super) fn decode_paths(log: &Path, record: Value, paths: &[&str]) -> Result<Value> {
@@ -204,6 +336,80 @@ pub(super) fn decode_paths(log: &Path, record: Value, paths: &[&str]) -> Result<
         },
         false,
     )
+}
+
+pub(super) struct BatchDecoder {
+    connections: BTreeMap<PathBuf, Connection>,
+}
+
+impl BatchDecoder {
+    pub(super) fn new() -> Self {
+        Self {
+            connections: BTreeMap::new(),
+        }
+    }
+    pub(super) fn decode(&mut self, log: &Path, mut record: Value) -> Result<Value> {
+        let Some(metadata) = record.get(MARKER) else {
+            return Ok(record);
+        };
+        if metadata["version"] != 1 {
+            return Err("Trace 正文引用版本无效".into());
+        }
+        let refs: Vec<_> = metadata["refs"]
+            .as_object()
+            .ok_or("Trace 正文引用无效")?
+            .iter()
+            .map(|(pointer, hash)| (pointer.clone(), hash.clone()))
+            .collect();
+        if !refs.is_empty() {
+            let key = log.to_path_buf();
+            let db = match self.connections.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                    open(log, false).map_err(|error| format!("Trace 正文库无法读取：{error}"))?,
+                ),
+            };
+            for (pointer, hash) in refs {
+                let hash = hash
+                    .as_str()
+                    .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or("Trace 正文哈希无效")?;
+                let slot = record
+                    .pointer_mut(&pointer)
+                    .filter(|slot| slot.is_null())
+                    .ok_or("Trace 正文引用位置无效")?;
+                let (length, compressed): (i64, Vec<u8>) = db
+                    .query_row(
+                        "SELECT bytes,zstd FROM content WHERE hash=?1",
+                        [hash],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|error| format!("Trace 正文块缺失或损坏：{error}"))?;
+                if length < 0 || length > MAX_BYTES as i64 || compressed.len() > MAX_BYTES {
+                    return Err("Trace 正文块大小无效".into());
+                }
+                let mut bytes = Vec::new();
+                zstd::stream::read::Decoder::new(compressed.as_slice())
+                    .map_err(err)?
+                    .take(length as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(err)?;
+                if bytes.len() as i64 != length || digest(&bytes) != hash {
+                    return Err("Trace 正文块校验失败，原文件已保留".into());
+                }
+                *slot = serde_json::from_slice(&bytes).map_err(err)?;
+                record[MARKER]["refs"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&pointer);
+            }
+        }
+        record
+            .as_object_mut()
+            .ok_or("Trace 记录无效")?
+            .remove(MARKER);
+        Ok(record)
+    }
 }
 
 fn decode_selected(

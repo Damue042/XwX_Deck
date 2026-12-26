@@ -77,10 +77,10 @@ try {
   await app.rpc('updateClaudeModels', { expectedProviderId: provider.id, sonnet: native[0] });
   await app.rpc('updateClaudeDesktopSync', true);
   let config = await profile();
-  assert.deepEqual(config.inferenceModels.map(m => m.labelOverride).sort(), [...native].sort(), 'direct profile contains only native Messages models');
+  assert.deepEqual(config.inferenceModels.map(m => m.labelOverride).sort(), [...native, ...bridged].sort(), 'direct profile lists every conversational model regardless of Trace');
   assert.equal(config.inferenceModels.find(m => m.name === native[1]).supports1m, true);
   await send(config, native[1]); assert.equal(requests.at(-1).body.model, native[1]);
-  pass('direct profile filters bridges/non-conversational models, retains context capability and reaches its actual Messages endpoint');
+  pass('direct profile keeps every conversational model, filters non-conversational models, retains context capability and reaches its actual Messages endpoint');
   const running = await app.rpc('toggleTracing', true); config = await profile();
   assert.ok(config.inferenceGatewayBaseUrl.endsWith('/claude-desktop'));
   assert.deepEqual(config.inferenceModels.map(m => m.labelOverride).sort(), [...native, ...bridged].sort());
@@ -121,7 +121,7 @@ try {
   assert.match(await send(config, native[1]), /rate_limit_error/); assert.equal(requests.length, before + 1); failure = false;
   pass('upstream quota errors remain failures without switching models or replaying the request');
   await app.rpc('toggleTracing', false); config = await profile();
-  assert.deepEqual(config.inferenceModels.map(m => m.name).sort(), [...native].sort());
+  assert.deepEqual(config.inferenceModels.map(m => m.labelOverride).sort(), [...native, ...bridged].sort());
   await send(config, native[1]); assert.equal(requests.at(-1).body.model, native[1]);
   await app.stop(); app = startNativeRpc(root); await app.rpc('getState');
   config = await profile(); await send(config, native[1]);

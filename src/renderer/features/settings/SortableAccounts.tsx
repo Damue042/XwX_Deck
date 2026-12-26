@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { GripVertical } from 'lucide-react';
 import { t } from '@/lib/i18n';
+import { MOTION_DUR, MOTION_EASE_MOVE, prefersReducedMotion } from '@/lib/motion';
 import type { SubscriptionAccount } from '../../../shared/subscriptionAccounts';
 
 /** Reorders metadata only. The caller commits once on drop, never mid-drag. */
@@ -15,6 +16,7 @@ export function SortableAccounts({ accounts, disabled, onOrder, children }: {
   const [announcement, setAnnouncement] = React.useState('');
   const list = React.useRef<HTMLDivElement>(null);
   const positions = React.useRef(new Map<string, number>());
+  const lastMovedIndex = React.useRef(-1);
   const drag = React.useRef<{ id: string; startY: number; startTop: number; pointerY: number; original: readonly string[] } | null>(null);
   const currentOrder = React.useRef(order); currentOrder.current = order;
   const signature = JSON.stringify(ids);
@@ -31,19 +33,27 @@ export function SortableAccounts({ accounts, disabled, onOrder, children }: {
   };
   React.useLayoutEffect(() => {
     updatePosition();
-    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    rows().forEach(row => {
+    const reduced = prefersReducedMotion();
+    const anchorIndex = lastMovedIndex.current;
+    rows().forEach((row, index) => {
       const before = positions.current.get(row.dataset.accountId!);
       if (before === undefined || row.dataset.accountId === drag.current?.id || reduced) return;
       const delta = before - row.getBoundingClientRect().top;
-      if (Math.abs(delta) > .5) row.animate?.([{ transform: `translateY(${delta}px)` }, { transform: 'translateY(0)' }], { duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)' });
+      if (Math.abs(delta) > .5) {
+        const dist = anchorIndex >= 0 ? Math.min(Math.abs(index - anchorIndex), 4) : 0;
+        row.animate?.(
+          [{ transform: `translateY(${delta}px)` }, { transform: 'translateY(0)' }],
+          { duration: MOTION_DUR.panel, delay: dist * 10, easing: MOTION_EASE_MOVE, fill: 'backwards' },
+        );
+      }
     });
     positions.current.clear();
+    lastMovedIndex.current = -1;
   }, [order, dragging]);
   const move = (id: string, target: string, commit = false) => {
     const next = [...currentOrder.current], from = next.indexOf(id), to = next.indexOf(target);
     if (from < 0 || to < 0 || from === to) return;
-    capture(); next.splice(from, 1); next.splice(to, 0, id); currentOrder.current = next; setOrder(next);
+    capture(); lastMovedIndex.current = to; next.splice(from, 1); next.splice(to, 0, id); currentOrder.current = next; setOrder(next);
     setAnnouncement(t('{0}，第 {1} 位', accounts.find(account => account.id === id)?.label ?? '', to + 1));
     if (commit) onOrder(next);
   };

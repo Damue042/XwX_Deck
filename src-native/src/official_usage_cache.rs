@@ -44,6 +44,7 @@ pub(super) fn store(root: &Path, account: &Value) {
         "checkedAt",
         "httpStatus",
         "planType",
+        "ordinaryUsageAllowed",
         "windows",
         "availableResetCredits",
     ] {

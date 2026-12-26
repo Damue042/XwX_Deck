@@ -1,0 +1,8 @@
+[
+  { "source": "opus", "target": "opus" },
+  { "source": "sonnet", "target": "sonnet" },
+  { "source": "haiku", "target": "haiku" },
+  { "source": "gpt-6.1-sol", "target": "opus" },
+  { "source": "gpt-6.1-terra", "target": "sonnet" },
+  { "source": "gpt-6-luna", "target": "haiku" }
+]

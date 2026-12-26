@@ -87,7 +87,7 @@ try {
     const failed = (await rows()).at(-1);
     assert.equal(failed.response.statusCode, 503);
     assert.deepEqual(failed.response.body, actualError, 'Trace must retain the exact error sent to the client');
-    assert.match(failed.error, /Gateway 已停止/);
+    assert.match(failed.error, /Trace 已关闭|Trace was turned off/);
     assert.ok(failed.usage.inputTotalTokens == null);
     assert.ok(failed.costSnapshot.knownCostUsd == null, 'failure without usage must not be priced as zero');
     pass(wire + ': pre-response cancellation is recorded and releases the listener without replay');

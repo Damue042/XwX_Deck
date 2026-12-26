@@ -17,6 +17,7 @@ pub(crate) struct Metadata {
     stopped: Arc<AtomicBool>,
     stop: Arc<tokio::sync::Notify>,
     interrupt: Arc<tokio::sync::Notify>,
+    cached_state: Arc<std::sync::Mutex<Value>>,
 }
 fn test_argument(name: &str) -> Option<String> {
     std::env::args()
@@ -70,6 +71,11 @@ impl Metadata {
                 fallback: Duration::from_secs(6 * 60 * 60),
             })
         };
+        let initial_state = read(&root.join("metadata-refresh-state.json"))
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(json!({"status":"idle"}));
         Ok(Self {
             root,
             endpoints,
@@ -77,6 +83,7 @@ impl Metadata {
             stopped: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(tokio::sync::Notify::new()),
             interrupt: Arc::new(tokio::sync::Notify::new()),
+            cached_state: Arc::new(std::sync::Mutex::new(initial_state)),
         })
     }
     pub fn shutdown(&self) {
@@ -88,11 +95,10 @@ impl Metadata {
         self.gate.clone().lock_owned().await
     }
     pub fn state(&self) -> Value {
-        read(&self.root.join("metadata-refresh-state.json"))
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(json!({"status":"idle"}))
+        self.cached_state
+            .lock()
+            .map(|state| state.clone())
+            .unwrap_or_else(|_| json!({"status":"idle"}))
     }
     async fn fetch(
         &self,
@@ -270,8 +276,8 @@ impl Metadata {
             let shared = shared.lock().await;
             let mut store = shared.store.lock().unwrap();
             let prices = storage::load_prices(&self.root);
-            if store.prices != prices {
-                store.prices = prices;
+            if *store.prices != prices {
+                store.set_prices(prices);
                 store.refresh_legacy_costs();
                 let _ = store.events.send("event: pricing\ndata: {}\n\n".into());
             }
@@ -281,6 +287,9 @@ impl Metadata {
             &self.root.join("metadata-refresh-state.json"),
             &result.to_string(),
         )?;
+        if let Ok(mut cached) = self.cached_state.lock() {
+            *cached = result.clone();
+        }
         Ok(result)
     }
     async fn connection(

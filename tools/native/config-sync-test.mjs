@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdtemp,realpath,writeFile,readFile,mkdir,rm,symlink,readdir,lstat} from 'node:fs/promises';
+import {mkdtemp,realpath,writeFile,readFile,mkdir,rm,symlink,readdir,lstat,chmod} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -8,6 +8,7 @@ import {createInterface} from 'node:readline';
 import {once} from 'node:events';
 import {nativeTestBinary} from './test-support.mjs';
 import {parse as parseToml} from 'smol-toml';
+import {parse as parseYaml} from 'yaml';
 const root=await mkdtemp(join(await realpath(tmpdir()),'xwxdeck-sync-'));
 const source=join(root,'source'),target=join(root,'target');
 const hash=b=>createHash('sha256').update(b).digest('hex');
@@ -41,15 +42,13 @@ try{
  await writeFile(join(dir,'items/999999.json'),JSON.stringify({index:999999,action:'write',resource:'instructions',relativePath:'AGENTS.md',targetPath:legacy,afterHash:hash(bytes),manifestAfter:{...entry,sourceHash:'stale'}}));
  await writeFile(join(dir,'items/1000000.json'),JSON.stringify({index:1000000,action:'write',resource:'instructions',relativePath:'AGENTS.md',targetPath:legacy,afterHash:hash(bytes),manifestAfter:entry}));
  await writeFile(join(root,'config-sync-journal/running.json'),JSON.stringify({id:operation}));const recoveryBefore=await snapshot(root);const previewStarted=Date.now();const projected=await rpcWithTimeout(90_000,'previewConfigSync',{});const previewMs=Date.now()-previewStarted;assert.equal(projected.conflicts,0);assert.deepEqual(await snapshot(root),recoveryBefore);const runStarted=Date.now();await rpcWithTimeout(90_000,'runConfigSync',{});console.log(JSON.stringify({journalRecovery:{items:5004,previewMs,runMs:Date.now()-runStarted}}));assert.equal(await readFile(legacy,'utf8'),'# Codex retained\n');await assert.rejects(readFile(join(root,'config-sync-journal/running.json')),/ENOENT/);pass('5004-item journal recovery preserves numeric sequence, accepts seven-digit items, previews read-only and adopts only bytes already present');
- await stop();start();assert.equal((await rpc('getSyncConfig')).profiles[0].name,'同步我的资料');assert.equal((await rpc('previewConfigSync',{})).conflicts,0);const sharedProfiles=await rpc('saveSyncConfig',{...config,profiles:[...config.profiles,{...config.profiles[0],id:'same-name-2'}]});assert.equal(sharedProfiles.profiles.length,2);await rpc('saveSyncConfig',config);await assert.rejects(rpc('saveSyncConfig',{...config,profiles:[{...config.profiles[0],sources:[target]}]}),/重叠/);await symlink(target,join(root,'target-link'),process.platform==='win32'?'junction':'dir');await assert.rejects(rpc('saveSyncConfig',{...config,profiles:[{...config.profiles[0],target:join(root,'target-link')}]}),/符号链接/);pass('restart and stable IDs support shared target profiles while preventing recursive self-sync and redirected roots');
+ await stop();start();assert.equal((await rpc('getSyncConfig')).profiles[0].name,'同步我的资料');assert.equal((await rpc('previewConfigSync',{})).conflicts,0);const sharedProfiles=await rpc('saveSyncConfig',{...config,profiles:[...config.profiles,{...config.profiles[0],id:'same-name-2'}]});assert.equal(sharedProfiles.profiles.length,2);await rpc('saveSyncConfig',config);await assert.rejects(rpc('saveSyncConfig',{...config,profiles:[{...config.profiles[0],sources:[target]}]}),/重叠/);const targetLink=join(root,'target-link');await symlink(target,targetLink,process.platform==='win32'?'junction':'dir');const sourceClaudeLink=join(root,'source-claude-link');await mkdir(join(target,'.claude'),{recursive:true});await symlink(join(target,'.claude'),sourceClaudeLink,process.platform==='win32'?'junction':'dir');await assert.rejects(rpc('saveSyncConfig',{...config,profiles:[{...config.profiles[0],sources:[sourceClaudeLink],target:targetLink}]}),/重叠/);const brokenLink=join(root,'broken-source-link');await symlink(join(root,'missing-link-target'),brokenLink,process.platform==='win32'?'junction':'dir');await assert.rejects(rpc('saveSyncConfig',{...config,profiles:[{...config.profiles[0],sources:[brokenLink]}]}),/符号链接目标不存在/);const linkedSaved=await rpc('saveSyncConfig',{...config,profiles:[{...config.profiles[0],target:targetLink}]});assert.equal(linkedSaved.profiles[0].target,targetLink);assert.equal((await rpc('previewConfigSync',{})).ready,true);await rpc('saveSyncConfig',config);const linkedSkillsExternal=join(root,'external-linked-skills');await mkdir(linkedSkillsExternal,{recursive:true});await writeFile(join(linkedSkillsExternal,'keep.txt'),'external-intact');const linkedSkillsSource=join(root,'linked-skills-source');await mkdir(join(linkedSkillsSource,'skills/demo'),{recursive:true});await writeFile(join(linkedSkillsSource,'skills/demo/SKILL.md'),'---\nname: demo\ndescription: Demo\n---\nDemo\n');const linkedSkillsTarget=join(root,'linked-skills-target');await mkdir(join(linkedSkillsTarget,'.claude'),{recursive:true});await symlink(linkedSkillsExternal,join(linkedSkillsTarget,'.claude/skills'),process.platform==='win32'?'junction':'dir');await rpc('saveSyncConfig',{version:5,activeProfileId:'parent-link-case',profiles:[...config.profiles,{id:'parent-link-case',name:'Parent link',sources:[linkedSkillsSource],target:linkedSkillsTarget,targets:{claude:true,codex:false}}]});const parentPreview=await rpc('previewConfigSync',{profileId:'parent-link-case'});assert.equal(parentPreview.ready,true);assert.ok(parentPreview.resolvable>=1);assert.equal(parentPreview.parentObstacles.length,1);assert.equal(parentPreview.parentObstacles[0].relativePath,'.claude/skills');const parentRun=await rpc('runConfigSync',{profileId:'parent-link-case'});assert.equal(parentRun.status,'completed');assert.equal(await readFile(join(linkedSkillsExternal,'keep.txt'),'utf8'),'external-intact');assert.equal((await readdir(linkedSkillsExternal)).length,1);assert.match(await readFile(join(linkedSkillsTarget,'.claude/skills/demo/SKILL.md'),'utf8'),/Demo/);await rpc('saveSyncConfig',config);pass('restart and stable IDs support shared target profiles, symlinked workspace roots, canonical overlap detection and parent link archiving without traversing external directories');
  const workspace=join(root,'workspace'), primary=join(workspace,'AICodingConfig');
  await mkdir(primary,{recursive:true});
  for(const selectedPath of [workspace, primary]){
-   const discovery=await rpc('discoverConfigSyncWorkspace',{selectedPath});
-   assert.equal(discovery.clientRoot,workspace);assert.equal(discovery.primarySource,primary);
+  const discovery=await rpc('discoverConfigSyncWorkspace',{selectedPath});assert.equal(discovery.clientRoot,workspace);assert.equal(discovery.primarySource,primary);
  }
  pass('workspace discovery uses the chosen source directory');
-
  const policySource=join(root,'policy-source'),policyTarget=join(root,'policy-target');const skillDirectory=join(policySource,'skills','policy-safety');await mkdir(skillDirectory,{recursive:true});
  const policySkill=join(skillDirectory,'SKILL.md'),sourcePolicy=join(skillDirectory,'agents','openai.yaml'),asset=join(skillDirectory,'asset.bin');
  const skillContent='---\nname: policy-safety\ndescription: Preserve explicit user policy\ndisable-model-invocation: true\n---\nReview safely.\n';await writeFile(policySkill,skillContent);await writeFile(asset,Buffer.from([1,2,3]));
@@ -169,5 +168,113 @@ try{
  assert.equal(await readFile(join(agTarget,'AGENTS.md'),'utf8'),'# Shared Antigravity rules\n');
  assert.ok((await readFile(join(agTarget,'.agents/agents/custom-research.md'),'utf8')).includes('custom-research'));
  pass('Antigravity sync shares AGENTS.md and portable skills safely with Codex, converts agents with builtin collision prefixing, and preserves shared outputs when Codex is disabled');
+
+ const kiroSource = join(root, 'kiro-source');
+ const kiroTarget = join(root, 'kiro-target');
+ const secondSource = join(root, 'kiro-second-source');
+ const writeKiroSource = async (relative, content, base = kiroSource) => {
+   const path = join(base, relative);
+   await mkdir(resolve(path, '..'), {recursive:true});
+   await writeFile(path, content);
+   return path;
+ };
+ const binary = Buffer.from([0, 255, 3]);
+ await writeKiroSource('X3AGENTS.md', '# Kiro project rules\n');
+ await writeKiroSource('.agents/skills/review/SKILL.md', '---\nname: review\ndescription: Review a change\nmodel: opus\n---\nUse this skill to inspect changes.\n');
+ await writeKiroSource('.agents/skills/review/assets/data.bin', binary);
+ await writeKiroSource('.agents/skills/review/agents/openai.yaml', 'interface:\n  display_name: Review\n');
+ await writeKiroSource('.kiro/agents/native-only.json', '{"name":"native-only"}');
+ const claudeAgent = '---\nname: planner\ndescription: Plan a change\nmodel: Opus\ntools: [Read, WebSearch, Bash(git status)]\ndisallowedTools: [WebSearch]\n---\nKiro plan prompt.\n';
+ const claudePath = await writeKiroSource('.claude/agents/planner.md', claudeAgent);
+ await writeKiroSource('.codex/agents/planner.toml', 'name = "planner"\ndescription = "Lower priority"\nmodel = "gpt-6-luna"\ndeveloper_instructions = "Lower priority prompt"\n');
+ const codexPath = await writeKiroSource('.codex/agents/reviewer.toml', 'name = "reviewer"\ndescription = "Review a change"\nmodel = "gpt-6.1-terra"\ndeveloper_instructions = "Kiro review prompt."\n');
+ await writeKiroSource('.claude/agents/reviewer.md', claudeAgent.replace('planner', 'reviewer'), secondSource);
+ await writeKiroSource('.agents/agents/helper.md', '---\nname: helper\ndescription: Small tasks\nmodel: claude-haiku-4-5\nsubagent: true\n---\nKiro helper prompt.\n');
+ await writeKiroSource('agents/inherit.agent.md', '---\nname: inherit\ndescription: Default model\nmodel: unknown-model\n---\nUse the session model.\n');
+ await mkdir(join(kiroTarget, '.kiro/agents'), {recursive:true});
+ const localAgent = join(kiroTarget, '.kiro/agents/local.json');
+ await writeFile(localAgent, '{"name":"local"}');
+ const kiroProfile = {id:'kiro', name:'Kiro', sources:[kiroSource,secondSource], target:kiroTarget, targets:{claude:false,codex:false,kiro:true}};
+ const kiroConfig = {version:5, autoSync:false, activeProfileId:'kiro', profiles:[kiroProfile]};
+ assert.equal((await rpc('saveSyncConfig',kiroConfig)).profiles[0].targets.kiro,true);
+ const oldKiroPath = join(kiroTarget, '.kiro/agents/planner.json');
+ const oldKiroJson = '{"name":"planner","model":"claude-opus-5.5","prompt":"Previous export"}';
+ await writeFile(oldKiroPath, oldKiroJson);
+ const kiroManifestPath = join(root, 'config-sync-manifest.json');
+ const kiroManifest = JSON.parse(await readFile(kiroManifestPath, 'utf8'));
+ kiroManifest.entries[oldKiroPath] = {profileId:'kiro', resource:'agents', targetPath:oldKiroPath};
+ await writeFile(kiroManifestPath, JSON.stringify(kiroManifest));
+ const readKiroAgent = async name => {
+   const markdown = await readFile(join(kiroTarget, `.kiro/agents/${name}.md`), 'utf8');
+   const match = /^---\n([\s\S]*?)\n---\n\n([\s\S]*)\n$/.exec(markdown);
+   assert.ok(match, 'Kiro Agent has YAML frontmatter and a Markdown body');
+   return {...parseYaml(match[1]), body:match[2]};
+ };
+ const kiroPreview = await rpc('previewConfigSync',{});
+ assert.equal(kiroPreview.blocked,0);
+ assert.deepEqual(kiroPreview.entries.filter(entry=>entry.kind==='add').map(entry=>entry.relativePath).sort(),[
+   '.kiro/agents/helper.md', '.kiro/agents/inherit.md', '.kiro/agents/planner.md',
+   '.kiro/agents/reviewer.md', '.kiro/skills/review/SKILL.md', '.kiro/skills/review/assets/data.bin', 'AGENTS.md'
+ ]);
+ assert.deepEqual(kiroPreview.entries.filter(entry=>entry.kind==='remove').map(entry=>entry.relativePath),['.kiro/agents/planner.json']);
+ const plannerMarkdown = join(kiroTarget,'.kiro/agents/planner.md');
+ await writeFile(plannerMarkdown,'Existing read-only file.\n');
+ await chmod(plannerMarkdown,0o444);
+ try {
+   const interruptedKiro = await rpc('runConfigSync',{});
+   assert.equal(interruptedKiro.status,'partial');
+   assert.equal(interruptedKiro.removed,0);
+   assert.equal(await readFile(oldKiroPath,'utf8'),oldKiroJson);
+ } finally {
+   await chmod(plannerMarkdown,0o666);
+ }
+ assert.equal((await rpc('runConfigSync',{})).status,'completed');
+ await assert.rejects(readFile(oldKiroPath),{code:'ENOENT'});
+ assert.equal(await readFile(localAgent,'utf8'),'{"name":"local"}');
+ const planner = await readKiroAgent('planner');
+ assert.equal(planner.model,'claude-opus-5.5');
+ assert.equal(planner.prompt,undefined);
+ assert.equal(planner.body,'Kiro plan prompt.');
+ assert.deepEqual(planner.tools,['read_file']);
+ assert.deepEqual(planner.excludedTools,['web_search']);
+ assert.equal((await readKiroAgent('reviewer')).model,'claude-sonnet-5.5');
+ assert.equal((await readKiroAgent('reviewer')).body,'Kiro review prompt.');
+ assert.equal((await readKiroAgent('helper')).model,'claude-haiku-5.5');
+ assert.equal((await readKiroAgent('inherit')).model,undefined);
+ const kiroSkill = await readFile(join(kiroTarget,'.kiro/skills/review/SKILL.md'),'utf8');
+ assert.doesNotMatch(kiroSkill,/^model:/m);
+ assert.deepEqual(await readFile(join(kiroTarget,'.kiro/skills/review/assets/data.bin')),binary);
+ assert.equal((await rpc('runConfigSync',{})).completed,0);
+ pass('Kiro Markdown sync writes the three model IDs and retires owned JSON only after the Markdown replacement succeeds');
+
+ await writeFile(claudePath,'---\nname: [invalid\n---\nInvalid Agent.\n');
+ await writeFile(codexPath,'name = "reviewer"\ndescription = "Updated"\nmodel = "gpt-6.1-terra"\ndeveloper_instructions = "Updated prompt."\n');
+ const partialKiro = await rpc('runConfigSync',{});
+ assert.equal(partialKiro.status,'partial');
+ assert.equal((await readKiroAgent('planner')).body,'Kiro plan prompt.');
+ assert.equal((await readKiroAgent('reviewer')).body,'Updated prompt.');
+ await writeFile(claudePath,claudeAgent.replace('Kiro plan prompt.','Fixed prompt.'));
+ assert.equal((await rpc('runConfigSync',{})).status,'completed');
+ assert.equal((await readKiroAgent('planner')).body,'Fixed prompt.');
+ pass('Kiro conversion errors keep old output while independent writes complete, and a retry applies the repaired Agent');
+
+ const otherKiroProfile = {...kiroProfile,id:'kiro-other'};
+ await rpc('saveSyncConfig',{...kiroConfig,profiles:[kiroProfile,otherKiroProfile]});
+ assert.equal((await rpc('runConfigSync',{profileId:'kiro-other'})).status,'completed');
+ const codexProfile = {...kiroProfile,targets:{claude:false,codex:true}};
+ const disabledKiro = await rpc('saveSyncConfig',{...kiroConfig,profiles:[codexProfile,otherKiroProfile]});
+ assert.equal(disabledKiro.profiles[0].targets.kiro,undefined);
+ assert.equal((await rpc('runConfigSync',{})).status,'completed');
+ assert.equal((await readKiroAgent('planner')).body,'Fixed prompt.');
+ const disabledOther = {...otherKiroProfile,targets:{claude:false,codex:false}};
+ await rpc('saveSyncConfig',{...kiroConfig,profiles:[codexProfile,disabledOther]});
+ assert.equal((await rpc('runConfigSync',{profileId:'kiro-other'})).status,'completed');
+ await assert.rejects(readKiroAgent('planner'),{code:'ENOENT'});
+ await assert.rejects(readFile(join(kiroTarget,'.kiro/skills/review/SKILL.md')),{code:'ENOENT'});
+ assert.equal(await readFile(localAgent,'utf8'),'{"name":"local"}');
+ assert.equal(await readFile(join(kiroTarget,'AGENTS.md'),'utf8'),'# Kiro project rules\n');
+ assert.ok(await readFile(join(kiroTarget,'.codex/agents/reviewer.toml')));
+ pass('disabling Kiro retires only its owned outputs and preserves shared paths, other profiles and local Kiro files');
+
  await stop();console.log(JSON.stringify({passed:true,checks,scope:'isolated actual filesystem only; no user client configuration accessed'}));
 }finally{if(child?.exitCode===null)child.kill('SIGKILL');await rm(root,{recursive:true,force:true});}

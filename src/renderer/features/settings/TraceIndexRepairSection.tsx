@@ -1,4 +1,5 @@
 import { Button } from '@/components/ui/button';
+import { HelpLabel } from '@/components/ui/help-label';
 import { t, useLanguage } from '@/lib/i18n';
 import * as React from 'react';
 import type { TraceIndexRepairPlan } from '@/bridge/types';
@@ -31,14 +32,13 @@ export function TraceIndexRepairSection(): React.ReactElement {
   const malformed = indexPlan?.candidates.reduce((total, item) => total + item.malformedRecords, 0) ?? 0;
   return <section className="repair-action-section">
     <span className="repair-action-copy">
-      <h3>{t("Trace 记录")}</h3>
-      {!indexPlan && <p>{t("检查记录列表和用量统计。")}</p>}
+      <h3><HelpLabel help={t("检查记录列表和用量统计。")}>{t("Trace 记录")}</HelpLabel></h3>
       {indexPlan && <p role="status">{needsRepair
         ? t("索引{0}，可重建 {1} 个片段{2}。", indexPlan.indexStatus === 'invalid' ? '损坏' : indexPlan.indexStatus === 'missing' ? '缺失' : '需要更新', indexPlan.candidates.length, indexPlan.missingIndexedFiles.length ? `，缺失文件 ${indexPlan.missingIndexedFiles.length} 个` : '')
         : indexPlan.jsonlFiles ? t('记录正常。') : t('暂无记录。')}{malformed > 0 && t(" {0} 条无效记录无法恢复，原文件保留。", malformed)}</p>}
     </span>
-    <Button variant="outline" type="button" className="repair-action-button" id={needsRepair ? 'applyTraceIndexRepair' : 'inspectTraceIndex'} aria-label={needsRepair ? t('备份并修复 Trace 索引') : t('检查 Trace 记录')} aria-busy={indexBusy || undefined} disabled={indexBusy} onClick={() => void repairIndex(needsRepair)}>
-      {indexBusy ? needsRepair ? t('修复中') : t('检查中') : needsRepair ? t('修复') : t('检查')}
+    <Button variant="outline" type="button" className="repair-action-button" id={needsRepair ? 'applyTraceIndexRepair' : 'inspectTraceIndex'} aria-label={needsRepair ? t('备份并修复 Trace 索引') : t('检查 Trace 记录')} aria-busy={indexBusy || undefined} disabled={indexBusy} reserveLabel={indexBusy ? (needsRepair ? t('修复') : t('检查')) : (needsRepair ? t('修复中…') : t('检查中…'))} onClick={() => void repairIndex(needsRepair)}>
+      {indexBusy ? needsRepair ? t('修复中…') : t('检查中…') : needsRepair ? t('修复') : t('检查')}
     </Button>
   </section>;
 }

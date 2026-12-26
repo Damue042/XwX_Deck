@@ -81,6 +81,8 @@ impl Pilot {
             self.recover_legacy_clients(),
             self.restore_client_wiring(None),
             self.recover_interrupted_gateway(),
+            self.repair_stale_codex_catalog(),
+            self.repair_stale_codex_official_auth(),
             if pending && self.selected().is_some() {
                 self.write_direct(false)
             } else {

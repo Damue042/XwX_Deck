@@ -18,6 +18,17 @@ struct Move {
 }
 static RPC: std::sync::Mutex<(usize, bool)> = std::sync::Mutex::new((0, false));
 static COMMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn reset_committed() -> bool {
+    COMMITTED.load(Ordering::SeqCst)
+}
+static RPC_DRAINED: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+static RESET_SIGNALED: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+fn rpc_drained() -> &'static tokio::sync::Notify {
+    RPC_DRAINED.get_or_init(tokio::sync::Notify::new)
+}
+fn reset_signaled() -> &'static tokio::sync::Notify {
+    RESET_SIGNALED.get_or_init(tokio::sync::Notify::new)
+}
 pub(crate) struct RpcGuard(bool, bool);
 pub(super) fn admit_rpc(method: &str) -> Result<RpcGuard> {
     let mut state = RPC.lock().map_err(|_| "操作状态不可用")?;
@@ -27,6 +38,8 @@ pub(super) fn admit_rpc(method: &str) -> Result<RpcGuard> {
     let reset = method == "resetApplication";
     if reset {
         state.1 = true;
+        drop(state);
+        reset_signaled().notify_waiters();
     } else {
         state.0 += 1;
     }
@@ -40,6 +53,8 @@ pub(super) fn admit_rpc(method: &str) -> Result<RpcGuard> {
             | "getOfficialChatgptResetCredits"
             | "getOfficialChatgptAccount"
             | "refreshMetadata"
+            | "submitDiagnosticReport"
+            | "getOpsStatus"
     );
     Ok(RpcGuard(reset, interruptible))
 }
@@ -51,8 +66,12 @@ impl RpcGuard {
         operation: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
         if self.0 {
-            while RPC.lock().map_err(|_| "操作状态不可用")?.0 != 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            loop {
+                let notified = rpc_drained().notified();
+                if RPC.lock().map_err(|_| "操作状态不可用")?.0 == 0 {
+                    break;
+                }
+                notified.await;
             }
             operation.await
         } else if !self.1 {
@@ -64,8 +83,9 @@ impl RpcGuard {
                 biased;
                 _ = async {
                     loop {
+                        let notified = reset_signaled().notified();
                         if RPC.lock().is_ok_and(|state| state.1) { break; }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        notified.await;
                     }
                 } => Err("操作已中断，正在重置应用".into()),
                 result = operation => result,
@@ -75,6 +95,7 @@ impl RpcGuard {
 }
 impl Drop for RpcGuard {
     fn drop(&mut self) {
+        let mut notify_drained = false;
         if let Ok(mut state) = RPC.lock() {
             if self.0 {
                 if !COMMITTED.load(Ordering::SeqCst) {
@@ -82,7 +103,11 @@ impl Drop for RpcGuard {
                 }
             } else {
                 state.0 = state.0.saturating_sub(1);
+                notify_drained = state.0 == 0;
             }
+        }
+        if notify_drained {
+            rpc_drained().notify_waiters();
         }
     }
 }
@@ -244,10 +269,18 @@ fn exclusive_move(source: &Path, destination: &Path) -> Result<()> {
         }
         let source = move_path(source);
         let destination = move_path(destination);
-        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 10) } == 0 {
-            return Err(err(std::io::Error::last_os_error()));
+        for attempt in 0..30 {
+            if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 10) } != 0 {
+                return Ok(());
+            }
+            let os_err = std::io::Error::last_os_error();
+            if attempt < 29 && matches!(os_err.raw_os_error(), Some(5 | 32)) {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            return Err(err(os_err));
         }
-        Ok(())
+        unreachable!()
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {

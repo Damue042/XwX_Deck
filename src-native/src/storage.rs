@@ -478,7 +478,7 @@ fn cache_trace_file(
 struct TracePageReader {
     price_key: String,
     root: PathBuf,
-    prices: Vec<Value>,
+    prices: Arc<Vec<Value>>,
     sessions: Vec<Value>,
     files: BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>)>,
     cache: Arc<std::sync::Mutex<BTreeMap<PathBuf, CachedTraceFile>>>,
@@ -531,6 +531,8 @@ fn trace_row_summary(record: &Value) -> Value {
     }
     summary
 }
+type SessionFileRows = (PathBuf, Arc<Vec<TraceFileRow>>);
+
 impl TracePageReader {
     fn file_rows(&self, path: &Path) -> Result<Arc<Vec<TraceFileRow>>> {
         use std::io::{BufRead, BufReader, Read};
@@ -614,16 +616,7 @@ impl TracePageReader {
         );
         Ok(rows)
     }
-    fn page(
-        &self,
-        id: &str,
-        offset: Option<usize>,
-        before: Option<usize>,
-        limit: usize,
-        summary_only: bool,
-        request_id: Option<&str>,
-    ) -> Result<Option<Value>> {
-        use std::io::{Read, Seek, SeekFrom};
+    fn load_session_files(&self, id: &str) -> Result<Option<Vec<SessionFileRows>>> {
         let Some(session) = self.sessions.iter().find(|s| s["id"] == id) else {
             return Ok(None);
         };
@@ -646,6 +639,11 @@ impl TracePageReader {
             let rows = self.file_rows(&file)?;
             files.push((file, rows));
         }
+        Ok(Some(files))
+    }
+    fn sorted_session_records(
+        files: &[SessionFileRows],
+    ) -> (Vec<(&TraceFileRow, &PathBuf)>, Vec<Option<usize>>) {
         let mut records: Vec<_> = files
             .iter()
             .flat_map(|(file, rows)| rows.iter().map(move |row| (row, file)))
@@ -674,6 +672,22 @@ impl TracePageReader {
                 }
             })
             .collect();
+        (records, ordinals)
+    }
+    fn page(
+        &self,
+        id: &str,
+        offset: Option<usize>,
+        before: Option<usize>,
+        limit: usize,
+        summary_only: bool,
+        request_id: Option<&str>,
+    ) -> Result<Option<Value>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(files) = self.load_session_files(id)? else {
+            return Ok(None);
+        };
+        let (records, ordinals) = Self::sorted_session_records(&files);
         let offset = if let Some(request_id) = request_id {
             let Some(index) = records
                 .iter()
@@ -711,18 +725,25 @@ impl TracePageReader {
         let single = indexes.len() == 1;
         let mut traces = Vec::new();
         let mut bytes = 0;
+        let mut open_files: BTreeMap<PathBuf, fs::File> = BTreeMap::new();
+        let mut content_decoder = trace_content::BatchDecoder::new();
         for index in indexes {
             let (row, path) = &records[index];
             let mut record = if summary_only {
                 row.summary.clone()
             } else {
-                let mut file = fs::File::open(path).map_err(err)?;
+                let file = match open_files.entry(path.to_path_buf()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(fs::File::open(path).map_err(err)?)
+                    }
+                };
                 file.seek(SeekFrom::Start(row.offset)).map_err(err)?;
                 let mut data = vec![0; row.length];
                 file.read_exact(&mut data).map_err(err)?;
                 let mut record = display_record(
                     &self.prices,
-                    trace_content::decode(path, serde_json::from_slice(&data).map_err(err)?)?,
+                    content_decoder.decode(path, serde_json::from_slice(&data).map_err(err)?)?,
                 );
                 for key in ["auxiliary", "mainOrdinal"] {
                     if let Some(value) = row.summary.get(key) {
@@ -759,12 +780,794 @@ impl TracePageReader {
             json!({"id":id,"traces":traces,"offset":offset,"limit":limit,"total":total,"hasMoreBefore":offset>0,"hasMoreAfter":end<total}),
         ))
     }
+    #[cfg(test)]
+    fn search(&self, id: &str, query: &str, limit: usize) -> Result<Option<Value>> {
+        self.search_with_context(id, query, limit, None)
+    }
+    fn search_with_context(
+        &self,
+        id: &str,
+        query: &str,
+        limit: usize,
+        current_id: Option<&str>,
+    ) -> Result<Option<Value>> {
+        use std::collections::HashMap;
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(files) = self.load_session_files(id)? else {
+            return Ok(None);
+        };
+        let (records, ordinals) = Self::sorted_session_records(&files);
+        let total = records.len();
+        let query = query.trim();
+        let limit = limit.clamp(1, 200);
+        if query.is_empty() {
+            return Ok(Some(
+                json!({"id":id,"query":"","hits":[],"truncated":false,"total":total}),
+            ));
+        }
+        let needle_lower = query.to_lowercase();
+        let mut handles: BTreeMap<&PathBuf, fs::File> = BTreeMap::new();
+        let mut decoder = trace_content::SearchDecoder::new();
+        let mut hits: Vec<Value> = Vec::new();
+        let mut dedup_index: HashMap<(&'static str, String), usize> = HashMap::new();
+        let mut truncated = false;
+        let mut current_scanned = current_id.is_none();
+
+        let make_hit = |row_id: &Value,
+                        turn: usize,
+                        main_ordinal: Option<usize>,
+                        m: &TraceSearchMatch,
+                        is_current: bool| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), row_id.clone());
+            obj.insert("turn".into(), json!(turn));
+            obj.insert("mainOrdinal".into(), json!(main_ordinal));
+            obj.insert("section".into(), json!(m.section));
+            obj.insert("snippet".into(), json!(m.snippet));
+            if let Some(item_index) = m.item_index {
+                obj.insert("itemIndex".into(), json!(item_index));
+            }
+            if let Some(ref item_label) = m.item_label {
+                obj.insert("itemLabel".into(), json!(item_label));
+            }
+            if let Some(ref item_role) = m.item_role {
+                obj.insert("itemRole".into(), json!(item_role));
+            }
+            if is_current {
+                obj.insert("isCurrent".into(), json!(true));
+            }
+            Value::Object(obj)
+        };
+
+        for (index, (row, path)) in records.iter().enumerate() {
+            let row_id_str = row.summary["id"].as_str();
+            let is_current = current_id.is_some() && row_id_str == current_id;
+            if truncated && !is_current {
+                continue;
+            }
+            if is_current {
+                current_scanned = true;
+            }
+            let file = match handles.entry(*path) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(fs::File::open(path).map_err(err)?)
+                }
+            };
+            file.seek(SeekFrom::Start(row.offset)).map_err(err)?;
+            let mut data = vec![0; row.length];
+            file.read_exact(&mut data).map_err(err)?;
+            let raw: Value = serde_json::from_slice(&data).map_err(err)?;
+            let record =
+                decoder.decode_matching(path, raw, &needle_lower, value_contains_needle)?;
+            let matches = search_trace_record(&record, &needle_lower, limit + 1);
+            for m in matches {
+                let dedupable = matches!(
+                    m.section,
+                    "system"
+                        | "messages"
+                        | "tools"
+                        | "request"
+                        | "request headers"
+                        | "client"
+                        | "upstream"
+                );
+                if dedupable {
+                    let key = (m.section, m.snippet.trim().to_owned());
+                    if let Some(&existing_idx) = dedup_index.get(&key) {
+                        let prev_repeats = hits[existing_idx]
+                            .get("repeatCount")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if is_current {
+                            let mut promoted =
+                                make_hit(&row.summary["id"], index + 1, ordinals[index], &m, true);
+                            promoted["repeatCount"] = json!(prev_repeats + 1);
+                            hits[existing_idx] = promoted;
+                        } else {
+                            hits[existing_idx]["repeatCount"] = json!(prev_repeats + 1);
+                        }
+                        continue;
+                    }
+                    if hits.len() >= limit {
+                        truncated = true;
+                        if !is_current {
+                            continue;
+                        }
+                        // Ensure hits in the currently viewed request are still surfaced.
+                        if let Some(replace_idx) = hits.iter().rposition(|h| {
+                            h.get("isCurrent").and_then(Value::as_bool) != Some(true)
+                        }) {
+                            hits[replace_idx] =
+                                make_hit(&row.summary["id"], index + 1, ordinals[index], &m, true);
+                            dedup_index.insert(key, replace_idx);
+                        }
+                        continue;
+                    }
+                    let idx = hits.len();
+                    hits.push(make_hit(
+                        &row.summary["id"],
+                        index + 1,
+                        ordinals[index],
+                        &m,
+                        is_current,
+                    ));
+                    dedup_index.insert(key, idx);
+                } else {
+                    if hits.len() >= limit {
+                        truncated = true;
+                        if !is_current {
+                            continue;
+                        }
+                        if let Some(replace_idx) = hits.iter().rposition(|h| {
+                            h.get("isCurrent").and_then(Value::as_bool) != Some(true)
+                        }) {
+                            hits[replace_idx] =
+                                make_hit(&row.summary["id"], index + 1, ordinals[index], &m, true);
+                        }
+                        continue;
+                    }
+                    hits.push(make_hit(
+                        &row.summary["id"],
+                        index + 1,
+                        ordinals[index],
+                        &m,
+                        is_current,
+                    ));
+                }
+            }
+            if truncated && current_scanned {
+                break;
+            }
+        }
+        Ok(Some(
+            json!({"id":id,"query":query,"hits":hits,"truncated":truncated,"total":total}),
+        ))
+    }
+}
+
+fn slice_snippet_by_bytes(haystack: &str, start: usize, end: usize) -> String {
+    let prefix = haystack[..start]
+        .char_indices()
+        .rev()
+        .nth(69)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let suffix = haystack[end..]
+        .char_indices()
+        .nth(100)
+        .map(|(i, _)| end + i)
+        .unwrap_or(haystack.len());
+    haystack[prefix..suffix].to_owned()
+}
+
+fn find_case_insensitive_snippet(haystack: &str, needle_lower: &str) -> Option<String> {
+    if haystack.is_empty() || needle_lower.is_empty() {
+        return None;
+    }
+    if needle_lower.is_ascii() {
+        let hay = haystack.as_bytes();
+        let needle = needle_lower.as_bytes();
+        if needle.len() > hay.len() {
+            return None;
+        }
+        let pos = hay
+            .windows(needle.len())
+            .position(|window| window.eq_ignore_ascii_case(needle))?;
+        return Some(slice_snippet_by_bytes(haystack, pos, pos + needle.len()));
+    }
+    let hay_lower = haystack.to_lowercase();
+    let pos = hay_lower.find(needle_lower)?;
+    let start_chars = hay_lower[..pos].chars().count();
+    let needle_chars = needle_lower.chars().count();
+    let source = if hay_lower.chars().count() == haystack.chars().count() {
+        haystack
+    } else {
+        &hay_lower
+    };
+    let from = start_chars.saturating_sub(70);
+    let take = (start_chars - from) + needle_chars + 100;
+    Some(source.chars().skip(from).take(take).collect())
+}
+
+fn push_text_line(out: &mut String, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(text);
+}
+
+fn append_system_text(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => {}
+        Value::String(s) => push_text_line(out, s),
+        Value::Array(items) => {
+            for item in items {
+                append_system_text(item, out);
+            }
+        }
+        Value::Object(map) => {
+            let mut matched = false;
+            if let Some(s) = map.get("text").and_then(Value::as_str) {
+                push_text_line(out, s);
+                matched = true;
+            }
+            if let Some(parts) = map.get("parts").and_then(Value::as_array) {
+                for part in parts {
+                    append_system_text(part, out);
+                }
+                matched = true;
+            }
+            if !matched {
+                if let Ok(raw) = serde_json::to_string(value) {
+                    push_text_line(out, &raw);
+                }
+            }
+        }
+        _ => {
+            if let Ok(raw) = serde_json::to_string(value) {
+                push_text_line(out, &raw);
+            }
+        }
+    }
+}
+
+fn append_content_text(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => {}
+        Value::String(s) => push_text_line(out, s),
+        Value::Array(items) => {
+            for item in items {
+                append_content_text(item, out);
+            }
+        }
+        Value::Object(map) => {
+            let mut matched = false;
+            for key in ["text", "thinking", "output", "arguments"] {
+                if let Some(s) = map.get(key).and_then(Value::as_str) {
+                    push_text_line(out, s);
+                    matched = true;
+                }
+            }
+            for key in ["content", "parts", "summary"] {
+                if let Some(nested) = map.get(key) {
+                    append_content_text(nested, out);
+                    matched = true;
+                }
+            }
+            if let Some(input) = map.get("input") {
+                if !input.is_null() {
+                    if let Some(s) = input.as_str() {
+                        push_text_line(out, s);
+                    } else if let Ok(raw) = serde_json::to_string(input) {
+                        push_text_line(out, &raw);
+                    }
+                    matched = true;
+                }
+            }
+            if !matched {
+                if let Ok(raw) = serde_json::to_string(value) {
+                    push_text_line(out, &raw);
+                }
+            }
+        }
+        _ => {
+            if let Ok(raw) = serde_json::to_string(value) {
+                push_text_line(out, &raw);
+            }
+        }
+    }
+}
+
+fn is_system_role(item: &Value) -> bool {
+    matches!(
+        item.get("role").and_then(Value::as_str),
+        Some("system" | "developer")
+    )
+}
+
+fn value_contains_needle(value: &Value, needle_lower: &str) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => {
+            find_case_insensitive_snippet(if *b { "true" } else { "false" }, needle_lower).is_some()
+        }
+        Value::Number(n) => find_case_insensitive_snippet(&n.to_string(), needle_lower).is_some(),
+        Value::String(s) => find_case_insensitive_snippet(s, needle_lower).is_some(),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| value_contains_needle(item, needle_lower)),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            find_case_insensitive_snippet(k, needle_lower).is_some()
+                || value_contains_needle(v, needle_lower)
+        }),
+    }
+}
+
+fn search_json_value(value: &Value, needle_lower: &str) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    if let Some(s) = value.as_str() {
+        return find_case_insensitive_snippet(s, needle_lower);
+    }
+    let serialized = serde_json::to_string(value).ok()?;
+    find_case_insensitive_snippet(&serialized, needle_lower)
+}
+
+struct TraceSearchMatch {
+    section: &'static str,
+    snippet: String,
+    item_index: Option<usize>,
+    item_label: Option<String>,
+    item_role: Option<String>,
+}
+
+impl TraceSearchMatch {
+    fn simple(section: &'static str, snippet: String) -> Self {
+        Self {
+            section,
+            snippet,
+            item_index: None,
+            item_label: None,
+            item_role: None,
+        }
+    }
+}
+
+fn message_role_hint(item: &Value) -> Option<String> {
+    if let Some(role) = item.get("role").and_then(Value::as_str) {
+        return Some(if role == "model" {
+            "assistant".to_owned()
+        } else {
+            role.to_owned()
+        });
+    }
+    let kind = item.get("type").and_then(Value::as_str)?;
+    match kind {
+        "function_call" | "custom_tool_call" | "tool_search_call" | "local_shell_call"
+        | "web_search_call" | "reasoning" => Some("assistant".to_owned()),
+        "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
+            Some("tool".to_owned())
+        }
+        "compaction" | "compaction_summary" | "context_compaction" | "compaction_trigger" => {
+            Some(kind.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn tool_decl_name(tool: &Value) -> Option<String> {
+    tool.get("name")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            tool.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| tool.get("id").and_then(Value::as_str))
+        .or_else(|| tool.get("type").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn search_trace_record(
+    record: &Value,
+    needle_lower: &str,
+    max_hits: usize,
+) -> Vec<TraceSearchMatch> {
+    if max_hits == 0 {
+        return Vec::new();
+    }
+    let mut hits: Vec<TraceSearchMatch> = Vec::new();
+    let req = &record["request"];
+    let res = &record["response"];
+    let body = &req["body"];
+
+    // 1. system (instructions / system / systemInstruction / system|developer messages)
+    let mut sys_text = String::new();
+    let mut sys_raw: Vec<&Value> = Vec::new();
+    if let Some(map) = body.as_object() {
+        for key in ["system", "instructions", "systemInstruction"] {
+            if let Some(val) = map.get(key).filter(|v| !v.is_null()) {
+                append_system_text(val, &mut sys_text);
+                sys_raw.push(val);
+            }
+        }
+        for key in ["messages", "input"] {
+            if let Some(items) = map.get(key).and_then(Value::as_array) {
+                for item in items {
+                    if is_system_role(item) {
+                        if let Some(content) = item.get("content") {
+                            append_system_text(content, &mut sys_text);
+                        }
+                        sys_raw.push(item);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(snippet) = find_case_insensitive_snippet(&sys_text, needle_lower).or_else(|| {
+        sys_raw
+            .iter()
+            .find_map(|v| search_json_value(v, needle_lower))
+    }) {
+        hits.push(TraceSearchMatch::simple("system", snippet));
+        if hits.len() >= max_hits {
+            return hits;
+        }
+    }
+
+    // 2. messages (scan newest message first so multi-turn conversations surface
+    // the newly introduced message and its exact index rather than turn-1 history)
+    let mut msg_hit: Option<TraceSearchMatch> = None;
+    if let Some(map) = body.as_object() {
+        for key in ["messages", "input", "contents"] {
+            if msg_hit.is_some() {
+                break;
+            }
+            let Some(val) = map.get(key).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            if let Some(items) = val.as_array() {
+                for (raw_idx, item) in items.iter().enumerate().rev() {
+                    if item.is_null() || is_system_role(item) {
+                        continue;
+                    }
+                    if key == "input"
+                        && item.get("type").and_then(Value::as_str) == Some("additional_tools")
+                    {
+                        continue;
+                    }
+                    let mut item_text = String::new();
+                    append_content_text(item, &mut item_text);
+                    if let Some(snippet) = find_case_insensitive_snippet(&item_text, needle_lower)
+                        .or_else(|| search_json_value(item, needle_lower))
+                    {
+                        msg_hit = Some(TraceSearchMatch {
+                            section: "messages",
+                            snippet,
+                            item_index: Some(raw_idx),
+                            item_label: None,
+                            item_role: message_role_hint(item),
+                        });
+                        break;
+                    }
+                }
+            } else {
+                let mut item_text = String::new();
+                append_content_text(val, &mut item_text);
+                if let Some(snippet) = find_case_insensitive_snippet(&item_text, needle_lower)
+                    .or_else(|| search_json_value(val, needle_lower))
+                {
+                    msg_hit = Some(TraceSearchMatch {
+                        section: "messages",
+                        snippet,
+                        item_index: Some(0),
+                        item_label: None,
+                        item_role: Some("user".to_owned()),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(found) = msg_hit {
+        hits.push(found);
+        if hits.len() >= max_hits {
+            return hits;
+        }
+    }
+
+    // 3. tools (tools / functions / additional_tools in input)
+    if let Some(map) = body.as_object() {
+        let mut tool_hit: Option<TraceSearchMatch> = None;
+        let mut tool_idx = 0usize;
+        let scan_tool = |tool: &Value, idx: usize| -> Option<TraceSearchMatch> {
+            let snippet = search_json_value(tool, needle_lower)?;
+            Some(TraceSearchMatch {
+                section: "tools",
+                snippet,
+                item_index: Some(idx),
+                item_label: tool_decl_name(tool),
+                item_role: None,
+            })
+        };
+        if let Some(items) = map.get("tools").and_then(Value::as_array) {
+            for tool in items {
+                if let Some(decls) = tool.get("functionDeclarations").and_then(Value::as_array) {
+                    for decl in decls {
+                        if let Some(found) = scan_tool(decl, tool_idx) {
+                            tool_hit = Some(found);
+                            break;
+                        }
+                        tool_idx += 1;
+                    }
+                } else {
+                    if let Some(found) = scan_tool(tool, tool_idx) {
+                        tool_hit = Some(found);
+                    }
+                    tool_idx += 1;
+                }
+                if tool_hit.is_some() {
+                    break;
+                }
+            }
+        } else if let Some(val) = map.get("tools").filter(|v| !v.is_null()) {
+            if let Some(snippet) = search_json_value(val, needle_lower) {
+                tool_hit = Some(TraceSearchMatch::simple("tools", snippet));
+            }
+        }
+        if tool_hit.is_none() {
+            if let Some(items) = map.get("input").and_then(Value::as_array) {
+                for item in items {
+                    if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+                        if let Some(decls) = item.get("tools").and_then(Value::as_array) {
+                            for decl in decls {
+                                if let Some(found) = scan_tool(decl, tool_idx) {
+                                    tool_hit = Some(found);
+                                    break;
+                                }
+                                tool_idx += 1;
+                            }
+                        }
+                    }
+                    if tool_hit.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        if tool_hit.is_none() {
+            if let Some(items) = map.get("functions").and_then(Value::as_array) {
+                for (i, tool) in items.iter().enumerate() {
+                    if let Some(found) = scan_tool(tool, i) {
+                        tool_hit = Some(found);
+                        break;
+                    }
+                }
+            } else if let Some(val) = map.get("functions").filter(|v| !v.is_null()) {
+                if let Some(snippet) = search_json_value(val, needle_lower) {
+                    tool_hit = Some(TraceSearchMatch::simple("tools", snippet));
+                }
+            }
+        }
+        if let Some(found) = tool_hit {
+            hits.push(found);
+            if hits.len() >= max_hits {
+                return hits;
+            }
+        }
+    }
+
+    // 4. request (other request body parameters, or non-object body)
+    let req_hit = if let Some(map) = body.as_object() {
+        let rest: serde_json::Map<String, Value> = map
+            .iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "system"
+                        | "instructions"
+                        | "systemInstruction"
+                        | "messages"
+                        | "input"
+                        | "contents"
+                        | "tools"
+                        | "functions"
+                )
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if rest.is_empty() {
+            None
+        } else {
+            search_json_value(&Value::Object(rest), needle_lower)
+        }
+    } else {
+        search_json_value(body, needle_lower)
+    };
+    if let Some(snippet) = req_hit {
+        hits.push(TraceSearchMatch::simple("request", snippet));
+        if hits.len() >= max_hits {
+            return hits;
+        }
+    }
+
+    // 5. response (readable response content first, then full JSON / rawBody)
+    let mut res_text = String::new();
+    for snap in [record["sse"].get("snapshot"), res.get("snapshot")]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(content) = snap.get("content") {
+            append_content_text(content, &mut res_text);
+        }
+    }
+    if let Some(res_body) = res.get("body") {
+        if let Some(map) = res_body.as_object() {
+            for key in ["output", "content", "choices", "candidates"] {
+                if let Some(val) = map.get(key) {
+                    append_content_text(val, &mut res_text);
+                }
+            }
+        } else {
+            append_content_text(res_body, &mut res_text);
+        }
+    }
+    let res_hit = find_case_insensitive_snippet(&res_text, needle_lower)
+        .or_else(|| {
+            record["sse"]
+                .get("snapshot")
+                .and_then(|v| search_json_value(v, needle_lower))
+        })
+        .or_else(|| {
+            res.get("snapshot")
+                .and_then(|v| search_json_value(v, needle_lower))
+        })
+        .or_else(|| {
+            res.get("body")
+                .and_then(|v| search_json_value(v, needle_lower))
+        })
+        .or_else(|| {
+            res.get("rawBody")
+                .and_then(Value::as_str)
+                .and_then(|s| find_case_insensitive_snippet(s, needle_lower))
+        });
+    if let Some(snippet) = res_hit {
+        hits.push(TraceSearchMatch::simple("response", snippet));
+        if hits.len() >= max_hits {
+            return hits;
+        }
+    }
+
+    // 6. sse events (per-event index so clicking opens the exact SSE group & row)
+    if let Some(events) = record["sse"].get("events").and_then(Value::as_array) {
+        for (i, ev) in events.iter().enumerate() {
+            if let Some(snippet) = search_json_value(ev, needle_lower) {
+                let label = ev
+                    .get("event")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                hits.push(TraceSearchMatch {
+                    section: "sse",
+                    snippet,
+                    item_index: Some(i),
+                    item_label: label,
+                    item_role: None,
+                });
+                if hits.len() >= max_hits {
+                    return hits;
+                }
+                break;
+            }
+        }
+    } else if let Some(snippet) = record["sse"]
+        .get("events")
+        .and_then(|v| search_json_value(v, needle_lower))
+    {
+        hits.push(TraceSearchMatch::simple("sse", snippet));
+        if hits.len() >= max_hits {
+            return hits;
+        }
+    }
+
+    // 7. upstream
+    if let Some(snippet) = record
+        .get("upstream")
+        .and_then(|v| search_json_value(v, needle_lower))
+    {
+        hits.push(TraceSearchMatch::simple("upstream", snippet));
+        if hits.len() >= max_hits {
+            return hits;
+        }
+    }
+
+    // 8. request headers
+    if let Some(snippet) = req
+        .get("headers")
+        .and_then(|v| search_json_value(v, needle_lower))
+    {
+        hits.push(TraceSearchMatch::simple("request headers", snippet));
+        if hits.len() >= max_hits {
+            return hits;
+        }
+    }
+
+    // 9. response headers
+    if let Some(snippet) = res
+        .get("headers")
+        .and_then(|v| search_json_value(v, needle_lower))
+    {
+        hits.push(TraceSearchMatch::simple("response headers", snippet));
+        if hits.len() >= max_hits {
+            return hits;
+        }
+    }
+
+    // 10. client / provider metadata
+    let mut client = serde_json::Map::new();
+    for key in [
+        "source",
+        "client",
+        "clientIdentity",
+        "provider",
+        "protocol",
+        "captureMode",
+        "routedBy",
+        "clientConversationKey",
+    ] {
+        if let Some(val) = record.get(key).filter(|v| !v.is_null()) {
+            client.insert(key.to_owned(), val.clone());
+        }
+    }
+    if !client.is_empty() {
+        if let Some(snippet) = search_json_value(&Value::Object(client), needle_lower) {
+            hits.push(TraceSearchMatch::simple("client", snippet));
+            if hits.len() >= max_hits {
+                return hits;
+            }
+        }
+    }
+
+    // 11. endpoint & error
+    let mut endpoint_parts: Vec<String> = Vec::new();
+    for value in [
+        req.get("method"),
+        req.get("apiType"),
+        req.get("path"),
+        req.get("url"),
+        req.get("model"),
+        res.get("statusCode"),
+        res.get("statusMessage"),
+        record.get("error"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match value {
+            Value::String(s) if !s.is_empty() => endpoint_parts.push(s.clone()),
+            Value::Number(n) => endpoint_parts.push(n.to_string()),
+            _ => {}
+        }
+    }
+    if !endpoint_parts.is_empty() {
+        let joined = endpoint_parts.join(" ");
+        if let Some(snippet) = find_case_insensitive_snippet(&joined, needle_lower) {
+            hits.push(TraceSearchMatch::simple("endpoint", snippet));
+        }
+    }
+    hits
 }
 
 pub(super) struct TraceStore {
     data_root: PathBuf,
     pub root: PathBuf,
-    pub prices: Vec<Value>,
+    pub prices: Arc<Vec<Value>>,
+    price_key: String,
     pub active: bool,
     pub theme: String,
     pub language: String,
@@ -788,8 +1591,21 @@ pub(super) struct TraceStore {
     history_full: bool,
     history_pending: std::collections::BTreeSet<String>,
     pub history_revision: u64,
+    cached_size: std::cell::Cell<Option<(u64, std::time::Instant)>>,
+    cached_stats: std::cell::RefCell<Option<(chrono::NaiveDate, Value)>>,
+}
+fn compute_price_key(prices: &[Value]) -> String {
+    digest(serde_json::to_string(prices).unwrap_or_default().as_bytes())
 }
 impl TraceStore {
+    pub fn set_prices(&mut self, prices: Vec<Value>) {
+        self.price_key = compute_price_key(&prices);
+        self.prices = Arc::new(prices);
+        self.invalidate_stats();
+    }
+    fn invalidate_stats(&self) {
+        self.cached_stats.borrow_mut().take();
+    }
     pub fn resource_counts(&self) -> Value {
         let cache = self.page_cache.lock().unwrap();
         json!({"eventReceivers":self.events.receiver_count(),"pageCacheFiles":cache.len(),
@@ -836,7 +1652,7 @@ impl TraceStore {
             .flatten()
             .filter(|_| !background_history)
         {
-            if session["captureClassificationVersion"] == 1 {
+            if session["captureClassificationVersion"] == trace_classification::VERSION {
                 continue;
             }
             let path = PathBuf::from(text(session, "jsonlPath"));
@@ -859,9 +1675,12 @@ impl TraceStore {
                 }
             }
         }
+        let prices = load_prices(data_root);
+        let price_key = compute_price_key(&prices);
         let store = Arc::new(std::sync::Mutex::new(Self {
             data_root: data_root.to_path_buf(),
-            prices: load_prices(data_root),
+            prices: Arc::new(prices),
+            price_key,
             root,
             active: false,
             theme: "day".into(),
@@ -886,6 +1705,8 @@ impl TraceStore {
             history_full: false,
             history_pending: std::collections::BTreeSet::new(),
             history_revision: 0,
+            cached_size: std::cell::Cell::new(None),
+            cached_stats: std::cell::RefCell::new(None),
         }));
         {
             let mut state = store.lock().map_err(err)?;
@@ -921,6 +1742,7 @@ impl TraceStore {
         self.index = index;
         self.index_source = source;
         if changed {
+            self.invalidate_stats();
             self.refresh_legacy_costs();
         }
         self.read_problem = None;
@@ -962,6 +1784,28 @@ impl TraceStore {
         }
         result
     }
+    #[allow(dead_code)]
+    pub fn recent_codex_files(&self) -> Vec<PathBuf> {
+        let mut sessions: Vec<_> = self.index["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["source"] == "codex-cli")
+            .collect();
+        sessions.sort_unstable_by(|a, b| text(b, "updatedAt").cmp(text(a, "updatedAt")));
+        sessions
+            .into_iter()
+            .filter_map(|s| {
+                let id = text(s, "id");
+                (id.len() == 32
+                    && id.starts_with("session-")
+                    && id[8..].bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| self.root.join(format!("{id}.jsonl")))
+            })
+            .take(3)
+            .collect()
+    }
+
     pub fn totals(&self) -> (usize, u64, u64) {
         let sessions = self.index["sessions"].as_array().unwrap();
         (
@@ -973,8 +1817,16 @@ impl TraceStore {
             self.size(),
         )
     }
+    fn invalidate_size(&self) {
+        self.cached_size.set(None);
+    }
     fn size(&self) -> u64 {
-        fs::read_dir(&self.root)
+        if let Some((bytes, at)) = self.cached_size.get() {
+            if at.elapsed() < Duration::from_millis(1500) {
+                return bytes;
+            }
+        }
+        let bytes: u64 = fs::read_dir(&self.root)
             .into_iter()
             .flatten()
             .flatten()
@@ -985,7 +1837,10 @@ impl TraceStore {
             })
             .filter_map(|e| e.metadata().ok())
             .map(|m| m.len())
-            .sum()
+            .sum();
+        self.cached_size
+            .set(Some((bytes, std::time::Instant::now())));
+        bytes
     }
     /// Rebuild only display aggregates; raw logs, index bytes and frozen prices
     /// are untouched. Legacy rows use today's explicitly labelled reference.
@@ -1004,6 +1859,7 @@ impl TraceStore {
         job.refresh(|| false);
         self.legacy_costs = job.legacy_costs;
         self.legacy_annotations.extend(job.legacy_annotations);
+        self.invalidate_stats();
     }
     fn refresh_legacy_session(&mut self, id: &str) {
         if self.background_history {
@@ -1102,6 +1958,7 @@ impl TraceStore {
             if state.limit == 0 && !pending {
                 state.apply_retention();
             }
+            state.invalidate_stats();
             let _ = state.events.send("event: reset\ndata: {}\n\n".into());
             if !pending {
                 return;
@@ -1134,7 +1991,7 @@ impl TraceStore {
 struct LegacyHistory {
     root: PathBuf,
     index: Value,
-    prices: Vec<Value>,
+    prices: Arc<Vec<Value>>,
     legacy_costs: BTreeMap<String, Value>,
     legacy_annotations: BTreeMap<String, Value>,
 }
@@ -1149,7 +2006,7 @@ impl LegacyHistory {
             if path.parent() != Some(self.root.as_path()) {
                 continue;
             }
-            if session["captureClassificationVersion"] != 1 {
+            if session["captureClassificationVersion"] != trace_classification::VERSION {
                 use std::io::{BufRead, BufReader};
                 if let Ok(file) = fs::File::open(&path) {
                     let mut line = String::new();
@@ -1300,7 +2157,15 @@ impl TraceStore {
                 }
             }
             if let Some(annotation) = self.legacy_annotations.get(text(session, "id")) {
+                let had_main = session["hasMainTurn"] == true;
                 for (key, value) in annotation.as_object().into_iter().flatten() {
+                    if had_main
+                        && ((key == "hidden" && value == true)
+                            || (key == "hasMainTurn" && value == false)
+                            || (key == "firstPrompt" && value.as_str() == Some("")))
+                    {
+                        continue;
+                    }
                     session[key] = value.clone();
                 }
             }
@@ -1315,12 +2180,44 @@ impl TraceStore {
         json!({"theme":self.theme,"language":self.language,"active":active,"rootPath":self.root,"generatedAt":iso(millis()),"sessions":self.project_sessions(false),"usageSummaries":self.retained_usage_summaries(),"traces":[],"storage":{"rootPath":self.root,"totalBytes":self.size(),"maxBytes":self.limit}})
     }
     pub fn stats(&self) -> Value {
-        let now = millis();
         let today = Local::now().date_naive();
-        let mut total = json!({"tokens":0,"costUsd":0.0,"costComplete":true,"knownCostRequests":0});
-        let mut day = total.clone();
-        let mut week = total.clone();
-        let mut series = vec![];
+        if let Some((cached_day, cached)) = self.cached_stats.borrow().as_ref() {
+            if *cached_day == today {
+                return cached.clone();
+            }
+        }
+        #[derive(Clone, Copy)]
+        struct PeriodTotals {
+            tokens: u64,
+            cost_usd: f64,
+            cost_complete: bool,
+            known_cost_requests: u64,
+        }
+        impl PeriodTotals {
+            fn new() -> Self {
+                Self {
+                    tokens: 0,
+                    cost_usd: 0.0,
+                    cost_complete: true,
+                    known_cost_requests: 0,
+                }
+            }
+            fn to_json(self) -> Value {
+                json!({
+                    "tokens": self.tokens,
+                    "costUsd": self.cost_usd,
+                    "costComplete": self.cost_complete,
+                    "knownCostRequests": self.known_cost_requests,
+                })
+            }
+        }
+        let now = millis();
+        let week_cutoff = now.saturating_sub(7 * 86_400_000);
+        let mut total = PeriodTotals::new();
+        let mut day = PeriodTotals::new();
+        let mut week = PeriodTotals::new();
+        let mut legacy_series: Vec<Value> = vec![];
+        let mut native_series: Vec<(u128, u64)> = vec![];
         let sessions = self.view_sessions();
         for session in sessions
             .iter()
@@ -1340,38 +2237,28 @@ impl TraceStore {
         {
             if !session["nativeUsage"].is_array() {
                 let tokens = session["totalTokens"].as_u64().unwrap_or(0);
-                total["tokens"] = json!(total["tokens"].as_u64().unwrap_or(0) + tokens);
+                total.tokens += tokens;
                 if tokens > 0 {
-                    total["costComplete"] = json!(false);
+                    total.cost_complete = false;
                 }
                 for (date, usage) in session["dailyUsage"].as_object().into_iter().flatten() {
                     if let Ok(date) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") {
                         let tokens = usage["tokens"].as_u64().unwrap_or(0);
-                        for period in
-                            [&mut day, &mut week]
-                                .iter_mut()
-                                .enumerate()
-                                .filter_map(|(i, p)| {
-                                    if (i == 0 && date == today)
-                                        || (i == 1
-                                            && date <= today
-                                            && today.signed_duration_since(date).num_days() < 7)
-                                    {
-                                        Some(p)
-                                    } else {
-                                        None
-                                    }
-                                })
-                        {
-                            period["tokens"] =
-                                json!(period["tokens"].as_u64().unwrap_or(0) + tokens);
+                        if date == today {
+                            day.tokens += tokens;
                             if tokens > 0 {
-                                period["costComplete"] = json!(false);
+                                day.cost_complete = false;
+                            }
+                        }
+                        if date <= today && today.signed_duration_since(date).num_days() < 7 {
+                            week.tokens += tokens;
+                            if tokens > 0 {
+                                week.cost_complete = false;
                             }
                         }
                     }
                 }
-                series.extend(
+                legacy_series.extend(
                     session["recentRatePoints"]
                         .as_array()
                         .into_iter()
@@ -1389,41 +2276,61 @@ impl TraceStore {
                 let complete = point["costComplete"]
                     .as_bool()
                     .unwrap_or(point["costUsd"].as_f64().is_some());
-                for period in [&mut total, &mut day, &mut week]
-                    .iter_mut()
-                    .enumerate()
-                    .filter_map(|(i, p)| {
-                        if i == 0
-                            || (i == 1
-                                && DateTime::<Utc>::from_timestamp_millis(at as i64)
-                                    .is_some_and(|t| t.with_timezone(&Local).date_naive() == today))
-                            || (i == 2 && at + 7 * 86_400_000 >= now)
-                        {
-                            Some(p)
-                        } else {
-                            None
-                        }
-                    })
-                {
-                    period["tokens"] = json!(period["tokens"].as_u64().unwrap_or(0) + tokens);
-                    period["costUsd"] =
-                        json!(period["costUsd"].as_f64().unwrap_or(0.0) + cost.unwrap_or(0.0));
-                    if cost.is_some() {
-                        period["knownCostRequests"] =
-                            json!(period["knownCostRequests"].as_u64().unwrap_or(0) + 1);
+                let add = |period: &mut PeriodTotals| {
+                    period.tokens += tokens;
+                    if let Some(c) = cost {
+                        period.cost_usd += c;
+                        period.known_cost_requests += 1;
                     }
                     if !complete {
-                        period["costComplete"] = json!(false);
+                        period.cost_complete = false;
                     }
+                };
+                add(&mut total);
+                if DateTime::<Utc>::from_timestamp_millis(at as i64)
+                    .is_some_and(|t| t.with_timezone(&Local).date_naive() == today)
+                {
+                    add(&mut day);
                 }
-                series.push(json!({"at":iso(at),"tokens":tokens}));
+                if at >= week_cutoff {
+                    add(&mut week);
+                }
+                native_series.push((at, tokens));
             }
         }
-        series.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
-        if series.len() > 1000 {
-            series.drain(..series.len() - 1000);
-        }
-        json!({"total":total,"today":day,"week":week,"series":series})
+        let series = if legacy_series.is_empty() {
+            native_series.sort_unstable_by_key(|&(at, _)| at);
+            if native_series.len() > 1000 {
+                native_series.drain(..native_series.len() - 1000);
+            }
+            native_series
+                .into_iter()
+                .map(|(at, tokens)| json!({"at":iso(at),"tokens":tokens}))
+                .collect::<Vec<_>>()
+        } else {
+            native_series.sort_unstable_by_key(|&(at, _)| at);
+            if native_series.len() > 1000 {
+                native_series.drain(..native_series.len() - 1000);
+            }
+            legacy_series.extend(
+                native_series
+                    .into_iter()
+                    .map(|(at, tokens)| json!({"at":iso(at),"tokens":tokens})),
+            );
+            legacy_series.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
+            if legacy_series.len() > 1000 {
+                legacy_series.drain(..legacy_series.len() - 1000);
+            }
+            legacy_series
+        };
+        let result = json!({
+            "total": total.to_json(),
+            "today": day.to_json(),
+            "week": week.to_json(),
+            "series": series,
+        });
+        *self.cached_stats.borrow_mut() = Some((today, result.clone()));
+        result
     }
     #[cfg(test)]
     pub fn page(
@@ -1435,12 +2342,37 @@ impl TraceStore {
     ) -> Result<Option<Value>> {
         self.page_projection(id, offset, before, limit, false, None)
     }
+    #[cfg(test)]
     fn page_reader(&self) -> TracePageReader {
+        self.page_reader_scoped(None)
+    }
+    fn page_reader_for(&self, target_id: &str) -> TracePageReader {
+        self.page_reader_scoped(Some(target_id))
+    }
+    fn page_reader_scoped(&self, target_id: Option<&str>) -> TracePageReader {
         // Capture committed file boundaries while the writer is excluded. Later
         // appends cannot expose half a JSON line to this read-only snapshot.
         let sessions = self.project_sessions(false);
+        let target_conv = target_id.and_then(|id| {
+            sessions.iter().find(|s| s["id"] == id).map(|s| {
+                (
+                    text(s, "clientConversationKey").to_owned(),
+                    text(s, "source").to_owned(),
+                )
+            })
+        });
         let files = sessions
             .iter()
+            .filter(|session| match (target_id, &target_conv) {
+                (Some(id), Some((conv_key, source))) => {
+                    session["id"] == id
+                        || (!conv_key.is_empty()
+                            && text(session, "clientConversationKey") == conv_key
+                            && text(session, "source") == source)
+                }
+                (Some(_), None) => false,
+                (None, _) => true,
+            })
             .filter_map(|session| {
                 let path = PathBuf::from(session["jsonlPath"].as_str()?);
                 let metadata = fs::metadata(&path).ok()?;
@@ -1448,13 +2380,9 @@ impl TraceStore {
             })
             .collect();
         TracePageReader {
-            price_key: digest(
-                serde_json::to_string(&self.prices)
-                    .unwrap_or_default()
-                    .as_bytes(),
-            ),
+            price_key: self.price_key.clone(),
             root: self.root.clone(),
-            prices: self.prices.clone(),
+            prices: Arc::clone(&self.prices),
             sessions,
             files,
             cache: self.page_cache.clone(),
@@ -1472,6 +2400,10 @@ impl TraceStore {
     ) -> Result<Option<Value>> {
         self.page_reader()
             .page(id, offset, before, limit, summary_only, request_id)
+    }
+    #[cfg(test)]
+    pub fn search(&self, id: &str, query: &str, limit: usize) -> Result<Option<Value>> {
+        self.page_reader().search(id, query, limit)
     }
     fn session_file(&self, id: &str) -> Result<PathBuf> {
         let sessions = self.view_sessions();
@@ -1493,6 +2425,14 @@ impl TraceStore {
         self.with_writer(true, |store| store.delete_owned(id, clear_usage))
     }
     fn delete_owned(&mut self, id: &str, clear_usage: bool) -> Result<bool> {
+        self.delete_owned_inner(id, clear_usage, true)
+    }
+    fn delete_owned_inner(
+        &mut self,
+        id: &str,
+        clear_usage: bool,
+        persist_now: bool,
+    ) -> Result<bool> {
         if !clear_usage {
             self.finish_history_before_retention();
         }
@@ -1530,7 +2470,12 @@ impl TraceStore {
             }
             trace_content::remove(&file)?;
         }
-        let before = self.index.clone();
+        self.invalidate_size();
+        let before = if persist_now {
+            Some(self.index.clone())
+        } else {
+            None
+        };
         if !clear_usage {
             for target in &targets {
                 self.retain_session_usage(target);
@@ -1541,9 +2486,11 @@ impl TraceStore {
             .as_array_mut()
             .unwrap()
             .retain(|s| !ids.contains(&s["id"]));
-        if let Err(error) = self.persist() {
-            self.index = before;
-            return Err(error);
+        if let Some(before) = before {
+            if let Err(error) = self.persist() {
+                self.index = before;
+                return Err(error);
+            }
         }
         for id in ids.iter().filter_map(Value::as_str) {
             self.release_session_views(id);
@@ -1590,10 +2537,11 @@ impl TraceStore {
             let mut valid = 0;
             let mut malformed = 0;
             let mut id = String::new();
+            let mut decoder = trace_content::BatchDecoder::new();
             for line in source.lines().filter(|l| !l.is_empty()) {
                 let parsed = serde_json::from_str::<Value>(line).map_err(err);
                 let decoded = parsed.and_then(|record| {
-                    trace_content::decode(&entry.path(), record).inspect_err(|error| {
+                    decoder.decode(&entry.path(), record).inspect_err(|error| {
                         content_errors.push(json!({"jsonlPath":entry.path(),"error":error}));
                     })
                 });
@@ -1700,10 +2648,11 @@ impl TraceStore {
                 return Err("修复路径越界".into());
             }
             let source = read(&path)?.unwrap_or_default();
+            let mut decoder = trace_content::BatchDecoder::new();
             let rows: Vec<Value> = source
                 .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .map(|record| trace_content::decode(&path, record))
+                .map(|record| decoder.decode(&path, record))
                 .collect::<Result<Vec<_>>>()?
                 .into_iter()
                 .filter(|v| {
@@ -1789,6 +2738,7 @@ impl TraceStore {
         write_checked(&index, prior_source.as_deref().unwrap_or_default(), &next)?;
         self.index_source = Some(next);
         self.index = repaired;
+        self.invalidate_size();
         self.refresh_legacy_costs();
         self.read_problem = None;
         let mut result = plan;
@@ -1807,8 +2757,22 @@ impl TraceStore {
             .iter()
             .filter_map(|s| s["id"].as_str().map(str::to_string))
             .collect();
+        let mut removed = false;
+        let mut loop_err = None;
         for id in ids {
-            self.delete_owned(&id, true)?;
+            match self.delete_owned_inner(&id, true, false) {
+                Ok(changed) => removed |= changed,
+                Err(error) => {
+                    loop_err = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = loop_err {
+            if removed {
+                let _ = self.persist();
+            }
+            return Err(error);
         }
         self.index.as_object_mut().unwrap().remove("usageOnly");
         self.persist()?;
@@ -1961,33 +2925,60 @@ impl TraceStore {
             .into_iter()
             .filter(|s| !self.recording.contains_key(text(s, "id")))
             .collect();
+        let mut ready = Vec::with_capacity(completed.len());
+        let mut first_error = None;
         for session in completed {
             let path = PathBuf::from(session["jsonlPath"].as_str().ok_or("索引路径无效")?);
             if path.parent() != Some(self.root.as_path()) {
-                return Err("索引路径越界".into());
+                first_error = Some("索引路径越界".into());
+                break;
             }
             if path.exists() {
-                fs::File::open(&path).map_err(err)?;
+                if let Err(error) = fs::File::open(&path).map_err(err) {
+                    first_error = Some(error);
+                    break;
+                }
             }
-            let _deletion_guard = trace_content::deletion_guard(&path)?;
+            match trace_content::deletion_guard(&path) {
+                Ok(guard) => ready.push((session, path, guard)),
+                Err(error) => {
+                    first_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if !ready.is_empty() {
             let before = self.index.clone();
-            self.retain_session_usage(&session);
+            let remove_ids: std::collections::HashSet<&str> = ready
+                .iter()
+                .map(|(session, _, _)| text(session, "id"))
+                .collect();
+            for (session, _, _) in &ready {
+                self.retain_session_usage(session);
+            }
             self.index["sessions"]
                 .as_array_mut()
                 .unwrap()
-                .retain(|s| s["id"] != session["id"]);
-            // Commit accounting before unlinking details. A retry removes the
-            // leftover native file without counting that session a second time.
+                .retain(|s| !remove_ids.contains(text(s, "id")));
+            // Commit accounting once before unlinking details. A retry removes any
+            // leftover native file without counting those sessions a second time.
             if let Err(error) = self.persist() {
                 self.index = before;
                 return Err(error);
             }
-            if path.exists() {
-                fs::remove_file(&path).map_err(err)?;
+            for (session, path, _guard) in ready {
+                if path.exists() {
+                    fs::remove_file(&path).map_err(err)?;
+                }
+                trace_content::remove(&path)?;
+                self.release_session_views(text(&session, "id"));
             }
-            trace_content::remove(&path)?;
-            self.release_session_views(text(&session, "id"));
+            self.invalidate_size();
         }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        let mut orphan_removed = false;
         for entry in fs::read_dir(&self.root).map_err(err)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(id) = name
@@ -2008,7 +2999,11 @@ impl TraceStore {
                     fs::remove_file(&log).map_err(err)?;
                 }
                 trace_content::remove(&log)?;
+                orphan_removed = true;
             }
+        }
+        if orphan_removed {
+            self.invalidate_size();
         }
         Ok(())
     }
@@ -2025,6 +3020,8 @@ impl TraceStore {
             &source,
         )?;
         self.index_source = Some(source);
+        self.invalidate_size();
+        self.invalidate_stats();
         let _ = self.events.send("event: reset\ndata: {}\n\n".into());
         Ok(())
     }
@@ -2047,11 +3044,7 @@ impl TraceStore {
         if metadata.len() != previous.len().saturating_add(line_bytes as u64) {
             return;
         }
-        let price_key = digest(
-            serde_json::to_string(&self.prices)
-                .unwrap_or_default()
-                .as_bytes(),
-        );
+        let price_key = self.price_key.clone();
         let mut entry = match cached {
             Some(entry)
                 if entry.length == previous.len()
@@ -2192,11 +3185,18 @@ impl TraceStore {
                 .unwrap_or_else(|| json!([]));
         }
         let auxiliary = annotation["auxiliary"].is_string();
-        summary["captureClassificationVersion"] = json!(1);
+        summary["captureClassificationVersion"] = json!(trace_classification::VERSION);
         if !auxiliary {
             summary["hidden"] = json!(false);
             if summary["hasMainTurn"] != true || text(summary, "firstPrompt").is_empty() {
                 summary["firstPrompt"] = annotation["firstPrompt"].clone();
+            }
+            for field in ["promptHashes", "promptLeadHashes"] {
+                if let Some(value) = annotation.get(field) {
+                    if summary["hasMainTurn"] != true || !summary[field].is_array() {
+                        summary[field] = value.clone();
+                    }
+                }
             }
             summary["hasMainTurn"] = json!(true);
         } else {
@@ -2204,7 +3204,7 @@ impl TraceStore {
                 summary["hidden"] = json!(true);
                 summary["firstPrompt"] = json!("");
             }
-            for field in ["title", "titlePromptHash"] {
+            for field in ["title", "titlePromptHash", "titlePromptLeadHash"] {
                 if let Some(value) = annotation.get(field) {
                     summary[field] = value.clone();
                 }
@@ -2313,6 +3313,8 @@ impl TraceStore {
     }
     fn cleanup_to_limit(&mut self) -> Result<()> {
         if !self.usage_only && self.auto_cleanup && self.limit > 0 {
+            let mut removed = false;
+            let mut loop_err = None;
             while self.size() > self.limit && !self.index["sessions"].as_array().unwrap().is_empty()
             {
                 let oldest = self.index["sessions"]
@@ -2337,7 +3339,20 @@ impl TraceStore {
                 let Some(oldest) = oldest.and_then(|s| s["id"].as_str()).map(str::to_string) else {
                     break;
                 };
-                self.delete_owned(&oldest, false)?;
+                match self.delete_owned_inner(&oldest, false, false) {
+                    Ok(true) => removed = true,
+                    Ok(false) => break,
+                    Err(error) => {
+                        loop_err = Some(error);
+                        break;
+                    }
+                }
+            }
+            if removed {
+                self.persist()?;
+            }
+            if let Some(error) = loop_err {
+                return Err(error);
             }
         }
         Ok(())
@@ -2532,10 +3547,14 @@ impl Drop for ClientBodyGuard {
 mod client_evidence_tests {
     use super::*;
 
+    fn physical_temp_dir() -> PathBuf {
+        fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir())
+    }
+
     #[test]
     fn summary_projection_matches_full_cost_usage_and_compaction() {
         let root =
-            std::env::temp_dir().join(format!("xwx-summary-{}-{}", std::process::id(), millis()));
+            physical_temp_dir().join(format!("xwx-summary-{}-{}", std::process::id(), millis()));
         fs::create_dir_all(&root).unwrap();
         let file = root.join("summary.jsonl");
         let prompt = "historical content".repeat(500);
@@ -2571,7 +3590,7 @@ mod client_evidence_tests {
 
     #[test]
     fn viewer_projection_omits_price_history_and_keeps_internal_stats() {
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-compact-state-{}-{}",
             std::process::id(),
             millis()
@@ -2615,7 +3634,7 @@ mod client_evidence_tests {
                 root: root.clone(),
                 sessions: vec![session.clone()],
                 price_key: "benchmark".into(),
-                prices: prices.clone(),
+                prices: Arc::new(prices.clone()),
                 files: BTreeMap::new(),
                 cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             };
@@ -2653,7 +3672,7 @@ mod client_evidence_tests {
 
     #[test]
     fn legacy_cli_resume_reuses_the_owned_file_and_survives_reopen() {
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-legacy-cli-{}-{}",
             std::process::id(),
             millis()
@@ -2715,7 +3734,7 @@ mod client_evidence_tests {
 
     #[test]
     fn stats_distinguish_known_zero_from_missing_cost_without_repricing() {
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-known-cost-{}-{}",
             std::process::id(),
             millis()
@@ -2744,6 +3763,7 @@ mod client_evidence_tests {
                 (json!([]), 0, 0.0, true),
             ] {
                 store.index["sessions"][0]["nativeUsage"] = points;
+                store.invalidate_stats();
                 let stats = store.stats();
                 for period in ["total", "today", "week"] {
                     assert_eq!(stats[period]["knownCostRequests"], count);
@@ -2864,7 +3884,7 @@ mod client_evidence_tests {
             stats,
             json!({"inputTokens":100,"cacheReadTokens":60,"knownRequests":1,"excludedRequests":1})
         );
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-cache-history-{}-{}",
             std::process::id(),
             millis()
@@ -2943,7 +3963,7 @@ mod client_evidence_tests {
 
     #[test]
     fn background_history_is_responsive_coalesces_and_preserves_evidence() {
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-background-history-{}-{}",
             std::process::id(),
             millis()
@@ -2995,7 +4015,7 @@ mod client_evidence_tests {
 
     #[test]
     fn unchanged_writer_and_new_captures_do_not_restart_legacy_history() {
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-history-queue-{}-{}",
             std::process::id(),
             millis()
@@ -3073,7 +4093,7 @@ mod client_evidence_tests {
 
     #[test]
     fn pending_history_retention_keeps_accounting_and_releases_views() {
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-pending-retention-{}-{}",
             std::process::id(),
             millis()
@@ -3115,7 +4135,7 @@ mod client_evidence_tests {
 
     #[test]
     fn legacy_cost_view_rebuilds_raw_usage_without_writing_evidence() {
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-legacy-cost-{}-{}",
             std::process::id(),
             millis()
@@ -3131,9 +4151,9 @@ mod client_evidence_tests {
         let store = TraceStore::open(root.clone(), u64::MAX, false, &root).unwrap();
         {
             let mut store = store.lock().unwrap();
-            store.prices = vec![
+            store.set_prices(vec![
                 json!({"modelId":"legacy-fixture","input":2,"output":10,"cacheRead":0.1,"cacheWrite":2,"tiers":[{"fromInputTokens":0,"input":2,"output":10,"cacheRead":0.1,"cacheWrite":2},{"fromInputTokens":101,"input":4,"output":15,"cacheRead":0.2,"cacheWrite":4}]}),
-            ];
+            ]);
             store.refresh_legacy_costs();
             let view = &store.view_sessions()[0];
             assert_eq!(view["costViewBasis"], "legacy-current-reference");
@@ -3174,7 +4194,7 @@ mod client_evidence_tests {
     }
     #[test]
     fn live_notifications_do_not_retain_full_request_or_response_bodies() {
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-event-bodies-{}-{}",
             std::process::id(),
             millis()
@@ -3219,7 +4239,7 @@ mod client_evidence_tests {
     #[test]
     fn committed_appends_extend_summary_cache_without_reopening_old_bodies() {
         use std::io::Write;
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-append-cache-{}-{}",
             std::process::id(),
             millis()
@@ -3272,7 +4292,9 @@ mod client_evidence_tests {
                 "append and full-read cost projections agree"
             );
         }
-        state.prices = vec![json!({"modelId":"unknown-fixture","input":2,"output":10})];
+        state.set_prices(vec![
+            json!({"modelId":"unknown-fixture","input":2,"output":10}),
+        ]);
         state.append(row("c"), "append-cache").unwrap();
         assert!(
             !state.page_cache.lock().unwrap().contains_key(&file),
@@ -3310,7 +4332,7 @@ mod client_evidence_tests {
     #[test]
     fn page_reader_reuses_metadata_and_observes_committed_appends() {
         use std::io::Write;
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-page-cache-{}-{}",
             std::process::id(),
             millis()
@@ -3360,7 +4382,10 @@ mod client_evidence_tests {
         );
         assert!(!Arc::ptr_eq(&first, &next.file_rows(&file).unwrap()));
         let old_prices = next.file_rows(&file).unwrap();
-        store.lock().unwrap().prices = vec![json!({"model":"changed-reference"})];
+        store
+            .lock()
+            .unwrap()
+            .set_prices(vec![json!({"model":"changed-reference"})]);
         let repriced = store.lock().unwrap().page_reader();
         assert!(!Arc::ptr_eq(
             &old_prices,
@@ -3392,8 +4417,255 @@ mod client_evidence_tests {
     }
 
     #[test]
+    fn session_search_covers_decoded_system_response_upstream_and_unicode() {
+        let root = physical_temp_dir().join(format!(
+            "xwx-session-search-{}-{}",
+            std::process::id(),
+            millis()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("search.jsonl");
+        let pad = "padding-".repeat(250);
+        let first = json!({
+            "id": "turn-1",
+            "sessionId": "search",
+            "source": "codex-cli",
+            "provider": "kiro",
+            "startedAt": "2026-12-08T10:00:00Z",
+            "request": {
+                "method": "POST",
+                "path": "/v1/responses",
+                "model": "claude-opus-4-6",
+                "headers": {"x-trace-hdr": "header-token-alpha"},
+                "body": {
+                    "instructions": format!("System rule: <permissions instructions> AlphaSentinel {pad}"),
+                    "input": [{"role": "user", "content": format!("请检查中文关键词：云端身份说明 {pad}")}],
+                    "tools": [{"type": "function", "name": "lookup_kiro_quota"}]
+                }
+            },
+            "response": {
+                "statusCode": 200,
+                "headers": {"x-resp-hdr": "resp-header-beta"},
+                "body": {"output": [{"role": "assistant", "content": [{"type": "output_text", "text": format!("Response mentions KiroServerReply {pad}")}]}]}
+            },
+            "sse": {"events": [{"event": "response.completed", "data": "sse-marker-gamma"}]},
+            "upstream": {"transport": "kiro-create-response", "metadata": {"kiro:agent_mode": "vibe"}}
+        });
+        let second = json!({
+            "id": "turn-2",
+            "sessionId": "search",
+            "source": "codex-cli",
+            "provider": "kiro",
+            "startedAt": "2026-12-08T10:01:00Z",
+            "request": {
+                "method": "POST",
+                "path": "/v1/responses",
+                "model": "claude-opus-4-6",
+                "body": {"input": [{"role": "user", "content": "follow up"}]}
+            },
+            "response": {"statusCode": 200, "rawBody": "raw-wire-delta-only"}
+        });
+        let encoded1 = trace_content::encode(&file, &first).unwrap();
+        assert!(
+            encoded1.get("_traceContent").is_some(),
+            "large fields offload to .content.sqlite"
+        );
+        fs::write(&file, format!("{encoded1}\n{second}\n")).unwrap();
+        fs::write(
+            root.join("index.json"),
+            json!({"version":1,"sessions":[{"id":"search","source":"codex-cli","jsonlPath":file,"traceCount":2,"captureClassificationVersion":1}]}).to_string(),
+        )
+        .unwrap();
+        let store = TraceStore::open(root.clone(), u64::MAX, false, &root).unwrap();
+        let guard = store.lock().unwrap();
+        // System prompt (decoded from .content.sqlite)
+        let sys_hits = guard
+            .search("search", "alphasentinel", 80)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sys_hits["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(sys_hits["hits"][0]["id"], "turn-1");
+        assert_eq!(sys_hits["hits"][0]["turn"], 1);
+        assert_eq!(sys_hits["hits"][0]["mainOrdinal"], 1);
+        assert_eq!(sys_hits["hits"][0]["section"], "system");
+        assert!(sys_hits["hits"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("AlphaSentinel"));
+        // Response body (decoded from .content.sqlite)
+        let res_hits = guard
+            .search("search", "kiroserverreply", 80)
+            .unwrap()
+            .unwrap();
+        assert_eq!(res_hits["hits"][0]["section"], "response");
+        // Raw wire response fallback on turn 2
+        let raw_hits = guard
+            .search("search", "raw-wire-delta-only", 80)
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw_hits["hits"][0]["id"], "turn-2");
+        assert_eq!(raw_hits["hits"][0]["turn"], 2);
+        assert_eq!(raw_hits["hits"][0]["section"], "response");
+        // Upstream + client + tools + headers + sse all found when searching "kiro"
+        let kiro_hits = guard.search("search", "kiro", 80).unwrap().unwrap();
+        let sections: Vec<&str> = kiro_hits["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h["id"] == "turn-1")
+            .filter_map(|h| h["section"].as_str())
+            .collect();
+        assert!(sections.contains(&"tools"), "sections={sections:?}");
+        assert!(sections.contains(&"response"), "sections={sections:?}");
+        assert!(sections.contains(&"upstream"), "sections={sections:?}");
+        assert!(sections.contains(&"client"), "sections={sections:?}");
+        // Non-ASCII Unicode Chinese search
+        let zh_hits = guard.search("search", "云端身份说明", 80).unwrap().unwrap();
+        assert_eq!(zh_hits["hits"][0]["section"], "messages");
+        assert!(zh_hits["hits"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("云端身份说明"));
+        // Limit & truncation
+        let limited = guard.search("search", "kiro", 2).unwrap().unwrap();
+        assert_eq!(limited["hits"].as_array().unwrap().len(), 2);
+        assert_eq!(limited["truncated"], true);
+        // Empty query and missing session
+        assert_eq!(
+            guard.search("search", "   ", 80).unwrap().unwrap()["hits"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(guard.search("missing", "kiro", 80).unwrap().is_none());
+        drop(guard);
+        drop(store);
+        trace_content::remove(&file).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn session_search_dedups_repeated_history_prefers_newest_message_and_promotes_current_turn() {
+        let root = physical_temp_dir().join(format!(
+            "xwx-session-search-dedup-{}-{}",
+            std::process::id(),
+            millis()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("dedup.jsonl");
+        let shared_sys = format!("SharedSystemPrompt AlphaKeyword {}", "sys-".repeat(400));
+        let shared_msg0 = format!("Initial user request AlphaKeyword {}", "m0-".repeat(400));
+        let turn3_msg2 = format!("Later turn follow-up AlphaKeyword {}", "m2-".repeat(400));
+        let make_turn = |id: &str, ts: &str, msgs: Value, reply: &str, sse_marker: &str| {
+            let rec = json!({
+                "id": id,
+                "sessionId": "dedup",
+                "source": "codex-cli",
+                "startedAt": ts,
+                "request": {
+                    "method": "POST",
+                    "path": "/v1/responses",
+                    "model": "gpt-test",
+                    "body": {
+                        "instructions": shared_sys,
+                        "input": msgs,
+                        "tools": [
+                            {"type": "function", "name": "first_tool", "description": "unrelated"},
+                            {"type": "function", "name": "target_alpha_tool", "description": "AlphaKeyword tool"}
+                        ]
+                    }
+                },
+                "response": {
+                    "statusCode": 200,
+                    "body": {"output": [{"role": "assistant", "content": [{"type": "output_text", "text": reply}]}]}
+                },
+                "sse": {
+                    "events": [
+                        {"event": "response.created", "data": "{}"},
+                        {"event": "response.output_text.delta", "data": sse_marker}
+                    ]
+                }
+            });
+            trace_content::encode(&file, &rec).unwrap()
+        };
+        let t1 = make_turn(
+            "t1",
+            "2026-12-08T10:00:00Z",
+            json!([{"role": "user", "content": shared_msg0}]),
+            "Turn 1 reply",
+            "none",
+        );
+        let t2 = make_turn(
+            "t2",
+            "2026-12-08T10:01:00Z",
+            json!([
+                {"role": "user", "content": shared_msg0},
+                {"role": "assistant", "content": "Turn 1 reply"}
+            ]),
+            "Turn 2 reply AlphaKeyword",
+            "AlphaKeyword-sse-2",
+        );
+        let t3 = make_turn(
+            "t3",
+            "2026-12-08T10:02:00Z",
+            json!([
+                {"role": "user", "content": shared_msg0},
+                {"role": "assistant", "content": "Turn 1 reply"},
+                {"role": "user", "content": turn3_msg2}
+            ]),
+            "Turn 3 reply",
+            "none",
+        );
+        fs::write(&file, format!("{t1}\n{t2}\n{t3}\n")).unwrap();
+        fs::write(
+            root.join("index.json"),
+            json!({"version":1,"sessions":[{"id":"dedup","source":"codex-cli","jsonlPath":file,"traceCount":3,"captureClassificationVersion":1}]}).to_string(),
+        )
+        .unwrap();
+        let store = TraceStore::open(root.clone(), u64::MAX, false, &root).unwrap();
+        let guard = store.lock().unwrap();
+        let res = guard
+            .page_reader()
+            .search_with_context("dedup", "AlphaKeyword", 80, Some("t3"))
+            .unwrap()
+            .unwrap();
+        let hits = res["hits"].as_array().unwrap();
+        // Repeated system prompt & tools across 3 turns collapse to 1 hit each with repeatCount == 2 and promoted to current turn t3
+        let sys_hits: Vec<&Value> = hits.iter().filter(|h| h["section"] == "system").collect();
+        assert_eq!(sys_hits.len(), 1);
+        assert_eq!(sys_hits[0]["id"], "t3");
+        assert_eq!(sys_hits[0]["isCurrent"], true);
+        assert_eq!(sys_hits[0]["repeatCount"], 2);
+        let tool_hits: Vec<&Value> = hits.iter().filter(|h| h["section"] == "tools").collect();
+        assert_eq!(tool_hits.len(), 1);
+        assert_eq!(tool_hits[0]["itemIndex"], 1);
+        assert_eq!(tool_hits[0]["itemLabel"], "target_alpha_tool");
+        assert_eq!(tool_hits[0]["repeatCount"], 2);
+        // Messages: t1 & t2 share msg 0 (deduped with repeatCount 1), while t3 surfaces its newest msg (index 2)!
+        let msg_hits: Vec<&Value> = hits.iter().filter(|h| h["section"] == "messages").collect();
+        assert_eq!(msg_hits.len(), 2);
+        assert_eq!(msg_hits[0]["id"], "t1");
+        assert_eq!(msg_hits[0]["itemIndex"], 0);
+        assert_eq!(msg_hits[0]["repeatCount"], 1);
+        assert_eq!(msg_hits[1]["id"], "t3");
+        assert_eq!(msg_hits[1]["itemIndex"], 2);
+        assert_eq!(msg_hits[1]["itemRole"], "user");
+        // Response and SSE include exact locators
+        let sse_hits: Vec<&Value> = hits.iter().filter(|h| h["section"] == "sse").collect();
+        assert_eq!(sse_hits.len(), 1);
+        assert_eq!(sse_hits[0]["id"], "t2");
+        assert_eq!(sse_hits[0]["itemIndex"], 1);
+        assert_eq!(sse_hits[0]["itemLabel"], "response.output_text.delta");
+        drop(guard);
+        drop(store);
+        trace_content::remove(&file).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn large_pages_are_contiguous_from_both_edges_and_keep_latest() {
-        let root = std::env::temp_dir().join(format!(
+        let root = physical_temp_dir().join(format!(
             "xwx-page-boundary-{}-{}",
             std::process::id(),
             millis()
@@ -3808,6 +5080,7 @@ impl Capture {
                 block.push_str(line);
             }
         }
+        self.record["timings"] = extract_timings(&self.chunk_receipts, &events);
         self.record["sse"] =
             json!({"events":events,"timingBasis":"relative-upstream-chunk-receipt"});
         if self.overflow {
@@ -3824,12 +5097,14 @@ impl Capture {
             self.record["error"] =
                 json!("上游正文或协议流未完整结束，未将 HTTP 成功视为模型请求成功");
         }
-        if self.record["error"].is_null()
-            && parsed
-                .as_ref()
-                .is_some_and(|v| [json!("failed"), json!("incomplete")].contains(&v["status"]))
-        {
-            self.record["error"] = json!("上游响应未完成");
+        if self.record["error"].is_null() {
+            if let Some(ref v) = parsed {
+                if let Some(reason) = super::protocol::refusal_trace_error(v, &self.wire) {
+                    self.record["error"] = json!(reason);
+                } else if [json!("failed"), json!("incomplete")].contains(&v["status"]) {
+                    self.record["error"] = json!("上游响应未完成");
+                }
+            }
         }
         if let Some(evidence) = &self.client_evidence {
             evidence.publish(self.store.clone(), self.key.clone(), self.record.clone());
@@ -3850,6 +5125,137 @@ impl Drop for Capture {
         if !self.done {
             self.save(None);
         }
+    }
+}
+
+fn extract_timings(chunk_receipts: &[(usize, u128)], events: &[Value]) -> Value {
+    let mut out = serde_json::Map::new();
+    let set_once = |map: &mut serde_json::Map<String, Value>, key: &str, at: u64| {
+        map.entry(key.to_string()).or_insert_with(|| json!(at));
+    };
+    if let Some((_, first_byte)) = chunk_receipts.first() {
+        set_once(&mut out, "firstByteMs", *first_byte as u64);
+    }
+    for event in events {
+        let Some(at) = event["timestampMs"].as_u64() else {
+            continue;
+        };
+        set_once(&mut out, "firstSseMs", at);
+        let v = &event["json"];
+        if !v.is_object() {
+            continue;
+        }
+        let kind = v["type"].as_str().unwrap_or("");
+        match kind {
+            "content_block_start" => match v["content_block"]["type"].as_str().unwrap_or("") {
+                "thinking" | "redacted_thinking" => set_once(&mut out, "firstThinkingMs", at),
+                "text"
+                    if v["content_block"]["text"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty()) =>
+                {
+                    set_once(&mut out, "firstTextMs", at);
+                }
+                t if t == "tool_use" || t.ends_with("_tool_use") => {
+                    set_once(&mut out, "firstToolMs", at);
+                }
+                _ => {}
+            },
+            "content_block_delta" => match v["delta"]["type"].as_str().unwrap_or("") {
+                "thinking_delta" | "signature_delta" => set_once(&mut out, "firstThinkingMs", at),
+                "text_delta" if v["delta"]["text"].as_str().is_some_and(|s| !s.is_empty()) => {
+                    set_once(&mut out, "firstTextMs", at);
+                }
+                "input_json_delta" => set_once(&mut out, "firstToolMs", at),
+                _ => {}
+            },
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_part.added" => {
+                set_once(&mut out, "firstThinkingMs", at);
+            }
+            "response.output_text.delta" if v["delta"].as_str().is_some_and(|s| !s.is_empty()) => {
+                set_once(&mut out, "firstTextMs", at);
+            }
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                set_once(&mut out, "firstToolMs", at);
+            }
+            "response.output_item.added" => match v["item"]["type"].as_str().unwrap_or("") {
+                "reasoning" => set_once(&mut out, "firstThinkingMs", at),
+                "function_call" | "custom_tool_call" | "web_search_call" | "mcp_call" => {
+                    set_once(&mut out, "firstToolMs", at);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if let Some(delta) = v["choices"][0].get("delta").filter(|d| d.is_object()) {
+            if delta["reasoning_content"]
+                .as_str()
+                .or_else(|| delta["reasoning"].as_str())
+                .is_some_and(|s| !s.is_empty())
+            {
+                set_once(&mut out, "firstThinkingMs", at);
+            }
+            if delta["content"].as_str().is_some_and(|s| !s.is_empty()) {
+                set_once(&mut out, "firstTextMs", at);
+            }
+            if delta["tool_calls"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                set_once(&mut out, "firstToolMs", at);
+            }
+        }
+        if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
+            for part in parts {
+                if part["thought"] == true && part["text"].as_str().is_some_and(|s| !s.is_empty()) {
+                    set_once(&mut out, "firstThinkingMs", at);
+                } else if part["thought"] != true
+                    && part["text"].as_str().is_some_and(|s| !s.is_empty())
+                {
+                    set_once(&mut out, "firstTextMs", at);
+                }
+                if part["functionCall"].is_object() {
+                    set_once(&mut out, "firstToolMs", at);
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_first_byte_thinking_text_and_tool_timings_across_protocols() {
+        let anthropic = extract_timings(
+            &[(10, 300), (80, 850), (140, 1450), (200, 1900)],
+            &[
+                json!({"timestampMs":300,"json":{"type":"message_start"}}),
+                json!({"timestampMs":850,"json":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"plan"}}}),
+                json!({"timestampMs":1450,"json":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}}),
+                json!({"timestampMs":1900,"json":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"read"}}}),
+            ],
+        );
+        assert_eq!(anthropic["firstByteMs"], 300);
+        assert_eq!(anthropic["firstSseMs"], 300);
+        assert_eq!(anthropic["firstThinkingMs"], 850);
+        assert_eq!(anthropic["firstTextMs"], 1450);
+        assert_eq!(anthropic["firstToolMs"], 1900);
+
+        let responses = extract_timings(
+            &[(10, 210), (90, 920), (160, 1620)],
+            &[
+                json!({"timestampMs":210,"json":{"type":"response.created"}}),
+                json!({"timestampMs":920,"json":{"type":"response.reasoning_summary_text.delta","delta":"think"}}),
+                json!({"timestampMs":1620,"json":{"type":"response.output_text.delta","delta":"answer"}}),
+            ],
+        );
+        assert_eq!(responses["firstThinkingMs"], 920);
+        assert_eq!(responses["firstTextMs"], 1620);
     }
 }
 
@@ -3959,13 +5365,13 @@ pub(super) async fn dashboard(State(context): State<DashboardState>, request: Re
                     &format!(
                         "<script>{}</script></body>",
                         if std::env::args().any(|a| a == "--smoke-performance") {
-                            include_str!("../../tools/native/performance-viewer-smoke.js")
+                            crate::embedded_assets::smoke_script("performance-viewer-smoke.js")
                         } else if std::env::args().any(|a| a == "--smoke-window-lifecycle") {
-                            include_str!("../../tools/native/window-lifecycle-viewer-smoke.js")
+                            crate::embedded_assets::smoke_script("window-lifecycle-viewer-smoke.js")
                         } else if std::env::args().any(|a| a == "--smoke-theme") {
-                            include_str!("../../tools/native/theme-viewer-smoke.js")
+                            crate::embedded_assets::smoke_script("theme-viewer-smoke.js")
                         } else {
-                            include_str!("../../tools/native/viewer-smoke.js")
+                            crate::embedded_assets::smoke_script("viewer-smoke.js")
                         }
                     ),
                 );
@@ -4002,6 +5408,31 @@ pub(super) async fn dashboard(State(context): State<DashboardState>, request: Re
             ));
         }
         if let Some(id) = path.strip_prefix("/api/session/") {
+            if let Some(id) = id.strip_suffix("/search") {
+                if method != axum::http::Method::GET {
+                    return Err("method not allowed".into());
+                }
+                let pairs = reqwest::Url::parse(&format!("http://localhost{}", request.uri()))
+                    .map_err(err)?;
+                let params: BTreeMap<_, _> = pairs.query_pairs().into_owned().collect();
+                let query = params.get("q").map(String::as_str).unwrap_or("").to_owned();
+                let limit = params
+                    .get("limit")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(80);
+                let current_id = params
+                    .get("currentId")
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let reader = store.page_reader_for(id);
+                let id = id.to_owned();
+                drop(store);
+                return reader
+                    .search_with_context(&id, &query, limit, current_id.as_deref())?
+                    .map(|v| (v.to_string(), "application/json"))
+                    .ok_or("session not found".into());
+            }
             if let Some(id) = id.strip_suffix("/reveal") {
                 if method != axum::http::Method::POST {
                     return Err("method not allowed".into());
@@ -4057,7 +5488,7 @@ pub(super) async fn dashboard(State(context): State<DashboardState>, request: Re
                 .unwrap_or(80);
             let summary_only = params.get("summary").is_some_and(|value| value == "1");
             let request_id = params.get("requestId").map(|value| value.as_ref());
-            let reader = store.page_reader();
+            let reader = store.page_reader_for(id);
             let id = id.to_owned();
             let request_id = request_id.map(str::to_owned);
             drop(store);

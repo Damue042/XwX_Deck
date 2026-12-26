@@ -1,11 +1,12 @@
 import { t, useLanguage } from '@/lib/i18n';
 import * as React from 'react';
+import { Plus } from 'lucide-react';
 import type { ClientStateRow, ManagerTraceStats } from '@/bridge/types';
 import { useBridge } from '@/bridge/store';
-import { TRACE_ACTION_EVENT, clearLifecycleNotice, closeToast, showLifecycleNotice, showToast } from '@/lib/toast';
+import { TRACE_ACTION_EVENT, clearLifecycleNotice, closeToast, openConfiguration, showLifecycleNotice, showToast } from '@/lib/toast';
 import { lifecycleFailure } from '../../../shared/lifecycleNotice';
 import { tokenCostPresentation, readoutRange } from '@/lib/format';
-import { isConfiguredModelClient, traceClientLabel } from '../../../shared/clientDownloads';
+import { clientRestartRequired, isConfiguredModelClient, traceClientLabel } from '../../../shared/clientDownloads';
 import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs';
 import { ParticleField, emitFieldRipple } from './ParticleField';
 import { AppearanceButton, AppearanceDrawer, customBackgroundStyle } from './AppearanceDrawer';
@@ -81,12 +82,15 @@ function ClientToggle({ client, onToggle, variant, intent, rejected }: ClientTog
   const enabled = intent ?? client.enabled;
   const pending = intent !== undefined;
   const requested = rejected && !enabled;
-  const hint = requested ? t('{0} 仍在请求 Deck，点击接入', label) : t(client.detail || client.statusText || '');
+  const hint = requested ? t('{0} 仍在请求 Deck，点击接入', label)
+    : enabled ? t('关闭后恢复 {0} 的原配置', label)
+      : t('开启后 {0} 由 Deck 在 Trace 期间接管', label);
   return (
     <button
       type="button"
       className={`src-t${enabled ? ' on' : ''}${client.status === 'skipped' ? ' skipped' : ''}`}
       data-client={`${uiId}-${variant}`}
+      data-label={label}
       data-status={client.status}
       data-requested={requested || undefined}
       data-pending={pending || undefined}
@@ -154,13 +158,9 @@ export function SignalPage({ active }: Props): React.ReactElement {
 
   const syncTimers = React.useCallback(() => {
     const shouldRun = capturing && !document.hidden && active;
-    if (!shouldRun) {
-      if (statsTimerRef.current) { clearInterval(statsTimerRef.current); statsTimerRef.current = null; }
-      return;
-    }
-    if (!statsTimerRef.current) {
-      // Refresh the Token and cost readout while the Trace page is visible.
-      statsTimerRef.current = setInterval(() => { void bridge.refreshStats(); }, 3000);
+    if (statsTimerRef.current) { clearInterval(statsTimerRef.current); statsTimerRef.current = null; }
+    if (shouldRun) {
+      // Initial readout when entering Trace; live capture pushes already refresh stats via BridgeProvider.
       void bridge.refreshStats();
     }
   }, [capturing, active, bridge.refreshStats]);
@@ -206,13 +206,20 @@ export function SignalPage({ active }: Props): React.ReactElement {
       // Clicks during a switch only change the target; this loop keeps going until the backend matches it.
       for (;;) {
         const target = clientIntentRef.current.get(id);
-        const before = enabledNow();
+        const beforeRow = runtimeRef.current?.clients.find(client => client.id === id);
+        const before = beforeRow?.enabled;
         if (target === undefined || before === target) break;
         const next = await (id === 'claude-cli' || id === 'codex-cli' ? bridge.api.toggleClient(id) : bridge.api.toggleGatewayClient!(id));
         runtimeRef.current = next;
         bridge.patch({ runtime: next });
         clearLifecycleNotice();
         const row = next.clients.find(client => client.id === id);
+        if (before && row && !row.enabled && beforeRow?.status === 'taken') {
+          const label = traceClientLabel(id, row.label || id);
+          showToast(clientRestartRequired(id)
+            ? t('{0} 已恢复原配置，重新打开后生效', label)
+            : t('{0} 已恢复原配置', label), 'success');
+        }
         if (row?.enabled) {
           closeToast(rejectedToastId(id));
           setRejectedClients(current => { const rest = new Set(current); rest.delete(id); return rest; });
@@ -228,7 +235,10 @@ export function SignalPage({ active }: Props): React.ReactElement {
         if (row?.enabled === before) break;
       }
     } catch (e) {
-      showLifecycleNotice(lifecycleFailure(e, id === 'codex-cli' ? t('ChatGPT 接入') : t('Claude 接入')));
+      const action = id === 'codex-cli' ? t('ChatGPT 接入')
+        : id === 'claude-cli' ? t('Claude 接入')
+          : `${traceClientLabel(id, runtimeRef.current?.clients.find(client => client.id === id)?.label ?? id)} ${t('接入 Trace')}`;
+      showLifecycleNotice(lifecycleFailure(e, action));
     } finally {
       runningClientRef.current.delete(id);
       clientIntentRef.current.delete(id);
@@ -305,6 +315,7 @@ export function SignalPage({ active }: Props): React.ReactElement {
               {clients.map(c => (
                 <ClientToggle key={c.id} client={c} onToggle={handleClientToggle} variant="idle" intent={clientIntents.get(c.id)} rejected={rejectedClients.has(c.id)} />
               ))}
+              {!clients.length && <button type="button" className="src-t src-add-empty" onClick={event => openConfiguration(event.currentTarget, 'clients')}><Plus size={14} aria-hidden="true" />{t('添加客户端')}</button>}
             </div>
           </div>
         </div>
@@ -316,6 +327,7 @@ export function SignalPage({ active }: Props): React.ReactElement {
               {clients.map(c => (
                 <ClientToggle key={c.id} client={c} onToggle={handleClientToggle} variant="live" intent={clientIntents.get(c.id)} rejected={rejectedClients.has(c.id)} />
               ))}
+              {!clients.length && <button type="button" className="src-t src-add-empty" onClick={event => openConfiguration(event.currentTarget, 'clients')}><Plus size={14} aria-hidden="true" />{t('添加客户端')}</button>}
             </div>
             <div className="signal-top-right">
               <AppearanceButton id="appearanceTriggerLive" onClick={() => setAppearanceOpen(true)} />
@@ -333,6 +345,7 @@ export function SignalPage({ active }: Props): React.ReactElement {
                 className="stop-dial"
                 id="stopCaptureBtn"
                 aria-label={t(transition === 'stopping' ? '开启 Trace' : '关闭 Trace')}
+                title={capturing && !transition ? t('关闭 Trace 后，客户端恢复原配置') : undefined}
                 onClick={handleDialClick}
               />
             </div>

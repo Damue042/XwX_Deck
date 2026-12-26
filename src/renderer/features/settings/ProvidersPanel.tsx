@@ -6,10 +6,12 @@ import { ProviderIcon, providerIconKind } from './ProviderIcon';
 import { AddConfigurationDialog, type ConfigurationTab } from './AddConfigurationDialog';
 import { isLocalProvider, newProviderDraft, officialProviderForUrl, OFFICIAL_PROVIDERS, type OfficialProviderId } from '../../../shared/officialProviders';
 import { useBridge } from '@/bridge/store';
+import { useSlidingIndicator } from '@/lib/motion';
+import { useScrollFade } from '@/lib/usePageScroll';
 import { SecretInput } from '@/components/ui/secret-input';
 import { ChoiceSelect } from '@/components/ui/choice-select';
 import { ConfigurationDeleteAction } from '@/components/ui/configuration-delete-action';
-import { OPEN_CONFIGURATION_EVENT, OPEN_PROVIDER_SETTINGS_EVENT, showErrorToast, showToast, type ConfigurationEntry } from '@/lib/toast';
+import { OPEN_CONFIGURATION_EVENT, OPEN_PROVIDER_SETTINGS_EVENT, showErrorToast, showToast, type ConfigurationEntry, type ProviderSettingsEntry } from '@/lib/toast';
 import { groupSubscriptionConnections, subscriptionPlatformForAccount, subscriptionServiceIcon, subscriptionServiceNames } from '@/lib/subscriptionServices';
 import { SubscriptionAccountsPanel } from './SubscriptionAccountsPanel';
 import { ProviderConnectionChecks } from './ProviderConnectionChecks';
@@ -31,7 +33,7 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
   const [editorOpen, setEditorOpen] = React.useState(false);
   const [setupProvider, setSetupProvider] = React.useState<OfficialProviderId | 'custom' | null>(null);
   const [configurationTab, setConfigurationTab] = React.useState<ConfigurationTab>('services');
-  const [subscriptionPlatform, setSubscriptionPlatform] = React.useState<'chatgpt' | 'grok' | 'copilot' | 'claude' | 'cursor' | null>(null);
+  const [subscriptionPlatform, setSubscriptionPlatform] = React.useState<import('../../../shared/subscriptionAccounts').SubscriptionPlatform | null>(null);
   const [subscriptionConnectionId, setSubscriptionConnectionId] = React.useState<string | null>(null);
   const subscriptionConnection = subscriptionConnectionId ? bridge.providers?.connections.find(provider => provider.id === subscriptionConnectionId && provider.subscriptionAccountId)
     ?? bridge.providers?.connections.find(provider => provider.subscriptionAccountId && subscriptionPlatformForAccount(provider.subscriptionAccountId) === subscriptionPlatform) : undefined;
@@ -58,14 +60,22 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
   const lock = React.useRef(false);
   const refreshGeneration = React.useRef(0);
   const editorTrigger = React.useRef<HTMLButtonElement | null>(null);
+  const detailTabsRef = React.useRef<HTMLDivElement | null>(null);
+  const detailTabPillRef = React.useRef<HTMLSpanElement | null>(null);
+  const editorFieldsRef = React.useRef<HTMLDivElement | null>(null);
+  useSlidingIndicator(detailTabsRef, detailTabPillRef, 'button[aria-selected="true"]', checksOpen ? 'models' : 'config', {
+    axis: 'x',
+    deps: [dialogOpen, managementOpen, savedProvider?.id],
+  });
+  useScrollFade(editorFieldsRef, { axis: 'y', deps: [dialogOpen, editorOpen, setupProvider, draftKey, checksOpen] });
   React.useEffect(() => {
     const open = (event: Event) => {
       if (lock.current) return;
-      const { trigger, tab } = (event as CustomEvent<ConfigurationEntry>).detail;
+      const { trigger, tab, subscriptionPlatform: targetPlatform = null } = (event as CustomEvent<ConfigurationEntry>).detail;
       editorTrigger.current = trigger;
       setConfigurationTab(tab === 'import' ? 'services' : tab);
       setDirectImport(tab === 'import');
-      setSubscriptionPlatform(null); setSubscriptionConnectionId(null);
+      setSubscriptionPlatform(targetPlatform); setSubscriptionConnectionId(null);
       setManagementOpen(tab === 'saved'); setChecksOpen(false); returnProviderId.current = undefined;
       if (tab === 'saved') setDraftKey('new');
       setSetupProvider(null);
@@ -94,7 +104,6 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
     bridge.patch({ modelCatalog: [] });
     apply(bridge.api.getProviders(), providers => bridge.patch({ providers }));
     apply(bridge.api.getCompatibleServiceConfig(), compatibleServiceConfig => bridge.patch({ compatibleServiceConfig }));
-    apply(bridge.api.getModelServices(), modelServices => bridge.patch({ modelServices }));
     apply(bridge.api.getCodexConfig(), codexConfig => bridge.patch({ codexConfig }));
     apply(bridge.api.getClaudeModels(), claudeModels => bridge.patch({ claudeModels }));
   };
@@ -166,14 +175,17 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
   const preset = OFFICIAL_PROVIDERS.find(item => item.id === setupProvider);
   React.useEffect(() => {
     const open = (event: Event) => {
-      const id = (event as CustomEvent<string>).detail;
+      const detail = (event as CustomEvent<string | ProviderSettingsEntry>).detail;
+      const id = typeof detail === 'string' ? detail : detail.providerId;
+      const stayOnPage = typeof detail === 'object' && detail.stayOnPage === true;
+      const trigger = typeof detail === 'object' ? detail.trigger ?? null : null;
       const provider = bridge.providers?.connections.find(item => item.id === id);
       if (!provider) return;
-      onRequestOpen();
+      if (!stayOnPage) onRequestOpen();
       const entry = provider.subscriptionAccountId
         ? bridge.providers?.connections.find(item => item.subscriptionAccountId && subscriptionPlatformForAccount(item.subscriptionAccountId) === subscriptionPlatformForAccount(provider.subscriptionAccountId!))
         : provider;
-      edit(provider, document.getElementById(`provider-edit-${entry?.id ?? id}`) as HTMLButtonElement | null);
+      edit(provider, trigger ?? (document.getElementById(`provider-edit-${entry?.id ?? id}`) as HTMLButtonElement | null));
       requestAnimationFrame(() => {
         if (provider.subscriptionAccountId) { document.getElementById('configuration-saved-tab')?.focus(); return; }
         document.getElementById('provider-editor')?.scrollIntoView({ block: 'center' });
@@ -206,6 +218,9 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
       requestAnimationFrame(() => (document.querySelector('[data-saved-provider][aria-pressed="true"]') as HTMLElement | null)?.focus());
     });
   };
+  const providerDeleteAction = savedProvider && <ConfigurationDeleteAction disabled={busy} label={t('移除配置')} busyLabel={t('移除中…')}
+    confirmation={{ title: t('移除配置「{0}」？', savedProvider.displayName), body: t('删除 Deck 中保存的连接和密钥，保留客户端安装、其他服务与历史记录。'), confirmText: t('移除') }}
+    beforeConfirm={() => !lock.current && canRemove([savedProvider.id])} onDelete={() => remove(savedProvider)} />;
   const editor = draft && <form key={draft.id ?? draftKey} id="provider-editor" className="provider-editor" hidden={!editorOpen} aria-label={draft.id ? t('编辑模型服务') : t('添加模型服务')} aria-busy={busy} onSubmit={e => {
     e.preventDefault();
     if (nameError) return;
@@ -224,7 +239,7 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
       }
     }).then(saved => { if (saved) closeEditor(); });
   }}>
-      <div className="provider-editor-fields">
+      <div ref={editorFieldsRef} className="provider-editor-fields">
       <div className="field-row">
         <label className="fr-label" htmlFor="provider-name">{t("名称")}</label>
         <div className="fr-value"><div className="provider-name-field">
@@ -246,12 +261,10 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
       ]} onChange={adapter => { explicitProtocols.current.add(draftKey); setDraft({ ...draft, adapter: adapter as ProviderInput['adapter'] }); }} /></div></div>}
       <div className="field-row"><div className="provider-key-heading"><label className="fr-label" htmlFor="provider-key">Key</label>{preset && <Button variant="ghost" size="sm" type="button" className="provider-text-action" disabled={busy} onClick={() => void bridge.api.openSetupWebsite(preset.id).catch(error => showErrorToast(t('打开密钥管理页面失败'), error))}>{'local' in preset ? t('打开官网') : t('获取 Key')}<ArrowUpRight size={14} aria-hidden="true" /></Button>}</div><div className="fr-value"><SecretInput key={draftKey} active={dialogOpen && editorOpen && !checksOpen} id="provider-key" autoFocus={!draft.id} autoComplete="off" required={!isLocalProvider(draft)} placeholder={isLocalProvider(draft) ? t("可留空") : undefined} value={draft.bearerToken} disabled={busy} onChange={e => setDraft({ ...draft, bearerToken: e.target.value })} /></div></div>
       </div>
-      <div className="prov-save-bar">{savedProvider && <ConfigurationDeleteAction disabled={busy} label={t('移除配置')} busyLabel={t('移除中…')}
-        confirmation={{ title: t('移除配置「{0}」？', savedProvider.displayName), body: t('删除 Deck 中保存的连接和密钥，保留客户端安装、其他服务与历史记录。'), confirmText: t('移除') }}
-        beforeConfirm={() => !lock.current && canRemove([savedProvider.id])} onDelete={() => remove(savedProvider)} />}<Button variant="ghost" size="sm" type="button" className="provider-text-action" disabled={busy} onClick={managementOpen ? closeEditor : returnProviderId.current !== undefined || (bridge.providers?.connections.some(item => !item.subscriptionAccountId)) ? returnToManagement : closeEditor}>{t("取消")}</Button><Button variant="default" type="submit" disabled={busy || !!nameError}>{t(operation === 'save' ? "保存中…" : "保存")}</Button></div>
+      <div className="prov-save-bar">{providerDeleteAction}<Button variant="outline" type="button" disabled={busy} onClick={managementOpen ? closeEditor : returnProviderId.current !== undefined || (bridge.providers?.connections.some(item => !item.subscriptionAccountId)) ? returnToManagement : closeEditor}>{t("取消")}</Button><Button variant="default" type="submit" reserveLabel={t("保存中…")} disabled={busy || !!nameError}>{t(operation === 'save' ? "保存中…" : "保存")}</Button></div>
     </form>;
   return <div id="providerList" aria-busy={busy}>
-    <AddConfigurationDialog manageClients activeTab={configurationTab} initialTab={configurationTab} onTabChange={tab => {
+    <AddConfigurationDialog manageClients activeTab={configurationTab} initialTab={configurationTab} initialSubscriptionPlatform={subscriptionPlatform} onTabChange={tab => {
       if (tab === configurationTab) return;
       if (tab === 'saved') { returnToManagement(); return; }
       if (managementOpen) returnProviderId.current = subscriptionConnection?.id ?? savedProvider?.id ?? null;
@@ -262,15 +275,16 @@ export function ProvidersPanel({ onRequestOpen }: { onRequestOpen: () => void })
       subscriptionEditor={managementOpen && subscriptionConnection && <SubscriptionAccountsPanel key={subscriptionPlatform} embedded initialPlatform={subscriptionPlatform} open={dialogOpen} visible={dialogOpen && configurationTab === 'saved'} onNavigate={closeEditor} />}
       managementOpen={managementOpen} onStartAdding={startAdding}
       directImport={directImport} onImported={imported}
-      editorNavigation={savedProvider && managementOpen && <div className="configuration-tabs provider-detail-tabs" role="tablist" aria-label={t('模型服务详情')} onKeyDown={event => {
+      editorNavigation={savedProvider && managementOpen && <div ref={detailTabsRef} className="configuration-tabs provider-detail-tabs" role="tablist" aria-label={t('模型服务详情')} onKeyDown={event => {
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
         event.preventDefault();
         const models = event.key === 'End' || (event.key !== 'Home' && !checksOpen);
         setChecksOpen(models);
         document.getElementById(models ? 'provider-models-tab' : 'provider-config-tab')?.focus();
       }}>
-        <button id="provider-config-tab" role="tab" type="button" aria-selected={!checksOpen} aria-controls="provider-config-panel" tabIndex={checksOpen ? -1 : 0} onClick={event => { setChecksOpen(false); event.currentTarget.focus(); }} disabled={busy}>{t('配置')}</button>
-        <button id="provider-models-tab" role="tab" type="button" aria-selected={checksOpen} aria-controls="provider-models-panel" tabIndex={checksOpen ? 0 : -1} onClick={event => { setChecksOpen(true); event.currentTarget.focus(); }} disabled={busy}>{t('模型')}</button>
+        <span ref={detailTabPillRef} className="sliding-pill" aria-hidden="true" />
+        <button id="provider-config-tab" role="tab" type="button" data-label={t('配置')} aria-selected={!checksOpen} aria-controls="provider-config-panel" tabIndex={checksOpen ? -1 : 0} onClick={event => { setChecksOpen(false); event.currentTarget.focus(); }} disabled={busy}>{t('配置')}</button>
+        <button id="provider-models-tab" role="tab" type="button" data-label={t('模型')} aria-selected={checksOpen} aria-controls="provider-models-panel" tabIndex={checksOpen ? 0 : -1} onClick={event => { setChecksOpen(true); event.currentTarget.focus(); }} disabled={busy}>{t('模型')}</button>
       </div>}
       draftName={editorOpen ? draft?.displayName : undefined} connectionNames={Object.fromEntries(Object.entries(drafts).filter(([, value]) => !!value.id).map(([id, value]) => [id, value.displayName]))}
       savedConnections={bridge.providers?.connections} selectedConnectionId={subscriptionConnection?.id ?? (editorOpen ? draft?.id : undefined)}

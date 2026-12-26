@@ -467,9 +467,18 @@ impl Pilot {
         Ok(())
     }
     pub(super) fn recover_legacy_clients(&self) -> Result<()> {
+        let has_backups = self.root.join("trace-client-backups").exists();
         complete_independent([
-            file_write::retry_external_edit(|| self.recover_legacy_client("claude")),
-            file_write::retry_external_edit(|| self.recover_legacy_client("codex")),
+            if has_backups {
+                file_write::retry_external_edit(|| self.recover_legacy_client("claude"))
+            } else {
+                Ok(())
+            },
+            if has_backups {
+                file_write::retry_external_edit(|| self.recover_legacy_client("codex"))
+            } else {
+                Ok(())
+            },
             self.recover_legacy_desktop(),
             self.recover_legacy_codex_overlays(),
             self.recover_legacy_codex_direct(),

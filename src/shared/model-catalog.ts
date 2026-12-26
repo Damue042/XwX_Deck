@@ -33,6 +33,7 @@ export interface ModelCatalogEntry {
   readonly reasoningOptions?: readonly unknown[];
   readonly interleavedField?: string;
   readonly vendor: string;
+  readonly configuredFallback?: boolean;
   readonly protocols: readonly ModelProtocol[];
   readonly protocolsDeclared?: boolean;
   readonly catalogEndpoints?: readonly ('openai' | 'anthropic' | 'gemini')[];
@@ -42,6 +43,10 @@ export interface ModelCatalogEntry {
   readonly reasoningLevels?: readonly string[];
   readonly defaultReasoningLevel?: string;
   readonly contextWindow?: number;
+  /** Explicit operational context limit for a multi-window variant (e.g. 272K vs 1M). */
+  readonly variantContextWindow?: number;
+  /** Role of a multi-window variant so the picker distinguishes default vs extended choices. */
+  readonly variantContextRole?: 'recommended' | 'extended' | 'custom';
   /** Codex's operational default, distinct from the service's model capacity. */
   readonly codexContextWindow?: number;
   readonly codexContextWindowSource?: 'provider' | 'codex' | 'models.dev' | 'fallback';

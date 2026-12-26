@@ -160,11 +160,13 @@ fn codex_auth(pilot: &Pilot) -> Result<Value> {
         .map(|v| v.unwrap_or(Value::Null))
 }
 fn auth_token(auth: &Value) -> String {
-    auth["tokens"]["access_token"]
-        .as_str()
-        .or_else(|| auth["OPENAI_API_KEY"].as_str())
-        .unwrap_or("")
-        .into()
+    if clients::codex_auth_mode(auth) == "chatgpt" {
+        auth["tokens"]["access_token"].as_str()
+    } else {
+        auth["OPENAI_API_KEY"].as_str()
+    }
+    .unwrap_or("")
+    .into()
 }
 pub(super) fn configured_api_token(table: &Item) -> Option<String> {
     table
@@ -182,9 +184,7 @@ pub(super) fn configured_api_token(table: &Item) -> Option<String> {
 }
 
 fn official_binding(config: &DocumentMut, auth: &Value, active: &str) -> Result<Binding> {
-    let oauth = auth["tokens"]["access_token"]
-        .as_str()
-        .is_some_and(|s| !s.is_empty());
+    let oauth = clients::codex_auth_mode(auth) == "chatgpt";
     let unified = (active == "xwx_deck")
         .then(|| {
             config
@@ -244,10 +244,8 @@ impl Bindings {
                             .flatten()
                             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                             .and_then(|v| {
-                                v["tokens"]["access_token"]
-                                    .as_str()
-                                    .or_else(|| v["OPENAI_API_KEY"].as_str())
-                                    .map(str::to_string)
+                                let token = auth_token(&v);
+                                (!token.is_empty()).then_some(token)
                             })
                     })
                     .unwrap_or_default();

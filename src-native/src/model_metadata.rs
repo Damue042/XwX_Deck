@@ -38,34 +38,88 @@ fn flag(out: &mut Value, key: &str, value: &Value) {
         out[key] = value.clone();
     }
 }
-pub(super) fn cached_capabilities(root: &Path) -> Result<Value> {
-    let cached = read(&root.join("model-capabilities-cache.json"))?
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .filter(|v| v["version"] == 1 && v["modelsDev"].is_array())
-        .map(|mut v| {
-            if let Some(cache) = v.as_object_mut() {
-                cache.remove("litellm");
+struct CachedCapabilities {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    digest: String,
+    value: Arc<Value>,
+}
+
+pub(super) fn cached_capabilities_arc(root: &Path) -> Result<Arc<Value>> {
+    static DISK_CACHE: std::sync::OnceLock<std::sync::RwLock<Option<CachedCapabilities>>> =
+        std::sync::OnceLock::new();
+    let file = root.join("model-capabilities-cache.json");
+    if let Ok(meta) = fs::symlink_metadata(&file) {
+        if meta.is_file() && !meta.file_type().is_symlink() {
+            let len = meta.len();
+            let modified = meta.modified().ok();
+            let stable_mtime = modified
+                .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(1));
+            let cache_lock = DISK_CACHE.get_or_init(|| std::sync::RwLock::new(None));
+            if stable_mtime {
+                if let Ok(guard) = cache_lock.read() {
+                    if let Some(entry) = guard.as_ref() {
+                        if entry.path == file && entry.len == len && entry.modified == modified {
+                            return Ok(Arc::clone(&entry.value));
+                        }
+                    }
+                }
             }
-            v
-        });
-    if let Some(value) = cached.as_ref().filter(|v| {
-        v["modelsDev"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|r| r["canonicalModelId"].is_string()))
-    }) {
-        return Ok(value.clone());
+            if let Some(source) = read(&file)? {
+                let hash = storage::digest(source.as_bytes());
+                if let Ok(guard) = cache_lock.read() {
+                    if let Some(entry) = guard.as_ref() {
+                        if entry.path == file && entry.digest == hash {
+                            return Ok(Arc::clone(&entry.value));
+                        }
+                    }
+                }
+                let parsed = serde_json::from_str::<Value>(&source)
+                    .ok()
+                    .filter(|v| v["version"] == 1 && v["modelsDev"].is_array())
+                    .map(|mut v| {
+                        if let Some(cache) = v.as_object_mut() {
+                            cache.remove("litellm");
+                        }
+                        v
+                    });
+                if let Some(value) = parsed.filter(|v| {
+                    v["modelsDev"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|r| r["canonicalModelId"].is_string()))
+                }) {
+                    let arc = Arc::new(value);
+                    if let Ok(mut guard) = cache_lock.write() {
+                        *guard = Some(CachedCapabilities {
+                            path: file,
+                            len,
+                            modified,
+                            digest: hash,
+                            value: Arc::clone(&arc),
+                        });
+                    }
+                    return Ok(arc);
+                }
+            }
+        }
     }
     // The bundled snapshot is immutable. Always check the current on-disk
     // reference first, including replacements that keep the same file size.
-    static BUNDLED: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    static BUNDLED: std::sync::OnceLock<Arc<Value>> = std::sync::OnceLock::new();
     if let Some(value) = BUNDLED.get() {
-        return Ok(value.clone());
+        return Ok(Arc::clone(value));
     }
     let bundled: Value =
         serde_json::from_str(crate::embedded_assets::models_dev_capabilities()?).map_err(err)?;
-    let value = json!({"version":1,"modelsDev":parse_models(&bundled["catalog"])});
-    let _ = BUNDLED.set(value.clone());
+    let value = Arc::new(json!({"version":1,"modelsDev":parse_models(&bundled["catalog"])}));
+    let _ = BUNDLED.set(Arc::clone(&value));
     Ok(value)
+}
+
+pub(super) fn cached_capabilities(root: &Path) -> Result<Value> {
+    Ok((*cached_capabilities_arc(root)?).clone())
 }
 
 #[derive(Clone, Copy)]
@@ -213,6 +267,32 @@ impl<'a> ReferenceIndex<'a> {
             })
             .unwrap_or_else(|| json!({}))
     }
+
+    pub(super) fn owner(&self, model: &str) -> Option<&'a str> {
+        let alias = self.find(model)?;
+        let row = self.find(text(alias, "canonicalModelId")).unwrap_or(alias);
+        reference_owner(row).or_else(|| reference_owner(alias))
+    }
+}
+
+fn reference_owner(row: &Value) -> Option<&str> {
+    let owner = row["canonicalModelId"]
+        .as_str()
+        .and_then(|id| id.split_once('/'))
+        .map(|(owner, _)| owner_id(owner))
+        .or_else(|| {
+            let provider = text(row, "providerId");
+            (!provider.is_empty()).then(|| owner_id(provider))
+        })?;
+    is_owner(owner).then_some(owner)
+}
+
+#[cfg(test)]
+pub(super) fn resolve_owner<'a>(remote: &'a Value, id: &str) -> Option<&'a str> {
+    let rows = remote["modelsDev"].as_array()?;
+    let alias = find_reference(rows, id)?;
+    let row = find_reference(rows, text(alias, "canonicalModelId")).unwrap_or(alias);
+    reference_owner(row).or_else(|| reference_owner(alias))
 }
 
 pub(super) fn parse_models(value: &Value) -> Vec<Value> {
@@ -800,22 +880,41 @@ pub(super) fn pricing(value: &Value) -> Vec<Value> {
     rules
 }
 
+struct CompiledCachePolicy {
+    provider_id: String,
+    pattern: Option<regex::Regex>,
+    policy: Value,
+}
+
 fn cache_write_policy(provider: &str, id: &str) -> Option<Value> {
-    static POLICIES: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    static POLICIES: std::sync::OnceLock<Vec<CompiledCachePolicy>> = std::sync::OnceLock::new();
     let policies = POLICIES.get_or_init(|| {
-        serde_json::from_str(include_str!("../../src/shared/cache-write-policies.json"))
-            .expect("embedded cache-write policies")
+        let raw: Vec<Value> =
+            serde_json::from_str(include_str!("../../src/shared/cache-write-policies.json"))
+                .expect("embedded cache-write policies");
+        raw.into_iter()
+            .map(|rule| {
+                let pat = text(&rule, "modelPattern");
+                CompiledCachePolicy {
+                    provider_id: text(&rule, "providerId").to_owned(),
+                    pattern: (!pat.is_empty())
+                        .then(|| regex::Regex::new(pat).expect("embedded model pattern")),
+                    policy: rule["policy"].clone(),
+                }
+            })
+            .collect()
     });
+    let lower = id.to_lowercase();
     policies
         .iter()
         .find(|rule| {
-            rule["providerId"] == provider
-                && (text(rule, "modelPattern").is_empty()
-                    || regex::Regex::new(text(rule, "modelPattern"))
-                        .expect("embedded model pattern")
-                        .is_match(&id.to_lowercase()))
+            rule.provider_id == provider
+                && rule
+                    .pattern
+                    .as_ref()
+                    .is_none_or(|regex| regex.is_match(&lower))
         })
-        .map(|rule| rule["policy"].clone())
+        .map(|rule| rule.policy.clone())
 }
 pub(super) fn normalize_cached_price(mut rule: Value) -> Value {
     if rule["source"] == "models.dev" {

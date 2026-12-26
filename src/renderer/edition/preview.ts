@@ -1,5 +1,7 @@
+import defaultClaudeModelMappingJson from '../../../src-native/src/edition/tools/sync-claude-model-mapping.json';
 import defaultModelMappingJson from '../../../src-native/src/edition/tools/sync-model-mapping.json';
-import type { XwXDeckApi, ConfigSyncPreview,ConfigSyncPreviewEntry,ConfigSyncProfilesConfig,ExcelMarkdownBatchProgress,ExcelMarkdownResult,WindowState } from '../bridge/types';
+import defaultKiroModelMappingJson from '../../../src-native/src/edition/tools/sync-kiro-model-mapping.json';
+import type { XwXDeckApi, ConfigSyncPreview, ConfigSyncPreviewEntry, ConfigSyncProfilesConfig, ExcelMarkdownBatchProgress, ExcelMarkdownResult, FeishuExportConfig, FeishuExportProgress, HeroSmsConfig } from '../bridge/types';
 export function createEditionPreviewApi(previewQuery:URLSearchParams|undefined,_getApi:()=>XwXDeckApi):import('./types').EditionApi {
 const scenario=previewQuery?.get('scenario');
 const largeLists = scenario === 'large-lists';
@@ -20,7 +22,29 @@ const syncedDefaultPaths = new Set<string>();
 const excelListeners = new Set<(progress: ExcelMarkdownBatchProgress) => void>();
 const canceledExcelJobs = new Set<string>();
 const excelPreviewOutputs = new Map<string, string>();
+const defaultClaudeModelMapping = defaultClaudeModelMappingJson as readonly import('./types').ConfigSyncModelRule[];
 const defaultModelMapping = defaultModelMappingJson as import('./types').ConfigSyncModelMapping;
+const defaultKiroModelMapping = defaultKiroModelMappingJson as readonly import('./types').ConfigSyncModelRule[];
+const feishuListeners = new Set<(event: FeishuExportProgress) => void>();
+let feishuConfig: FeishuExportConfig = {
+  version: 3,
+  appId: '',
+  appSecret: '',
+  outputDir: 'C:\\Projects\\Example\\MarkdownExport',
+  maxDepth: 3,
+  includeWikiChildren: true,
+  compactSheet: true,
+  compactWhiteboard: true,
+  vlmMode: 'none',
+};
+let heroSmsConfig: HeroSmsConfig = {
+  configured: false,
+  apiKey: '',
+  baseUrl: '',
+  defaultBaseUrl: 'https://hero-sms.com/stubs/handler_api.php',
+  defaultMaxPrice: null,
+  recentServices: [],
+};
 let sync: ConfigSyncProfilesConfig = {
     version: 5,
     activeProfileId: 'browser-preview',
@@ -166,11 +190,11 @@ const buildPreview = (input: unknown): ConfigSyncPreview => {
       const sourceRoot = profile.sources.find(Boolean)!.replace(/[\\/]+$/, '');
       const candidates: ConfigSyncPreviewEntry[] = [
         ...(profile.targets.claude ? [
-          { kind: 'add' as const, resource: 'instructions', relativePath: 'CLAUDE.md', sourcePath: `${sourceRoot}/X3CLAUDE.md`, targetPath: `${targetRoot}/CLAUDE.md` },
+          { kind: 'add' as const, resource: 'instructions', relativePath: 'CLAUDE.md', sourcePath: `${sourceRoot}/CLAUDE.md`, targetPath: `${targetRoot}/CLAUDE.md` },
           { kind: 'add' as const, resource: 'skills', relativePath: '.claude/skills/review/SKILL.md', sourcePath: `${sourceRoot}/skills/review/SKILL.md`, targetPath: `${targetRoot}/.claude/skills/review/SKILL.md` },
         ] : []),
         ...(profile.targets.codex || profile.targets.antigravity ? [
-          { kind: 'add' as const, resource: 'instructions', relativePath: 'AGENTS.md', sourcePath: `${sourceRoot}/X3AGENTS.md`, targetPath: `${targetRoot}/AGENTS.md` },
+          { kind: 'add' as const, resource: 'instructions', relativePath: 'AGENTS.md', sourcePath: `${sourceRoot}/AGENTS.md`, targetPath: `${targetRoot}/AGENTS.md` },
           { kind: 'update' as const, resource: 'skills', relativePath: '.agents/skills/review/SKILL.md', sourcePath: `${sourceRoot}/skills/review/SKILL.md`, targetPath: `${targetRoot}/.agents/skills/review/SKILL.md` },
         ] : []),
         ...(profile.targets.codex ? [
@@ -272,7 +296,7 @@ const wirelessPreviewResult = (endpoint: string) => {
     id: device.id,
     devices: previewDevices(),
     relay: `${proto}//${window.location.host}/__device-preview-ws?k=preview`,
-    mcp: { command: '/Applications/XwX Deck.app/Contents/MacOS/xwxdeck-native' },
+    mcp: { command: '/Applications/XwX Deck.app/Contents/MacOS/xwx-deck-native' },
   };
 };
 const previewDevices = () => {
@@ -309,13 +333,27 @@ const previewDevices = () => {
   return base.filter(device => !removedPreviewDevices.has(device.id));
 };
 return {
-getSyncConfig: async () => structuredClone({ ...sync, defaultModelMapping }),
+getSyncConfig: async () => structuredClone({ ...sync, defaultClaudeModelMapping, defaultModelMapping, defaultKiroModelMapping, defaultModelMappingMeta: { source: 'bundled' as const } }),
 onConfigSyncAuto: (_listener) => () => undefined,
-saveSyncConfig: async (value) => { await waitForSync(); const { defaultModelMapping: _defaults, ...saved } = structuredClone(value as ConfigSyncProfilesConfig); sync = { ...saved, defaultModelMapping }; return structuredClone(sync); },
+saveSyncConfig: async (value) => { await waitForSync(); const { defaultClaudeModelMapping: _c, defaultModelMapping: _defaults, defaultKiroModelMapping: _k, defaultModelMappingMeta: _m, ...saved } = structuredClone(value as ConfigSyncProfilesConfig); sync = { ...saved }; return structuredClone({ ...sync, defaultClaudeModelMapping, defaultModelMapping, defaultKiroModelMapping, defaultModelMappingMeta: { source: 'bundled' as const } }); },
 previewConfigSync: async (value) => {
       await waitForSync();
       if (scenario === 'sync-preview-failed') throw new Error('模拟来源目录无法读取');
       return buildPreview(value);
+    },
+previewConfigSyncDiff: async (payload) => {
+      await waitForSync();
+      return {
+        relativePath: payload.relativePath,
+        kind: payload.kind ?? 'update',
+        sourceText: `# ${payload.relativePath}\n\n来自源目录的示例配置内容。\n`,
+        targetText: payload.kind === 'add' ? null : `# ${payload.relativePath}\n\n目标目录中的旧配置内容。\n`,
+        sourcePath: payload.sourcePath ?? null,
+        targetPath: payload.targetPath ?? null,
+        binary: false,
+        truncated: false,
+        identical: false,
+      };
     },
 getConfigSyncProgress: async () => syncProgress,
 runConfigSync: async (value) => {
@@ -466,6 +504,64 @@ deviceConsole: async (action, data) => {
       return null;
     },
 onDeviceConsole: () => () => undefined,
+feishuExport: async (action, data) => {
+      if (action === 'getConfig') return structuredClone(feishuConfig);
+      if (action === 'saveConfig') {
+        feishuConfig = { ...feishuConfig, ...(data as Partial<FeishuExportConfig>) };
+        return structuredClone(feishuConfig);
+      }
+      if (action === 'getAuthStatus') {
+        return {
+          authorized: Boolean(feishuConfig.appId && feishuConfig.appSecret),
+          canRefresh: false,
+          userName: feishuConfig.appId ? '示例用户' : '',
+          openId: '',
+          appId: feishuConfig.appId,
+          credentialSource: feishuConfig.appId ? 'custom' : 'unavailable',
+          expiresAt: null,
+          error: null,
+          toolInstalled: true,
+        };
+      }
+      if (action === 'clearAuth') {
+        return {
+          authorized: false,
+          canRefresh: false,
+          userName: '',
+          openId: '',
+          appId: feishuConfig.appId,
+          credentialSource: 'custom',
+          expiresAt: null,
+          error: null,
+          toolInstalled: true,
+        };
+      }
+      if (action === 'chooseOutputDir') return feishuConfig.outputDir;
+      if (action === 'diagnose') return { items: [] };
+      if (action === 'cancelAuth' || action === 'cancelExport' || action === 'openOutput') return null;
+      if (action === 'readOutput') return '# 飞书示例文档\n\n浏览器预览示例内容。';
+      throw new Error('请在桌面端完成飞书授权与导出');
+    },
+onFeishuProgress: (listener: (event: FeishuExportProgress) => void) => {
+      feishuListeners.add(listener);
+      return () => { feishuListeners.delete(listener); };
+    },
+heroSms: async (action, data) => {
+      if (action === 'getConfig') return structuredClone(heroSmsConfig);
+      if (action === 'saveConfig') {
+        const input = (data ?? {}) as Partial<HeroSmsConfig>;
+        const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : heroSmsConfig.apiKey;
+        const baseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim() : heroSmsConfig.baseUrl;
+        heroSmsConfig = { ...heroSmsConfig, configured: Boolean(apiKey), apiKey, baseUrl };
+        return structuredClone(heroSmsConfig);
+      }
+      if (action === 'clearKey') {
+        heroSmsConfig = { ...heroSmsConfig, configured: false, apiKey: '' };
+        return structuredClone(heroSmsConfig);
+      }
+      if (action === 'getHistory' || action === 'clearHistory') return { items: [] };
+      throw new Error('请在桌面端配置个人 HeroSMS API 密钥后使用');
+    },
 chooseExcelFiles: async () => ['C:\\Demo\\战斗数值表.xlsx', 'C:\\Demo\\界面文案.csv'],
 getPathForFile: (file) => file?.name ?? '',
 convertExcelFiles: async ({ jobId, paths, vlmEnabled, modelId }) => {

@@ -5,8 +5,8 @@ import { OFFICIAL_PROVIDERS, officialProviderForUrl, type OfficialProviderId } f
 import type { DownloadClientIcon } from '../../../shared/clientDownloads';
 import { CATALOG_BRAND_IMAGES } from './catalogBrandImages';
 
-export type ProviderIconKind = OfficialProviderId | DownloadClientIcon | 'copilot' | import('@/edition').EditionProviderIconKind;
-const MONOCHROME_BRANDS = new Set(['kimi', 'groq', 'xai', 'openrouter', 'cerebras', 'zai', 'ollama', 'lmstudio', 'cursor', 'windsurf', 'zed', 'trae', 'opencode', 'cline', 'goose', 'copilot', 'pi', 'omp', 'qoder', 'factory', 'mimocode', 'hermes', 'openchamber', 't3code']);
+export type ProviderIconKind = OfficialProviderId | DownloadClientIcon | 'copilot' | 'kiro' | 'grok' | import('@/edition').EditionProviderIconKind;
+const MONOCHROME_BRANDS = new Set(['groq', 'xai', 'grok', 'openrouter', 'zai', 'ollama', 'lmstudio', 'cursor', 'windsurf', 'zed', 'opencode', 'cline', 'goose', 'copilot', 'pi', 'omp', 'qoder', 'factory', 'mimocode', 'hermes', 'openchamber', 't3code']);
 const DARK_CONTRAST_BRANDS = new Set(['qwen', 'zhipu', 'minimax', 'tencent', 'fireworks', 'perplexity']);
 
 // Whale mark from https://www.deepseek.com/ (bundled, no runtime image request).
@@ -15,6 +15,9 @@ export function ProviderIcon({ kind }: { kind?: ProviderIconKind }) {
   if(editionImage) return <img className="provider-brand-icon" src={editionImage} alt="" aria-hidden="true"/>;
   const preset = OFFICIAL_PROVIDERS.find(provider => provider.id === kind);
   if (preset && 'icon' in preset) kind = preset.icon;
+  // Lobe Icons dual-tone marks (currentColor + brand accent) stay theme-adaptive inline.
+  if (kind === 'kimi') return <svg className="provider-brand-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="#1783FF" d="M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z" /><path fill="currentColor" d="M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z" /></svg>;
+  if (kind === 'cerebras') return <svg className="provider-brand-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path clipRule="evenodd" fillRule="evenodd" fill="#F15A29" d="M14.121 2.701a9.299 9.299 0 000 18.598V22.7c-5.91 0-10.7-4.791-10.7-10.701S8.21 1.299 14.12 1.299V2.7zm4.752 3.677A7.353 7.353 0 109.42 17.643l-.901 1.074a8.754 8.754 0 01-1.08-12.334 8.755 8.755 0 0112.335-1.08l-.901 1.075zm-2.255.844a5.407 5.407 0 00-5.048 9.563l-.656 1.24a6.81 6.81 0 016.358-12.043l-.654 1.24zM14.12 8.539a3.46 3.46 0 100 6.922v1.402a4.863 4.863 0 010-9.726v1.402z" /><path d="M15.407 10.836a2.24 2.24 0 00-.51-.409 1.084 1.084 0 00-.544-.152c-.255 0-.483.047-.684.14a1.58 1.58 0 00-.84.912c-.074.203-.11.416-.11.631 0 .218.036.43.11.631a1.594 1.594 0 00.84.913c.2.093.43.14.684.14.216 0 .417-.046.602-.135.188-.09.35-.225.475-.392l.928 1.006c-.14.14-.3.261-.482.363a3.367 3.367 0 01-1.083.38c-.17.026-.317.04-.44.04a3.315 3.315 0 01-1.182-.21 2.825 2.825 0 01-.961-.597 2.816 2.816 0 01-.644-.929 2.987 2.987 0 01-.238-1.21c0-.444.08-.847.238-1.21.15-.35.368-.666.643-.929.278-.261.605-.464.962-.596a3.315 3.315 0 011.182-.21c.355 0 .712.068 1.072.204.361.138.685.36.944.649l-.962.97z" /></svg>;
   const imageClassName = `provider-brand-icon${kind && MONOCHROME_BRANDS.has(kind) ? ' catalog-monochrome' : kind && DARK_CONTRAST_BRANDS.has(kind) ? ' catalog-color-contrast' : ''}`;
   if (kind && Object.hasOwn(CATALOG_BRAND_IMAGES, kind)) return <img className={imageClassName} src={CATALOG_BRAND_IMAGES[kind as keyof typeof CATALOG_BRAND_IMAGES]} alt="" aria-hidden="true" />;
   if (preset && 'local' in preset) return <Server className="provider-brand-icon" aria-hidden="true" />;
@@ -30,8 +33,9 @@ export function providerIconKind(baseUrl: string): ProviderIconKind | undefined 
     const editionKind=editionProviderKind(baseUrl);
     if(editionKind)return editionKind;
     const host = new URL(baseUrl).hostname;
-    if (host === 'cli-chat-proxy.grok.com') return 'xai';
+    if (host === 'cli-chat-proxy.grok.com') return 'grok';
     if (host === 'api2.cursor.sh' || host.endsWith('.cursor.sh')) return 'cursor';
+    if (host === 'kiro.dev' || host.endsWith('.kiro.dev')) return 'kiro';
     if (host === 'api.githubcopilot.com' || host.endsWith('.githubcopilot.com')) return 'copilot';
     return officialProviderForUrl(baseUrl)?.id ?? OFFICIAL_PROVIDERS.find(provider => !('local' in provider) && new URL(provider.baseUrl).hostname === host)?.id;
   }

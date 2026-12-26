@@ -52,6 +52,7 @@
     });
   };
   const segmentKey = segment => {
+    if (segment.classList.contains('search-scope')) return 'search-scope';
     if (segment.classList.contains('modeseg')) return 'modeseg';
     if (segment.classList.contains('dash-filters')) return 'dash-filters';
     if (segment.classList.contains('fmt-bar')) return 'fmt-bar';
@@ -69,29 +70,36 @@
     }
     const target = { x: active.offsetLeft, w: active.offsetWidth };
     const key = segmentKey(segment);
-    const apply = animate => {
-      if (!animate) thumb.style.transition = 'none';
-      thumb.style.opacity = '1';
-      thumb.style.width = `${target.w}px`;
-      thumb.style.transform = `translateX(${target.x}px)`;
-      if (!animate) {
-        void thumb.offsetWidth;
-        thumb.style.transition = '';
-      }
-    };
-    if (mode === 'click') apply(true);
-    else if (mode === 'instant') apply(false);
-    else {
-      const previous = segmentedMemory.get(key);
-      if (previous && (previous.x !== target.x || previous.w !== target.w)) {
-        thumb.style.transition = 'none';
-        thumb.style.opacity = '1';
-        thumb.style.width = `${previous.w}px`;
-        thumb.style.transform = `translateX(${previous.x}px)`;
-        void thumb.offsetWidth;
-        thumb.style.transition = '';
-        requestAnimationFrame(() => apply(true));
-      } else apply(false);
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+    let previous = segmentedMemory.get(key);
+    const running = thumb.getAnimations?.().find(anim => anim.playState === 'running');
+    if (running && mode !== 'instant') {
+      const sRect = segment.getBoundingClientRect();
+      const tRect = thumb.getBoundingClientRect();
+      if (tRect.width > 0) previous = { x: tRect.left - sRect.left, w: tRect.width };
+    }
+    thumb.getAnimations?.().forEach(anim => anim.cancel());
+    thumb.style.transition = 'none';
+    thumb.style.opacity = '1';
+    thumb.style.width = `${target.w}px`;
+    thumb.style.transform = `translate3d(${target.x}px, 0, 0)`;
+
+    const shouldAnimate = !reduced
+      && mode !== 'instant'
+      && previous
+      && target.w > 0
+      && (Math.abs(previous.x - target.x) > 0.5 || Math.abs(previous.w - target.w) > 0.5);
+
+    if (shouldAnimate && typeof thumb.animate === 'function') {
+      const sx = previous.w > 0 ? previous.w / target.w : 1;
+      thumb.style.transformOrigin = 'left center';
+      thumb.animate(
+        [
+          { transform: `translate3d(${previous.x}px, 0, 0) scaleX(${sx})` },
+          { transform: `translate3d(${target.x}px, 0, 0) scaleX(1)` }
+        ],
+        { duration: 200, easing: 'cubic-bezier(.32, .72, 0, 1)' }
+      );
     }
     segmentedMemory.set(key, target);
   };

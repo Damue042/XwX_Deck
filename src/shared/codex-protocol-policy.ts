@@ -16,18 +16,31 @@ export function snapshotRouteRequirement(snapshot: {
 }
 
 /** A native protocol can still use a Gateway by the owner's identity policy. */
-export function routeTraceNotice(route: ClientRouteRequirement | undefined, traceEnabled: boolean) {
-  if (!route?.traceRequired || traceEnabled) return undefined;
+export function routeTraceNotice(
+  route: ClientRouteRequirement | undefined,
+  traceEnabled: boolean,
+  clientTraceEnabled = true,
+) {
+  if (!route?.traceRequired || (traceEnabled && clientTraceEnabled)) return undefined;
+  const clientOnly = traceEnabled && !clientTraceEnabled;
   if (route.reason === 'preserve-official-login' && route.directSupported) return {
     label: '保留官方登录',
     description: '当前开启了“保留官方登录”，第三方请求需要通过 Deck 转发。\n如需直连，可在模型页关闭“保留官方登录”。',
     startTrace: true,
   };
   if (route.reason === 'subscription-authentication') return {
-    label: '需 Trace', description: '此连接需要 Deck 提供认证，请开启 Trace 后使用。', startTrace: true,
+    label: '需 Trace',
+    description: clientOnly
+      ? '此连接需要 Deck 提供认证，请在 Trace 中开启此客户端后使用。'
+      : '此连接需要 Deck 提供认证，请开启 Trace 后使用。',
+    startTrace: true,
   };
   if (route.reason === 'protocol-conversion') return {
-    label: '需 Trace', description: '此模型与客户端使用的协议不同，需要开启 Trace 在本地转换请求。', startTrace: true,
+    label: '需 Trace',
+    description: clientOnly
+      ? '此模型与客户端使用的协议不同，请在 Trace 中开启此客户端以在本地转换请求。'
+      : '此模型与客户端使用的协议不同，需要开启 Trace 在本地转换请求。',
+    startTrace: true,
   };
   return undefined;
 }

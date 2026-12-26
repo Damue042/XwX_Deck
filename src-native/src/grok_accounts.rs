@@ -11,6 +11,8 @@ struct Registration {
     id: String,
     label: String,
     email: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    signed_out: bool,
 }
 struct Login {
     id: String,
@@ -149,9 +151,21 @@ impl GrokAccounts {
         // so a completed flow always includes its published account.
         let flow = self.flow.lock().await;
         let registrations = self.registrations.lock().await;
-        let accounts: Vec<_> = registrations.iter().map(|a| json!({"id":a.id,"label":a.label,"email":a.email,"platform":"grok","status":if self.auth(&a.id).is_ok(){"connected"}else{"signed-out"}})).collect();
+        let accounts: Vec<_> = registrations.iter().map(|a| json!({"id":a.id,"label":a.label,"email":a.email,"platform":"grok","status":if !a.signed_out && self.auth(&a.id).is_ok(){"connected"}else{"signed-out"}})).collect();
         drop(registrations);
         json!({"accounts":accounts,"installed":self.executable().is_some(),"flow":flow.as_ref().map(|f|json!({"id":f.id,"platform":"grok","status":f.status,"error":f.error,"accountId":f.account_id}))})
+    }
+    pub async fn mark_signed_out(&self, id: &str) {
+        let mut accounts = self.registrations.lock().await;
+        let mut next = accounts.clone();
+        if let Some(account) = next.iter_mut().find(|a| a.id == id) {
+            if !account.signed_out {
+                account.signed_out = true;
+                if self.save(&next).is_ok() {
+                    *accounts = next;
+                }
+            }
+        }
     }
     pub async fn cancel(&self) {
         let finished = {
@@ -307,13 +321,21 @@ impl GrokAccounts {
                     Ok(email) => {
                         let mut accounts = engine.registrations.lock().await;
                         let mut next = accounts.clone();
-                        let saved = if let Some(a) = existing {
+                        let matched = existing.or_else(|| {
+                            next.iter()
+                                .find(|old| old.email.eq_ignore_ascii_case(&email))
+                                .cloned()
+                        });
+                        let saved = if let Some(a) = matched {
                             let target = engine.root.join(&a.id);
                             let auth =
                                 read(&dir.join("auth.json"))?.ok_or("Grok 登录数据不存在")?;
                             write(&target.join("auth.json"), &auth)?;
                             let _ = fs::remove_dir_all(&dir);
-                            next.iter().find(|old| old.id == a.id).cloned().unwrap_or(a)
+                            let mut kept =
+                                next.iter().find(|old| old.id == a.id).cloned().unwrap_or(a);
+                            kept.signed_out = false;
+                            kept
                         } else {
                             let auth =
                                 read(&dir.join("auth.json"))?.ok_or("Grok 登录数据不存在")?;
@@ -322,6 +344,7 @@ impl GrokAccounts {
                                 id: account_id.clone(),
                                 label: format!("Grok-{}", next.len() + 1),
                                 email,
+                                signed_out: false,
                             }
                         };
                         next.retain(|a| a.id != saved.id);
@@ -386,10 +409,25 @@ impl GrokAccounts {
     }
     pub async fn credential(&self, id: &str) -> Result<String> {
         let _refresh = self.refresh.lock().await;
-        if !self.registrations.lock().await.iter().any(|a| a.id == id) {
-            return Err("Grok 账号不存在".into());
+        {
+            let registrations = self.registrations.lock().await;
+            let account = registrations
+                .iter()
+                .find(|a| a.id == id)
+                .ok_or("Grok 账号不存在")?;
+            if account.signed_out {
+                return Err("Grok 账号需要重新登录".into());
+            }
         }
-        let mut auth = self.auth(id)?;
+        let mut auth = match self.auth(id) {
+            Ok(auth) => auth,
+            Err(error) => {
+                if error == "Grok 账号需要重新登录" {
+                    self.mark_signed_out(id).await;
+                }
+                return Err(error);
+            }
+        };
         let expires = chrono::DateTime::parse_from_rfc3339(text(&auth, "expires_at"))
             .map_err(|_| "Grok 登录有效期无效")?
             .timestamp();
@@ -398,7 +436,13 @@ impl GrokAccounts {
                 .executable()
                 .ok_or("请重新安装 Grok Build 来刷新订阅登录")?;
             let source_path = self.root.join(id).join("auth.json");
-            let before = read(&source_path)?.ok_or("Grok 账号需要重新登录")?;
+            let before = match read(&source_path)? {
+                Some(raw) => raw,
+                None => {
+                    self.mark_signed_out(id).await;
+                    return Err("Grok 账号需要重新登录".into());
+                }
+            };
             let mut home =
                 credentials::CliHome::create(self.root.parent().ok_or("Grok 账号目录无效")?)?;
             home.put("auth.json", &before)?;
@@ -419,6 +463,7 @@ impl GrokAccounts {
             };
             let status = home.status(&mut command, timeout).await?;
             if !status.success() {
+                self.mark_signed_out(id).await;
                 return Err("Grok 刷新登录失败，请重新登录".into());
             }
             let refreshed = read(&home.path.join("auth.json"))?.ok_or("Grok 刷新未返回登录数据")?;
@@ -438,6 +483,7 @@ impl GrokAccounts {
             .map_err(|_| "Grok 登录有效期无效")?
             .timestamp();
         if expires <= (millis() / 1000) as i64 {
+            self.mark_signed_out(id).await;
             return Err("Grok 订阅登录已过期，请重新登录".into());
         }
         Ok(text(&auth, "key").into())
@@ -526,9 +572,16 @@ impl GrokAccounts {
         Ok(())
     }
     pub async fn sign_out(&self, id: &str) -> Result<Value> {
-        if !self.registrations.lock().await.iter().any(|a| a.id == id) {
-            return Err("Grok 账号不存在".into());
-        }
+        let mut accounts = self.registrations.lock().await;
+        let mut next = accounts.clone();
+        let account = next
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or("Grok 账号不存在")?;
+        account.signed_out = true;
+        self.save(&next)?;
+        *accounts = next;
+        drop(accounts);
         self.cancel().await;
         let path = self.root.join(id).join("auth.json");
         if path.exists() {
@@ -634,6 +687,7 @@ mod tests {
                     id: "first".into(),
                     label: "First".into(),
                     email: "first@example.test".into(),
+                    signed_out: false,
                 }])),
                 flow: Arc::new(Mutex::new(Some(Login {
                     id: "flow".into(),
@@ -661,6 +715,7 @@ mod tests {
                 id: "second".into(),
                 label: "Second".into(),
                 email: "second@example.test".into(),
+                signed_out: false,
             });
             let flow = publication.as_mut().unwrap();
             flow.status = "complete".into();

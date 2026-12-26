@@ -186,6 +186,34 @@ impl Android {
         .await
     }
 
+    fn open_file_in_system_viewer(path: &Path) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", ""])
+                .arg(path)
+                .spawn()
+                .map_err(|e| format!("无法打开图片：{e}"))?;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("/usr/bin/open")
+                .arg(path)
+                .spawn()
+                .map_err(|e| format!("无法打开图片：{e}"))?;
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(path)
+                .spawn()
+                .map_err(|e| format!("无法打开图片：{e}"))?;
+            Ok(())
+        }
+    }
+
     /// The native command shows the QR in the system viewer and then waits for the scan.
     pub(crate) async fn pair_qr(&self, root: &Path) -> Result<(String, Vec<Value>), String> {
         let (pairing, png) = self.qr_start(root).await?;
@@ -195,7 +223,7 @@ impl Android {
             .tempfile()
             .map_err(|e| e.to_string())?;
         std::fs::write(file.path(), &png).map_err(|e| e.to_string())?;
-        tauri_plugin_opener::open_path(file.path(), None::<&str>).map_err(|e| e.to_string())?;
+        Self::open_file_in_system_viewer(file.path())?;
         self.qr_wait(root, &pairing).await
     }
 
@@ -294,33 +322,37 @@ esac
 "#).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let adb = Adb(executable);
-        tauri::async_runtime::block_on(async {
-            let android = Android::default();
-            *android.install.lock().await = Some(adb.clone());
-            let root = temp.path();
-            let (id, rows) = android
-                .complete_qr(
-                    root,
-                    &adb,
-                    Discovery(None),
-                    "XwX-test",
-                    "test-password",
-                    Duration::from_secs(2),
-                )
-                .await
-                .unwrap();
-            assert_eq!(id, "android:Test123");
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["endpoint"], "192.0.2.8:4321");
-            assert!(android.usb_to_wifi(root, "missing").await.is_err());
-            assert!(!root.join("converted").exists());
-            let (id, rows) = android.usb_to_wifi(root, &id).await.unwrap();
-            assert_eq!(id, "android:Test123");
-            assert!(root.join("converted").exists());
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["endpoint"], "192.0.2.8:5555");
-            assert_eq!(rows[0]["connection"], "usb");
-        });
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let android = Android::default();
+                *android.install.lock().await = Some(adb.clone());
+                let root = temp.path();
+                let (id, rows) = android
+                    .complete_qr(
+                        root,
+                        &adb,
+                        Discovery(None),
+                        "XwX-test",
+                        "test-password",
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(id, "android:Test123");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["endpoint"], "192.0.2.8:4321");
+                assert!(android.usb_to_wifi(root, "missing").await.is_err());
+                assert!(!root.join("converted").exists());
+                let (id, rows) = android.usb_to_wifi(root, &id).await.unwrap();
+                assert_eq!(id, "android:Test123");
+                assert!(root.join("converted").exists());
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["endpoint"], "192.0.2.8:5555");
+                assert_eq!(rows[0]["connection"], "usb");
+            });
     }
 
     #[test]
@@ -340,22 +372,26 @@ esac
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        tauri::async_runtime::block_on(async {
-            let android = Android::default();
-            *android.install.lock().await = Some(Adb(executable));
-            let root = temp.path();
-            let (pairing, image) = android.qr_start(root).await.unwrap();
-            assert!(pairing.starts_with("XwX-"));
-            assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
-            assert!(android.qr_wait(root, "XwX-other").await.is_err());
-            // 仍在等待的那一个二维码不会因为别的编号被拒绝而作废。
-            let error = android
-                .wait_qr(root, &pairing, Duration::from_millis(30))
-                .await
-                .unwrap_err();
-            assert!(error.contains("等待手机扫码超时"), "{error}");
-            // 每一次生成只对应一次等待；超时后原编号不能再用。
-            assert!(android.qr_wait(root, &pairing).await.is_err());
-        });
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let android = Android::default();
+                *android.install.lock().await = Some(Adb(executable));
+                let root = temp.path();
+                let (pairing, image) = android.qr_start(root).await.unwrap();
+                assert!(pairing.starts_with("XwX-"));
+                assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
+                assert!(android.qr_wait(root, "XwX-other").await.is_err());
+                // 仍在等待的那一个二维码不会因为别的编号被拒绝而作废。
+                let error = android
+                    .wait_qr(root, &pairing, Duration::from_millis(30))
+                    .await
+                    .unwrap_err();
+                assert!(error.contains("等待手机扫码超时"), "{error}");
+                // 每一次生成只对应一次等待；超时后原编号不能再用。
+                assert!(android.qr_wait(root, &pairing).await.is_err());
+            });
     }
 }

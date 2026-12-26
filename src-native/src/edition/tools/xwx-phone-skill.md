@@ -9,7 +9,7 @@ description: 通过 XwX Deck 的 xwx-phone MCP 工具操作用户连接到电脑
 
 ## 一次任务
 
-1. 调用 `begin { task: "查看系统版本" }`。`task` 会显示给用户，写成一句清楚的话。要先打开应用时传 `app`，iOS 填 Bundle ID，Android 填应用包名。一台手机同时只能执行一个任务，提示被占用时请等待，或请用户先停止另一个任务。
+1. 调用 `begin { task: "查看系统版本" }`。`task` 会显示给用户，写成一句清楚的话。要先打开应用时传 `app`，iOS 填 Bundle ID，Android 填应用包名，鸿蒙填 Bundle Name。一台手机同时只能执行一个任务，提示被占用时请等待，或请用户先停止另一个任务。
 2. 用 `open`、`tap`、`type`、`swipe`、`drag`、`zoom` 和 `press` 操作。每个操作都会等页面稳定，然后直接返回新屏幕，一般不必再调用 `screen`。
 3. 几个确定的操作可以合成一次 `steps`，遇到失败就停止。
 4. 完成或放弃时调用 `finish { summary: "系统版本为 26.0.1" }`，释放手机。
@@ -37,7 +37,7 @@ e6 SearchField「搜索」(196,160)
 
 ## 常用操作
 
-- 查应用标识：`apps { filter: "设置" }`（iOS 返回名称和 Bundle ID，Android 返回包名）。
+- 查应用标识：`apps { filter: "设置" }`（iOS 返回名称和 Bundle ID，Android 返回包名，鸿蒙返回 Bundle Name）。
 - 等页面加载：`wait { texts: ["完成"] }`，最多 45 秒。
 - 应用卡住：`app_state { app: "...", quit: true }` 结束它，再用 `open` 重新打开。
-- 回主屏幕或返回上一级：`press { key: "home" }`，Android 还可 `press { key: "back" }`。
+- 回主屏幕或返回上一级：`press { key: "home" }`，Android 与鸿蒙还可 `press { key: "back" }`。

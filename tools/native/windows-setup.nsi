@@ -16,7 +16,7 @@ BrandingText " "
 OutFile "@@OUTPUT@@"
 InstallDir "$LOCALAPPDATA\Programs\XwX Deck"
 InstallDirRegKey HKCU "Software\XwX Deck\Installation" "Path"
-SetCompressor /SOLID lzma
+SetCompressor /SOLID zlib
 SetOverwrite on
 ShowInstDetails nevershow
 ShowUninstDetails nevershow
@@ -54,6 +54,11 @@ Var ErrorLabel
 Var ErrorMessage
 Var InitError
 Var PreviousPath
+Var CheckPath
+Var CheckOptions
+Var RunningVersion
+Var RunningPrompt
+Var ConfirmCancelled
 Var PreviousVersion
 Var PreviousHash
 Var PreviousSize
@@ -91,6 +96,9 @@ Var PreviousQuietUninstallString
 Var StartupMoved
 Var DesktopCheck
 Var LaunchCheck
+Var PurgeDataCheck
+Var PurgeUserData
+Var PurgeError
 
 !macro Log Message
   FileWrite $LogHandle "${Message}$\r$\n"
@@ -225,6 +233,7 @@ Function ReadInstallation
 FunctionEnd
 
 Function ValidateTarget
+  StrCpy $ConfirmCancelled 0
   ${If} $ErrorMessage != ""
     Return
   ${EndIf}
@@ -235,10 +244,67 @@ Function ValidateTarget
     StrCpy $ErrorMessage "请选择应用的安装文件夹，不能安装在磁盘根目录。"
     Return
   ${EndIf}
-  ClearErrors
+  StrCpy $CheckPath "$INSTDIR\XwX Deck.exe"
+  StrCpy $CheckOptions ""
+  Call CheckRunningApp
+  ${If} $ErrorMessage == ""
+  ${AndIf} $ConfirmCancelled == 0
+  ${AndIf} $PreviousPath != ""
+  ${AndIf} $PreviousPath != $INSTDIR
+    StrCpy $CheckPath "$PreviousPath\XwX Deck.exe"
+    ${If} $LegacyInstall == 1
+      StrCpy $CheckOptions "--legacy-msi"
+    ${Else}
+      StrCpy $CheckOptions "--previous-install"
+    ${EndIf}
+    Call CheckRunningApp
+  ${EndIf}
+  ${If} $ErrorMessage == ""
+  ${AndIf} $ConfirmCancelled == 0
+    Call SelectShortcut
+  ${EndIf}
+FunctionEnd
+
+Function CheckRunningApp
   Delete "$PLUGINSDIR\target-error.txt"
+  Delete "$PLUGINSDIR\target-version.txt"
   ClearErrors
-  ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-target "$INSTDIR\XwX Deck.exe" --setup-error-file "$PLUGINSDIR\target-error.txt"' $0
+  ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-target "$CheckPath" $CheckOptions --setup-error-file "$PLUGINSDIR\target-error.txt" --setup-version-file "$PLUGINSDIR\target-version.txt"' $0
+  ${IfNot} ${Errors}
+  ${AndIf} $0 == 3
+  ${AndIfNot} ${Silent}
+    StrCpy $RunningVersion ""
+    ClearErrors
+    FileOpen $1 "$PLUGINSDIR\target-version.txt" r
+    ${IfNot} ${Errors}
+      FileReadUTF16LE $1 $RunningVersion
+      FileClose $1
+    ${EndIf}
+    StrCpy $RunningPrompt "检测到旧版 XwX Deck 正在运行，$\n继续安装将立即关闭旧版，是否确认？"
+    ${If} $RunningVersion != ""
+      ${VersionCompare} "@@VERSION@@" $RunningVersion $1
+      ${If} $1 == 1
+        StrCpy $RunningPrompt "检测到旧版 XwX Deck $RunningVersion 正在运行，$\n继续安装将立即关闭旧版，是否确认？"
+      ${ElseIf} $1 == 0
+        StrCpy $RunningPrompt "检测到 XwX Deck 正在运行，$\n继续安装将立即关闭程序，是否确认？"
+      ${Else}
+        StrCpy $RunningPrompt "检测到 XwX Deck $RunningVersion 正在运行，$\n继续安装将立即关闭程序，是否确认？"
+      ${EndIf}
+    ${EndIf}
+    StrCpy $2 "$RunningPrompt"
+    StrCpy $3 '"$PLUGINSDIR\guard.exe" --check-setup-target "$CheckPath" $CheckOptions --setup-close-confirmed --setup-error-file "$PLUGINSDIR\target-error.txt"'
+    StrCpy $4 "$PLUGINSDIR\target-error.txt"
+    System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::ConfirmCloseRunning(p $HWNDPARENT, w r2, w r3, w r4) i .r1'
+    ${If} $1 == 1
+      !insertmacro Log "用户已确认关闭运行中的旧版：$CheckPath"
+      StrCpy $0 0
+      ClearErrors
+    ${Else}
+      !insertmacro Log "用户取消关闭运行中的旧版：$CheckPath"
+      StrCpy $ConfirmCancelled 1
+      Return
+    ${EndIf}
+  ${EndIf}
   !insertmacro Log "安装目标核对结果：$0"
   ${If} ${Errors}
   ${OrIf} $0 != 0
@@ -248,9 +314,6 @@ Function ValidateTarget
       FileReadUTF16LE $1 $ErrorMessage
       FileClose $1
     ${EndIf}
-  ${EndIf}
-  ${If} $ErrorMessage == ""
-    Call SelectShortcut
   ${EndIf}
 FunctionEnd
 
@@ -279,14 +342,11 @@ FunctionEnd
 Function InstallPage
   nsDialogs::Create 1018
   Pop $Dialog
-  ${NSD_CreateLabel} 225 78 363 18 "安装位置"
-  Pop $0
   System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Skin(p $HWNDPARENT, p $Dialog, w "@@VERSION@@", i 0)'
-  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $0, i 2)'
   ${NSD_CreateText} 247 108 303 22 "$INSTDIR"
   Pop $LocationField
   System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $LocationField, i 0)'
-  ${NSD_CreateButton} 558 104 36 28 "浏览…"
+  ${NSD_CreateButton} 558 104 54 30 "更改"
   Pop $BrowseButton
   System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $BrowseButton, i 1)'
   ${NSD_OnClick} $BrowseButton Browse
@@ -343,6 +403,11 @@ Function InstallLeave
   ${EndIf}
   StrCpy $ErrorMessage $InitError
   Call ValidateTarget
+  ${If} $ConfirmCancelled == 1
+    ${NSD_SetText} $ErrorLabel ""
+    ShowWindow $ErrorLabel ${SW_HIDE}
+    Abort
+  ${EndIf}
   ${If} $ErrorMessage != ""
     ${NSD_SetText} $ErrorLabel $ErrorMessage
     ShowWindow $ErrorLabel ${SW_SHOW}
@@ -427,9 +492,9 @@ FunctionEnd
 Function ShowInstallFailure
   ${IfNot} ${Silent}
     ${If} $RollbackFailed == 1
-      StrCpy $ErrorMessage "安装失败，恢复未完成。请保留安装目录及日志：$LogPath"
+      StrCpy $ErrorMessage "安装失败，恢复未完成，请保留安装目录及日志。|$LogPath"
     ${Else}
-      StrCpy $ErrorMessage "安装未完成。请查看日志后重试：$LogPath"
+      StrCpy $ErrorMessage "安装未完成，原有程序与数据保留。|$LogPath"
     ${EndIf}
     System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Failure(p $HWNDPARENT, w "$ErrorMessage")'
   ${EndIf}
@@ -536,6 +601,7 @@ Section "XwX Deck"
   !insertmacro Status "检查安装位置…"
   Call ValidateTarget
   ${If} $ErrorMessage != ""
+  ${OrIf} $ConfirmCancelled == 1
     !insertmacro Log "$ErrorMessage"
     SetErrorLevel 2
     Abort
@@ -624,12 +690,21 @@ legacy_prepared:
   StrCpy $HadApp 0
   StrCpy $HadUninstaller 0
   IfFileExists "$INSTDIR\XwX Deck.exe" 0 app_prepared
-    ClearErrors
-    Rename "$INSTDIR\XwX Deck.exe" "$INSTDIR\.xwx-deck-old.exe"
-    ${If} ${Errors}
+    StrCpy $0 0
+    rename_app_retry:
+      ClearErrors
+      Rename "$INSTDIR\XwX Deck.exe" "$INSTDIR\.xwx-deck-old.exe"
+      ${IfNot} ${Errors}
+        Goto rename_app_done
+      ${EndIf}
+      IntOp $0 $0 + 1
+      ${If} $0 < 20
+        Sleep 100
+        Goto rename_app_retry
+      ${EndIf}
       !insertmacro Log "无法备份现有程序；可能仍被占用，请稍后重试。"
       Goto install_failed
-    ${EndIf}
+    rename_app_done:
     StrCpy $HadApp 1
     StrCpy $Stage 2
 app_prepared:
@@ -764,11 +839,19 @@ Function un.onInit
   ReadRegStr $PreviousHash HKCU "${KEY}" "BinarySha256"
   ReadRegDWORD $PreviousSize HKCU "${ARP}" "EstimatedSize"
   ReadRegStr $PreviousStartup HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "XwX Deck"
+  StrCpy $PurgeUserData 0
+  StrCpy $PurgeError 0
+  ${un.GetParameters} $0
+  ClearErrors
+  ${un.GetOptions} $0 "/PURGEDATA" $1
+  ${IfNot} ${Errors}
+    StrCpy $PurgeUserData 1
+  ${EndIf}
   SetOutPath "$PLUGINSDIR"
   File /oname=guard.exe "@@BINARY@@"
   File /oname=XwXSetupSkin.dll "@@SKIN@@"
   ${If} ${Silent}
-    Call un.ConfirmLeave
+    Call un.VerifyUninstall
   ${EndIf}
 FunctionEnd
 
@@ -776,23 +859,33 @@ Function un.ConfirmPage
   nsDialogs::Create 1018
   Pop $Dialog
   System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Skin(p $HWNDPARENT, p $Dialog, w "@@VERSION@@", i 3)'
-  ${NSD_CreateLabel} 225 78 363 22 "卸载 XwX Deck？"
-  Pop $0
-  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $0, i 4)'
-  ${NSD_CreateLabel} 225 106 363 44 "配置、账号、日志和 Trace 数据保留。"
-  Pop $0
-  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $0, i 6)'
+  GetDlgItem $0 $HWNDPARENT 1
+  SendMessage $0 ${WM_SETTEXT} 0 "STR:卸载"
+  ${NSD_CreateCheckbox} 0 0 100% 26 "同时删除配置与数据"
+  Pop $PurgeDataCheck
+  ${If} $PurgeUserData == 1
+    ${NSD_Check} $PurgeDataCheck
+  ${EndIf}
+  System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $PurgeDataCheck, i 12)'
   ${NSD_CreateLabel} 225 140 363 34 "$ErrorMessage"
   Pop $ErrorLabel
   System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $ErrorLabel, i 3)'
   SetCtlColors $ErrorLabel A63429 FFFFFF
   ShowWindow $ErrorLabel ${SW_HIDE}
-  GetDlgItem $0 $HWNDPARENT 1
-  SendMessage $0 ${WM_SETTEXT} 0 "STR:卸载"
   nsDialogs::Show
 FunctionEnd
 
 Function un.ConfirmLeave
+  ${NSD_GetState} $PurgeDataCheck $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $PurgeUserData 1
+  ${Else}
+    StrCpy $PurgeUserData 0
+  ${EndIf}
+  Call un.VerifyUninstall
+FunctionEnd
+
+Function un.VerifyUninstall
   ClearErrors
   ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-uninstall "$INSTDIR\XwX Deck.exe"' $0
   ${If} ${Errors}
@@ -812,6 +905,11 @@ Function un.FinishPage
   nsDialogs::Create 1018
   Pop $Dialog
   System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Skin(p $HWNDPARENT, p $Dialog, w "@@VERSION@@", i 4)'
+  ${If} $PurgeError == 1
+    ${NSD_CreateLabel} 0 0 100% 34 "程序已卸载，部分配置或数据文件正被占用，未能完全清除。"
+    Pop $ErrorLabel
+    System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::Field(p $ErrorLabel, i 3)'
+  ${EndIf}
   GetDlgItem $0 $HWNDPARENT 1
   SendMessage $0 ${WM_SETTEXT} 0 "STR:完成"
   GetDlgItem $0 $HWNDPARENT 3
@@ -861,7 +959,7 @@ Section "Uninstall"
   StrCpy $Stage 0
   StrCpy $RollbackFailed 0
   StrCpy $UninstallMetadataTouched 0
-  Call un.ConfirmLeave
+  Call un.VerifyUninstall
   ClearErrors
   CopyFiles /SILENT "$INSTDIR\uninstall.exe" "$PLUGINSDIR\recovery-uninstall.exe"
   IfErrors uninstall_failed
@@ -895,6 +993,14 @@ Section "Uninstall"
   Delete "$INSTDIR\XwX Deck.exe.previous-*"
   ClearErrors
   StrCpy $Stage 9
+  ${If} $PurgeUserData == 1
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\guard.exe" --purge-setup-data "$INSTDIR\XwX Deck.exe"' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      StrCpy $PurgeError 1
+    ${EndIf}
+  ${EndIf}
   RMDir "$INSTDIR"
   SetErrorLevel 0
   Goto uninstall_done

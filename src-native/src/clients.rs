@@ -133,7 +133,7 @@ impl OfficialCatalog {
                     .iter()
                     .filter_map(|row| {
                         row["id"].as_str().filter(|id| !id.is_empty()).map(|id| {
-                            json!({"id":id,"vendor":"OpenAI","protocols":["openai-responses"],
+                            json!({"id":id,"vendor":catalog::resolve_official_vendor(id, "OpenAI"),"protocols":["openai-responses"],
                                 "clients":["codex"],"protocolsDeclared":false})
                         })
                     })
@@ -166,7 +166,7 @@ impl OfficialCatalog {
                 continue;
             }
             let mut entry = with_codex_metadata(
-                json!({"id":id,"vendor":"OpenAI","protocols":["openai-responses"],"clients":["codex"],"protocolsDeclared":true}),
+                json!({"id":id,"vendor":catalog::resolve_official_vendor(id, "ChatGPT 官方登录"),"protocols":["openai-responses"],"clients":["codex"],"protocolsDeclared":true}),
                 row,
             );
             if row["display_name"].is_string() {
@@ -232,18 +232,101 @@ pub(super) async fn subscription_catalog(
     provider: &Provider,
 ) -> Result<Value> {
     let body = accounts.catalog(&provider.subscription_account_id).await?;
+    let fallback_vendor = catalog::provider_fallback_vendor(provider);
     if provider.subscription_account_id.starts_with("cursor-") {
         let rows = body["models"]
             .as_array()
             .ok_or("无效 Cursor 订阅模型目录")?;
-        return Ok(json!(rows.iter().filter(|m|m["isHidden"]!=true&&m["isChatOnly"]!=true&&m["onlySupportsCmdK"]!=true&&m["supportsAgent"]!=false).filter_map(|m|m["name"].as_str().map(|id|catalog::with_service_metadata(json!({"id":if id=="default"{"auto"}else{id},"displayName":m["clientDisplayName"].as_str().unwrap_or(id),"vendor":"Cursor","protocols":["chat-completions"],"protocolsDeclared":true,"clients":["codex","claude"]}), m))).collect::<Vec<_>>()));
+        return Ok(json!(rows.iter().filter(|m|m["isHidden"]!=true&&m["isChatOnly"]!=true&&m["onlySupportsCmdK"]!=true&&m["supportsAgent"]!=false).filter_map(|m|m["name"].as_str().map(|id|catalog::with_service_metadata(json!({"id":if id=="default"{"auto"}else{id},"displayName":m["clientDisplayName"].as_str().unwrap_or(id),"vendor":fallback_vendor,"protocols":["chat-completions"],"protocolsDeclared":true,"clients":["codex","claude"]}), m))).collect::<Vec<_>>()));
+    }
+    if provider.subscription_account_id.starts_with("kiro-") {
+        let rows = body["models"].as_array().ok_or("无效 Kiro 订阅模型目录")?;
+        let default_id = body["defaultModel"]["modelId"].as_str().unwrap_or("");
+        let mut entries: Vec<Value> = Vec::new();
+        for m in rows {
+            let Some(id) = m["modelId"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let display = m["modelName"]
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != id)
+                .unwrap_or(if id == "auto" { "Auto" } else { id });
+            let mut raw = m.clone();
+            if let Some(max_in) = m["tokenLimits"]["maxInputTokens"]
+                .as_u64()
+                .filter(|&n| n > 0)
+            {
+                raw["context_length"] = json!(max_in);
+                raw["max_input_tokens"] = json!(max_in);
+            }
+            if let Some(max_out) = m["tokenLimits"]["maxOutputTokens"]
+                .as_u64()
+                .filter(|&n| n > 0)
+            {
+                raw["max_output_tokens"] = json!(max_out);
+            }
+            if let Some(types) = m["supportedInputTypes"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+            {
+                let mut modalities: Vec<Value> = Vec::new();
+                let mut has_image = false;
+                for item in types.iter().filter_map(Value::as_str) {
+                    let lower = item.trim().to_ascii_lowercase();
+                    if lower.is_empty() {
+                        continue;
+                    }
+                    if lower == "image" {
+                        has_image = true;
+                    }
+                    let v = json!(lower);
+                    if !modalities.contains(&v) {
+                        modalities.push(v);
+                    }
+                }
+                if !modalities.is_empty() {
+                    raw["input_modalities"] = json!(modalities);
+                    raw["vision"] = json!(has_image);
+                }
+            }
+            if let Some(native) = kiro_protocol::native_of(&m["additionalModelRequestFieldsSchema"])
+            {
+                raw["reasoning"] = json!(true);
+                if !native.levels.is_empty() {
+                    raw["reasoning_levels"] = json!(native.levels);
+                }
+                if native.adaptive {
+                    raw["adaptive_thinking"] = json!(true);
+                }
+            }
+            let mut entry = catalog::with_service_metadata(
+                json!({
+                    "id": id,
+                    "displayName": display,
+                    "vendor": fallback_vendor,
+                    "protocols": ["anthropic-messages"],
+                    "protocolsDeclared": true,
+                    "clients": ["codex", "claude"]
+                }),
+                &raw,
+            );
+            if let Some(capabilities) = entry.get("providerCapabilities").cloned() {
+                entry["nativeCapabilities"] = capabilities;
+            }
+            if id == default_id {
+                entries.insert(0, entry);
+            } else {
+                entries.push(entry);
+            }
+        }
+        return Ok(json!(entries));
     }
     if provider
         .subscription_account_id
         .starts_with("claude-subscription-")
     {
         let rows = body["data"].as_array().ok_or("无效 Claude 订阅模型目录")?;
-        return Ok(json!(rows.iter().filter_map(|m|m["id"].as_str().map(|id|catalog::with_service_metadata(json!({"id":id,"displayName":m["display_name"].as_str().unwrap_or(id),"vendor":"Anthropic","protocols":["anthropic-messages"],"protocolsDeclared":true,"clients":["codex","claude"]}), m))).collect::<Vec<_>>()));
+        return Ok(json!(rows.iter().filter_map(|m|m["id"].as_str().map(|id|catalog::with_service_metadata(json!({"id":id,"displayName":m["display_name"].as_str().unwrap_or(id),"vendor":fallback_vendor,"protocols":["anthropic-messages"],"protocolsDeclared":true,"clients":["codex","claude"]}), m))).collect::<Vec<_>>()));
     }
     if provider.subscription_account_id.starts_with("copilot-") {
         let rows = body["data"].as_array().ok_or("无效 Copilot 订阅模型目录")?;
@@ -252,7 +335,7 @@ pub(super) async fn subscription_catalog(
                     let mut protocols=vec![];
                     for endpoint in endpoints.into_iter().flatten().filter_map(Value::as_str) {match endpoint {"/responses"|"/v1/responses"=>protocols.push("openai-responses"),"/chat/completions"|"/v1/chat/completions"=>protocols.push("chat-completions"),"/messages"|"/v1/messages"=>protocols.push("anthropic-messages"),_=>{}}}
                     if protocols.is_empty(){protocols.push("chat-completions");}
-                    catalog::with_service_metadata(json!({"id":id,"displayName":m["name"].as_str().unwrap_or(id),"vendor":"GitHub Copilot","protocols":protocols,"protocolsDeclared":true,"clients":["codex","claude"]}), m)
+                    catalog::with_service_metadata(json!({"id":id,"displayName":m["name"].as_str().unwrap_or(id),"vendor":fallback_vendor,"protocols":protocols,"protocolsDeclared":true,"clients":["codex","claude"]}), m)
                 })).collect();
         write(
             &provider_cache(root, provider),
@@ -263,12 +346,122 @@ pub(super) async fn subscription_catalog(
     }
     if provider.subscription_account_id.starts_with("grok-") {
         let rows = body["data"].as_array().ok_or("无效 Grok 订阅模型目录")?;
-        return Ok(json!(rows.iter().filter_map(|m|m["id"].as_str().map(|id|catalog::with_service_metadata(json!({"id":id,"displayName":m["name"].as_str().unwrap_or(id),"vendor":"xai","protocols":["openai-responses"],"protocolsDeclared":true,"clients":["codex","claude"]}), m))).collect::<Vec<_>>()));
+        return Ok(json!(rows.iter().filter_map(|m|m["id"].as_str().map(|id|catalog::with_service_metadata(json!({"id":id,"displayName":m["name"].as_str().unwrap_or(id),"vendor":fallback_vendor,"protocols":["openai-responses"],"protocolsDeclared":true,"clients":["codex","claude"]}), m))).collect::<Vec<_>>()));
     }
     let rows = body["models"].as_array().ok_or("无效订阅模型目录")?;
-    let entries:Vec<_>=rows.iter().filter(|m|m["visibility"]=="list").filter_map(|m|m["slug"].as_str().map(|id|with_codex_metadata(json!({"id":id,"displayName":m["display_name"],"vendor":"openai","protocols":["openai-responses"],"protocolsDeclared":true,"clients":["codex","claude"]}), m))).collect();
+    let entries:Vec<_>=rows.iter().filter(|m|m["visibility"]=="list").filter_map(|m|m["slug"].as_str().map(|id|with_codex_metadata(json!({"id":id,"displayName":m["display_name"],"vendor":fallback_vendor,"protocols":["openai-responses"],"protocolsDeclared":true,"clients":["codex","claude"]}), m))).collect();
     Ok(json!(entries))
 }
+
+/// Matches real Codex CLI/Desktop auth.json precedence:
+/// - `auth_mode == "chatgpt"` with non-empty `tokens.access_token` => `"chatgpt"`
+/// - `auth_mode` absent, `OPENAI_API_KEY` absent/null, non-empty `tokens.access_token` => `"chatgpt"`
+/// - `auth_mode == "apikey"` or absent, with string `OPENAI_API_KEY` (even `""`) => `"api-key"`
+/// - otherwise => `"unknown"`
+pub(super) fn codex_auth_mode(auth: &Value) -> &'static str {
+    let has_oauth = auth["tokens"]["access_token"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty());
+    let has_api_key_field = auth.get("OPENAI_API_KEY").is_some_and(Value::is_string);
+    match auth.get("auth_mode").and_then(Value::as_str) {
+        Some("chatgpt") => {
+            if has_oauth {
+                "chatgpt"
+            } else {
+                "unknown"
+            }
+        }
+        Some("apikey") => {
+            if has_api_key_field {
+                "api-key"
+            } else {
+                "unknown"
+            }
+        }
+        _ => {
+            if has_api_key_field {
+                "api-key"
+            } else if has_oauth {
+                "chatgpt"
+            } else {
+                "unknown"
+            }
+        }
+    }
+}
+
+fn is_official_openai_base(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    matches!(parsed.host_str(), Some("api.openai.com" | "chatgpt.com"))
+}
+
+fn is_official_or_local_codex_host(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str(),
+        Some("api.openai.com" | "chatgpt.com" | "127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
+}
+
+pub(super) fn codex_config_uses_third_party_openai_auth(config: &DocumentMut) -> bool {
+    if config
+        .get("openai_base_url")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|url| !is_official_or_local_codex_host(url))
+    {
+        return true;
+    }
+    let active = config
+        .get("model_provider")
+        .and_then(Item::as_str)
+        .unwrap_or("openai");
+    if active != "openai" && active != "xwx_deck" {
+        if let Some(table) = config
+            .get("model_providers")
+            .and_then(|providers| providers.get(active))
+            .and_then(Item::as_table_like)
+        {
+            let third_party_base = table
+                .get("base_url")
+                .and_then(Item::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|url| !is_official_or_local_codex_host(url));
+            let uses_auth_json = table
+                .get("requires_openai_auth")
+                .and_then(Item::as_bool)
+                .unwrap_or_else(|| {
+                    table
+                        .get("experimental_bearer_token")
+                        .and_then(Item::as_str)
+                        .is_none_or(str::is_empty)
+                        && table
+                            .get("env_key")
+                            .and_then(Item::as_str)
+                            .is_none_or(str::is_empty)
+                        && table.get("auth").is_none()
+                });
+            if third_party_base && uses_auth_json {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const CODEX_AUTH_OWNED_KEYS: &[&str] = &[
+    "auth_mode",
+    "OPENAI_API_KEY",
+    "tokens",
+    "last_refresh",
+    "account_id",
+];
 
 impl Pilot {
     /// A bound import of the client's current login uses the client's native
@@ -282,15 +475,15 @@ impl Pilot {
             .ok()
             .flatten()
             .and_then(|source| serde_json::from_str::<Value>(&source).ok())
-            .filter(|auth| {
-                auth["tokens"]["access_token"]
-                    .as_str()
-                    .is_some_and(|token| !token.is_empty())
-            })
+            .filter(|auth| codex_auth_mode(auth) == "chatgpt")
         else {
             return false;
         };
         if id == "official-chatgpt" {
+            return true;
+        }
+        let key = official_accounts::account_key(&auth);
+        if self.subscriptions.official_matches_synced_local(id, &key) {
             return true;
         }
         self.settings
@@ -302,8 +495,138 @@ impl Pilot {
             .any(|registration| {
                 registration["id"] == id
                     && registration["kind"] == "official"
-                    && registration["identity"] == official_accounts::account_key(&auth)
+                    && registration["identity"] == key
             })
+    }
+
+    fn is_third_party_codex_api_key(
+        &self,
+        api_key: &str,
+        current_config: Option<&DocumentMut>,
+        direct_before: Option<&DocumentMut>,
+    ) -> bool {
+        if api_key.is_empty() {
+            return true;
+        }
+        if self.settings.connections.iter().any(|p| {
+            !p.official
+                && p.subscription_account_id.is_empty()
+                && !is_official_openai_base(&p.base_url)
+                && p.bearer_token == api_key
+        }) {
+            return true;
+        }
+        current_config.is_some_and(codex_config_uses_third_party_openai_auth)
+            || direct_before.is_some_and(codex_config_uses_third_party_openai_auth)
+    }
+
+    fn clear_conflicting_codex_auth_file(&self, force_api_key_cleanup: bool) -> Result<bool> {
+        let path = self.codex_home().join("auth.json");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err("auth.json 不能经过符号链接".into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(err(error)),
+        }
+        let Some(source) = read(&path)? else {
+            return Ok(false);
+        };
+        let Ok(existing) = serde_json::from_str::<Value>(&source) else {
+            return Ok(false);
+        };
+        let Some(object) = existing.as_object() else {
+            return Ok(false);
+        };
+        if codex_auth_mode(&existing) == "chatgpt" {
+            return Ok(false);
+        }
+        let has_oauth = existing["tokens"]["access_token"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty());
+        let api_key = existing.get("OPENAI_API_KEY").and_then(Value::as_str);
+        let current_config = self.config().ok();
+        let direct_before = self
+            .direct_ledger("codex")
+            .ok()
+            .flatten()
+            .and_then(|ledger| doc(text(&ledger, "before")).ok());
+        let conflicting_api_key = api_key.is_some_and(|key| {
+            force_api_key_cleanup
+                || self.is_third_party_codex_api_key(
+                    key,
+                    current_config.as_ref(),
+                    direct_before.as_ref(),
+                )
+        });
+        let broken_empty = !has_oauth
+            && api_key.is_none()
+            && existing.get("auth_mode").and_then(Value::as_str) != Some("apikey");
+        if !conflicting_api_key && !broken_empty {
+            return Ok(false);
+        }
+        self.backup_client_repair("codex-auth", &source)?;
+        if has_oauth {
+            let merged = official_accounts::merge_chatgpt_auth(Some(&existing), &existing);
+            write_checked(&path, &source, &merged.to_string())?;
+            return Ok(true);
+        }
+        let mut cleaned = object.clone();
+        for key in CODEX_AUTH_OWNED_KEYS {
+            cleaned.remove(*key);
+        }
+        if cleaned.is_empty() {
+            fs::remove_file(&path).map_err(err)?;
+        } else {
+            cleaned.insert("auth_mode".into(), json!("apikey"));
+            cleaned.insert("OPENAI_API_KEY".into(), Value::Null);
+            write_checked(&path, &source, &Value::Object(cleaned).to_string())?;
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn sync_official_codex_auth(&self, allow_null_cleanup: bool) -> Result<bool> {
+        if let Some(provider) = self
+            .selected()
+            .filter(|p| official_accounts::is_official(&p.subscription_account_id))
+        {
+            let synced = self
+                .subscriptions
+                .sync_official_to_local(&provider.subscription_account_id, &|raw| {
+                    self.backup_client_repair("codex-auth", raw)
+                })
+                .await?;
+            if synced {
+                return Ok(true);
+            }
+            if imported_subscriptions::is_imported(&provider.subscription_account_id) {
+                return self.clear_conflicting_codex_auth_file(false);
+            }
+            return Ok(false);
+        }
+        if allow_null_cleanup && self.selected().is_none() {
+            return self.clear_conflicting_codex_auth_file(false);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn repair_stale_codex_official_auth(&self) -> Result<()> {
+        let Some(provider) = self
+            .selected()
+            .filter(|p| official_accounts::is_official(&p.subscription_account_id))
+        else {
+            return Ok(());
+        };
+        let synced = self
+            .subscriptions
+            .sync_official_to_local_blocking(&provider.subscription_account_id, &|raw| {
+                self.backup_client_repair("codex-auth", raw)
+            })?;
+        if synced && self.config_path().exists() {
+            self.write_direct(false)?;
+        }
+        Ok(())
     }
 
     /// Separate direct protocol/authentication support from login preservation.
@@ -504,20 +827,7 @@ impl Pilot {
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        if auth.as_ref().is_some_and(|v| {
-            v["tokens"]["access_token"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-        }) {
-            "chatgpt"
-        } else if auth
-            .as_ref()
-            .is_some_and(|v| v["OPENAI_API_KEY"].as_str().is_some_and(|s| !s.is_empty()))
-        {
-            "api-key"
-        } else {
-            "unknown"
-        }
+        auth.as_ref().map(codex_auth_mode).unwrap_or("unknown")
     }
     // Trace can observe an existing client connection without importing it into Deck.
     pub(super) fn client_codex(&self) -> Result<Option<Provider>> {
@@ -619,10 +929,13 @@ impl Pilot {
             })
             .transpose()?
             .unwrap_or(Value::Null);
-        if auth["tokens"]["access_token"]
-            .as_str()
-            .is_none_or(str::is_empty)
-            && auth["OPENAI_API_KEY"].as_str().is_none_or(str::is_empty)
+        let oauth = codex_auth_mode(&auth) == "chatgpt";
+        let has_api_key = !oauth
+            && auth["OPENAI_API_KEY"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty());
+        if !oauth
+            && !has_api_key
             && !["openai_base_url", "chatgpt_base_url"].iter().any(|key| {
                 config
                     .get(key)
@@ -633,9 +946,6 @@ impl Pilot {
         {
             return Ok(None);
         }
-        let oauth = auth["tokens"]["access_token"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty());
         // A saved provider table can outlive the user's selection. Only the
         // active unified-history provider may supply the official model route.
         let provider_base = (active == "xwx_deck")
@@ -661,10 +971,11 @@ impl Pilot {
                 "https://api.openai.com/v1"
             });
         reqwest::Url::parse(base).map_err(err)?;
-        let token = auth["tokens"]["access_token"]
-            .as_str()
-            .or_else(|| auth["OPENAI_API_KEY"].as_str())
-            .unwrap_or("");
+        let token = if oauth {
+            auth["tokens"]["access_token"].as_str().unwrap_or("")
+        } else {
+            auth["OPENAI_API_KEY"].as_str().unwrap_or("")
+        };
         Ok(Some(Provider {
             other: Default::default(),
             id: "openai".into(),
@@ -966,25 +1277,35 @@ impl Pilot {
                 &expected,
                 &serde_json::to_string_pretty(&current).map_err(err)?,
             )?;
-        } else if let Some(ledger) = existing {
-            current = {
-                serde_json::from_str(&client_repair::claude_owned(
+        } else {
+            let preserve_official_before = existing.as_ref().is_some_and(|ledger| {
+                ledger["before"]["env"]["ANTHROPIC_BASE_URL"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|url| {
+                        reqwest::Url::parse(url).is_ok_and(|parsed| {
+                            parsed.scheme() == "https"
+                                && parsed.host_str() == Some("api.anthropic.com")
+                        })
+                    })
+            });
+            if let (true, Some(ledger)) = (preserve_official_before, existing.as_ref()) {
+                current = serde_json::from_str(&client_repair::claude_owned(
                     &expected,
                     &ledger["before"].to_string(),
                 )?)
-                .map_err(err)?
-            };
-            write_checked(
-                path,
-                &expected,
-                &serde_json::to_string_pretty(&current).map_err(err)?,
-            )?;
-            self.backup_client_repair("claude-direct-released", &ledger.to_string())?;
-            fs::remove_file(journal).map_err(err)?;
-        } else {
-            if let Some(env) = current.get_mut("env").and_then(Value::as_object_mut) {
+                .map_err(err)?;
+            } else if let Some(env) = current.get_mut("env").and_then(Value::as_object_mut) {
                 for key in CLAUDE_KEYS {
                     env.remove(*key);
+                }
+                if env.is_empty()
+                    && existing
+                        .as_ref()
+                        .is_some_and(|ledger| ledger["before"].get("env").is_none())
+                {
+                    current.as_object_mut().unwrap().remove("env");
                 }
             }
             write_checked(
@@ -992,6 +1313,10 @@ impl Pilot {
                 &expected,
                 &serde_json::to_string_pretty(&current).map_err(err)?,
             )?;
+            if let Some(ledger) = existing {
+                self.backup_client_repair("claude-direct-released", &ledger.to_string())?;
+                fs::remove_file(journal).map_err(err)?;
+            }
         }
         if subscription {
             // A Gateway-only choice must first release the previous managed
@@ -1586,5 +1911,84 @@ mod first_client_home_tests {
         assert!(initialize_first_client_home(&link.join("codex"), false).is_err());
         assert!(!target.join("codex").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod codex_auth_mode_tests {
+    use super::*;
+
+    #[test]
+    fn codex_auth_mode_matches_real_codex_precedence() {
+        let tokens =
+            json!({"access_token":"tok","refresh_token":"rt","id_token":"id","account_id":"acct"});
+        assert_eq!(codex_auth_mode(&Value::Null), "unknown");
+        assert_eq!(codex_auth_mode(&json!({})), "unknown");
+        assert_eq!(
+            codex_auth_mode(&json!({"OPENAI_API_KEY":"sk-3p"})),
+            "api-key"
+        );
+        assert_eq!(codex_auth_mode(&json!({"OPENAI_API_KEY":""})), "api-key");
+        assert_eq!(
+            codex_auth_mode(
+                &json!({"auth_mode":"apikey","OPENAI_API_KEY":"sk-3p","tokens":tokens})
+            ),
+            "api-key"
+        );
+        assert_eq!(
+            codex_auth_mode(&json!({"OPENAI_API_KEY":"sk-3p","tokens":tokens})),
+            "api-key"
+        );
+        assert_eq!(
+            codex_auth_mode(&json!({"OPENAI_API_KEY":"","tokens":tokens})),
+            "api-key"
+        );
+        assert_eq!(
+            codex_auth_mode(&json!({"auth_mode":"apikey","OPENAI_API_KEY":null,"tokens":null})),
+            "unknown"
+        );
+        assert_eq!(
+            codex_auth_mode(
+                &json!({"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-3p","tokens":tokens})
+            ),
+            "chatgpt"
+        );
+        assert_eq!(
+            codex_auth_mode(&json!({"auth_mode":"chatgpt","tokens":tokens})),
+            "chatgpt"
+        );
+        assert_eq!(
+            codex_auth_mode(&json!({"OPENAI_API_KEY":null,"tokens":tokens})),
+            "chatgpt"
+        );
+        assert_eq!(codex_auth_mode(&json!({"tokens":tokens})), "chatgpt");
+    }
+
+    #[test]
+    fn third_party_openai_auth_config_detection_separates_relays_from_official_and_loopback() {
+        assert!(codex_config_uses_third_party_openai_auth(
+            &doc("model_provider = \"openai\"\nopenai_base_url = \"https://relay.example/v1\"\n")
+                .unwrap()
+        ));
+        assert!(codex_config_uses_third_party_openai_auth(
+            &doc("model_provider = \"relay\"\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\nrequires_openai_auth = true\n").unwrap()
+        ));
+        assert!(codex_config_uses_third_party_openai_auth(
+            &doc("model_provider = \"cc\"\n[model_providers.cc]\nbase_url = \"https://relay.example/v1\"\nwire_api = \"responses\"\n").unwrap()
+        ));
+        assert!(!codex_config_uses_third_party_openai_auth(
+            &doc("model_provider = \"openai\"\n").unwrap()
+        ));
+        assert!(!codex_config_uses_third_party_openai_auth(
+            &doc("model_provider = \"openai\"\nopenai_base_url = \"https://api.openai.com/v1\"\n")
+                .unwrap()
+        ));
+        assert!(!codex_config_uses_third_party_openai_auth(
+            &doc("model_provider = \"openai\"\nopenai_base_url = \"http://127.0.0.1:45233/v1\"\n")
+                .unwrap()
+        ));
+        assert!(!codex_config_uses_third_party_openai_auth(
+            &doc("model_provider = \"relay\"\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\nrequires_openai_auth = false\nexperimental_bearer_token = \"sk-p\"\n").unwrap()
+        ));
     }
 }

@@ -7,8 +7,11 @@ import { setupWebsitesFor, setupWebsiteUrl } from '../../shared/setupWebsites';
 import {
   providerCodexId,
   supportsProviderClient,
+  type ClientRouteRequirement,
+  type ProviderConnection,
   type ProviderSnapshot
 } from '../../shared/providers';
+import { providerRequiresTrace, resolveProviderCodexProtocol } from '../../shared/codex-protocol-policy';
 import type {
   ClientId,
   ClaudeModelSettings,
@@ -39,10 +42,16 @@ function previewCustomBackground(): string {
 
 export function createPreviewApi(): XwXDeckApi {
   const previewQuery = typeof location !== 'undefined' ? new URLSearchParams(location.search) : undefined;
+  // Match the desktop bridge so the preview takes the same Windows or macOS branches; ?platform= overrides it.
+  if (typeof document !== 'undefined' && !document.documentElement.dataset.platform) {
+    document.documentElement.dataset.platform = previewQuery?.get('platform')
+      || (navigator.platform.startsWith('Mac') ? 'darwin' : navigator.platform.startsWith('Win') ? 'win32' : 'linux');
+  }
   const scenario = previewQuery?.get('scenario');
   const missingHistoryProviderPreview = previewQuery?.get('missing-history-provider');
   const hasTraceSkipped = previewQuery?.get('trace-skipped') === '1' || scenario === 'trace-skipped';
   const hasTraceLive = previewQuery?.get('trace-live') === '1' || previewQuery?.get('appearance') === '1' || scenario === 'trace-active';
+  const codexDisabledPreview = previewQuery?.get('codex-disabled') === '1';
   const traceCapacityPreview = scenario === 'trace-capacity-over' ? 'over'
     : scenario === 'trace-capacity-under' ? 'under'
       : null;
@@ -109,7 +118,7 @@ export function createPreviewApi(): XwXDeckApi {
     automaticUpdates: true,
     clients: [
       { id: 'claude-cli', label: 'Claude', enabled: true, status: 'idle', statusText: '待命', detail: '追踪未开启' },
-      { id: 'codex-cli', label: 'ChatGPT', enabled: true, status: 'idle', statusText: '待命', detail: '追踪未开启' }
+      { id: 'codex-cli', label: 'ChatGPT', enabled: !codexDisabledPreview, status: codexDisabledPreview ? 'off' : 'idle', statusText: codexDisabledPreview ? '已暂停' : '待命', detail: '追踪未开启' }
     ]
   };
   if (hasTraceSkipped || hasTraceLive) {
@@ -120,7 +129,11 @@ export function createPreviewApi(): XwXDeckApi {
       claudeClient.statusText = '追踪中';
       claudeClient.detail = 'api.anthropic.com';
     }
-    if (codexClient && hasTraceSkipped) {
+    if (codexClient && !codexClient.enabled) {
+      codexClient.status = 'off';
+      codexClient.statusText = '已暂停';
+      codexClient.detail = '客户端直连';
+    } else if (codexClient && hasTraceSkipped) {
       codexClient.status = 'skipped';
       codexClient.statusText = '未接入';
       codexClient.detail = 'ChatGPT 暂未接入，XwX Deck 当前的连接方式无法与 Trace 同时使用。请先重启 XwX Deck，再重启 Trace 后重试。';
@@ -256,22 +269,162 @@ export function createPreviewApi(): XwXDeckApi {
   let firstTraceStop = true;
   // Explicit browser-only UI fixture; never reads local account credentials.
   const subscriptionState = previewQuery?.get('subscription-state');
-  let subscriptionPreview: SubscriptionAccountsSnapshot = {
-    supported: true, officialLoginInstalled: true,
-    accounts: (['chatgpt', 'cursor', 'claude', 'grok', 'copilot'] as const).flatMap(platform => ['林青', '陈雨'].map((label, index) => ({
+  const officialWindowsMode = previewQuery?.get('official-windows') ?? 'monthly';
+  const previewResetAt = (daysFromNow: number, hour: number, minute = 0): number => {
+    const target = new Date();
+    target.setDate(target.getDate() + daysFromNow);
+    target.setHours(hour, minute, 0, 0);
+    return Math.floor(target.getTime() / 1000);
+  };
+  const previewOffsetSeconds = (minutesFromNow: number): number => Math.floor((Date.now() + minutesFromNow * 60_000) / 1000);
+  const officialPreviewWindows = () => {
+    if (officialWindowsMode === 'dual') {
+      return [
+        { limitId: 'codex', window: 'primary_window', remainingPercent: 82, usedPercent: 18, windowSeconds: 18_000, resetsAt: previewOffsetSeconds(195) },
+        { limitId: 'codex', window: 'secondary_window', remainingPercent: 48, usedPercent: 52, windowSeconds: 604_800, resetsAt: previewResetAt(4, 9, 0) }
+      ];
+    }
+    if (officialWindowsMode === 'soon') {
+      return [
+        { limitId: 'codex', window: 'primary_window', remainingPercent: 18, usedPercent: 82, windowSeconds: 18_000, resetsAt: previewOffsetSeconds(35) },
+        { limitId: 'codex', window: 'secondary_window', remainingPercent: 29, usedPercent: 71, windowSeconds: 2_592_000, resetsAt: previewResetAt(1, 9, 0) }
+      ];
+    }
+    return [
+      { limitId: 'codex', window: 'primary_window', remainingPercent: 72, usedPercent: 28, windowSeconds: 2_592_000, resetsAt: previewResetAt(18, 9, 0) }
+    ];
+  };
+  let officialCodexOverrideSelected = false;
+  let opsChannel: 'stable' | 'canary' = 'stable';
+  const hasLocalOfficialLogin = previewQuery?.get('local-login') !== '0';
+  const reloginPreview = scenario === 'subscription-relogin';
+  let previewFlowTimer: ReturnType<typeof setTimeout> | null = null;
+  let subscriptionPreview: SubscriptionAccountsSnapshot = reloginPreview ? {
+    supported: true,
+    officialLoginInstalled: true,
+    officialLocalLoginAvailable: false,
+    accounts: [
+      {
+        id: 'official-chatgpt',
+        platform: 'chatgpt',
+        authKind: 'official',
+        externalLogin: true,
+        label: '林青',
+        email: 'lin@example.test',
+        status: 'connected',
+        quotaDetails: { source: 'chatgpt-wham', httpStatus: 401, checkedAt: Date.now() / 1000, windows: [] },
+        quotaError: '官方登录暂时未通过验证（HTTP 401），请在 ChatGPT 中确认登录后刷新'
+      },
+      {
+        id: 'official-chatgpt-preview-expired',
+        platform: 'chatgpt',
+        authKind: 'official',
+        label: '陈雨',
+        email: 'chen@example.test',
+        status: 'signed-out'
+      },
+      {
+        id: 'official-chatgpt-preview-active',
+        platform: 'chatgpt',
+        authKind: 'official',
+        label: '周宁',
+        email: 'zhou@example.test',
+        status: 'connected',
+        quota: { remainingPercent: 48, resetsAt: previewResetAt(4, 9, 0), checkedAt: Date.now() / 1000 },
+        quotaDetails: {
+          source: 'chatgpt-wham',
+          httpStatus: 200,
+          checkedAt: Date.now() / 1000,
+          windows: [
+            { limitId: 'codex', window: 'primary_window', remainingPercent: 72, usedPercent: 28, windowSeconds: 18_000, resetsAt: previewOffsetSeconds(195) },
+            { limitId: 'codex', window: 'secondary_window', remainingPercent: 48, usedPercent: 52, windowSeconds: 604_800, resetsAt: previewResetAt(4, 9, 0) }
+          ]
+        }
+      },
+      {
+        id: 'chatgpt-api-preview-expired',
+        platform: 'chatgpt',
+        authKind: 'api',
+        label: 'ChatGPT-1',
+        email: 'api-old@example.test',
+        status: 'signed-out'
+      },
+      {
+        id: 'chatgpt-api-preview-active',
+        platform: 'chatgpt',
+        authKind: 'api',
+        label: 'ChatGPT-2',
+        email: 'api-work@example.test',
+        status: 'connected'
+      },
+      ...(['claude', 'copilot', 'grok', 'cursor', 'kiro'] as const).flatMap(platform => [
+        {
+          id: `${platform}-preview-expired`,
+          platform,
+          label: `${platform[0].toUpperCase()}${platform.slice(1)}-1`,
+          email: `${platform}-expired@example.test`,
+          status: 'signed-out' as const
+        },
+        {
+          id: `${platform}-preview-active`,
+          platform,
+          label: `${platform[0].toUpperCase()}${platform.slice(1)}-2`,
+          email: `${platform}-active@example.test`,
+          status: 'connected' as const,
+          quota: { remainingPercent: 64, resetsAt: previewResetAt(3, 9, 0), checkedAt: Date.now() / 1000 }
+        }
+      ])
+    ],
+    routing: {}
+  } : {
+    supported: true, officialLoginInstalled: true, officialLocalLoginAvailable: hasLocalOfficialLogin,
+    accounts: (['chatgpt', 'cursor', 'kiro', 'claude', 'grok', 'copilot'] as const).flatMap(platform => ['林青', '陈雨'].map((label, index) => ({
       id: `${platform}-preview-${index}`, platform, label, email: `${index ? 'chen' : 'lin'}@example.test`, status: subscriptionState === 'signed-out' ? 'signed-out' as const : 'connected' as const,
       ...(platform === 'chatgpt' ? { authKind: 'official' as const } : {}),
-      ...(subscriptionState === 'missing' || subscriptionState === 'error' ? {} : { quota: { remainingPercent: index ? 42 : 77, resetsAt: 2000000000, checkedAt: Date.now() / 1000 } }),
+      ...(subscriptionState === 'missing' || subscriptionState === 'error' ? {} : {
+        quota: { remainingPercent: index ? 42 : 77, resetsAt: index ? previewResetAt(4, 9, 0) : previewResetAt(18, 9, 0), checkedAt: Date.now() / 1000 },
+        ...(platform === 'chatgpt' ? {
+          quotaDetails: {
+            source: 'chatgpt-wham',
+            httpStatus: 200,
+            checkedAt: Date.now() / 1000,
+            windows: index
+              ? [
+                  { limitId: 'codex', window: 'primary_window', remainingPercent: 24, usedPercent: 76, windowSeconds: 18_000, resetsAt: previewOffsetSeconds(35) },
+                  { limitId: 'codex', window: 'secondary_window', remainingPercent: 48, usedPercent: 52, windowSeconds: 604_800, resetsAt: previewResetAt(4, 9, 0) }
+                ]
+              : [
+                  { limitId: 'codex', window: 'primary_window', remainingPercent: 72, usedPercent: 28, windowSeconds: 2_592_000, resetsAt: previewResetAt(18, 9, 0) }
+                ]
+          }
+        } : {})
+      }),
       ...(subscriptionState === 'error' ? { quotaError: '样例：官方额度暂时无法读取，请重试' } : {})
-    }))), routing: {}
+    }))),
+    routing: {},
+    ...(scenario === 'chatgpt-auth-waiting'
+      ? { flow: { id: 'preview-login', platform: 'chatgpt' as const, authKind: 'official' as const, status: 'waiting' as const, browserOpenFailed: true, canReopenBrowser: true } }
+      : scenario === 'chatgpt-auth-failed'
+        ? { flow: { id: 'evt-preview-msix', platform: 'chatgpt' as const, authKind: 'official' as const, status: 'failed' as const, errorCode: 'msix_permission' as const, eventId: 'evt-preview-msix', error: '微软商店版 ChatGPT 目录受系统权限保护，无法直接调用' } }
+        : scenario === 'chatgpt-auth-invalid-path'
+          ? { flow: { id: 'evt-preview-path', platform: 'chatgpt' as const, authKind: 'official' as const, status: 'failed' as const, errorCode: 'invalid_binary' as const, eventId: 'evt-preview-path', error: '找不到指定的登录组件文件' } }
+          : {})
   };
   if (scenario === 'service-switching') {
+    const baseConnection: Omit<ProviderConnection, 'id' | 'displayName' | 'baseUrl' | 'adapter' | 'codexModel'> = {
+      providerPreset: 'custom',
+      codexProviderId: 'xwx_deck',
+      bearerToken: '',
+      codexApiFormat: 'chat-completions',
+      codexContextWindow: 0,
+      claudeModels: { fable: '', opus: '', sonnet: '', haiku: '' }
+    };
     providers = { ...providers, connections: [...providers.connections,
-      { ...providers.connections[0]!, id: 'fixture-deepseek', displayName: 'DeepSeek', baseUrl: 'https://api.deepseek.com', adapter: 'chat-completions', codexModel: 'deepseek-chat' },
-      { ...providers.connections[0]!, id: 'fixture-ark', displayName: '火山方舟', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', adapter: 'chat-completions', codexModel: '' }
+      { ...baseConnection, id: 'fixture-deepseek', displayName: 'DeepSeek', baseUrl: 'https://api.deepseek.com', adapter: 'chat-completions', codexModel: 'deepseek-chat' },
+      { ...baseConnection, id: 'fixture-ark', displayName: '火山方舟', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', adapter: 'chat-completions', codexModel: '' }
     ] };
   }
-  let serviceSwitching: import('../../shared/serviceSwitching').ServiceSwitchingConfig = scenario === 'service-switching' ? {codex: {enabled:true,providerIds:['initial-provider','fixture-deepseek','fixture-ark']}} : {};
+  let serviceSwitching: import('../../shared/serviceSwitching').ServiceSwitchingConfig = scenario === 'service-switching' ? {codex: {enabled:true,providerIds:['fixture-deepseek','fixture-ark']}} : {};
   let previewModelClients: DownloadClientId[] = scenario === 'empty-models'
     ? []
     : scenario === 'large-lists'
@@ -280,6 +433,42 @@ export function createPreviewApi(): XwXDeckApi {
         ? ['claude']
         : ['codex', 'claude'];
   const previewRoutes = new Map<string, import('./types').GatewayClientRoute>();
+  const previewCodexRoute = (provider: ProviderConnection, model: string): ClientRouteRequirement => {
+    const wire = resolveProviderCodexProtocol(provider, model) ?? 'responses';
+    const nativeOfficial = provider.codexNativeOfficial === true;
+    const directReason = provider.subscriptionAccountId && !nativeOfficial && !provider.codexNativeAuth
+      ? 'subscription-authentication'
+      : nativeOfficial
+        ? 'none'
+        : model && providerRequiresTrace(provider, model)
+          ? 'protocol-conversion'
+          : 'none';
+    const reason = directReason !== 'none'
+      ? directReason
+      : codexEnhancements.preserveOfficialLogin && !nativeOfficial
+        ? 'preserve-official-login'
+        : 'none';
+    return { traceRequired: reason !== 'none', reason, directSupported: directReason === 'none', model, wire };
+  };
+  const previewClaudeRoute = (provider: ProviderConnection): ClientRouteRequirement => {
+    const reason = provider.subscriptionAccountId ? 'subscription-authentication'
+      : provider.adapter === 'chat-completions' || provider.adapter === 'responses' || provider.adapter === 'gemini' ? 'protocol-conversion'
+        : 'none';
+    return { traceRequired: reason !== 'none', reason, directSupported: reason === 'none', model: '', wire: '' };
+  };
+  const buildProvidersSnapshot = (): ProviderSnapshot => {
+    const snap = structuredClone(providers);
+    return {
+      ...snap,
+      connections: snap.connections.map(provider => ({
+        ...provider,
+        clientRoutes: {
+          codex: previewCodexRoute(provider, provider.codexModel || ''),
+          claude: previewClaudeRoute(provider),
+        },
+      })),
+    };
+  };
   const api: XwXDeckApi = {
     ...createEditionPreviewApi(previewQuery,()=>api),
     getModelClients: async (): Promise<DownloadClientId[]> => [...previewModelClients],
@@ -299,7 +488,14 @@ export function createPreviewApi(): XwXDeckApi {
       previewRoutes.set(client, next);
       return structuredClone(next);
     },
-    toggleGatewayClient: async () => emitState(),
+    toggleGatewayClient: async id => {
+      const c = state.clients.find(x => x.id === id);
+      if (c) {
+        c.enabled = !c.enabled;
+        c.status = c.enabled ? state.tracingEnabled ? 'taken' : 'idle' : 'off';
+      }
+      return emitState();
+    },
     detectClientInstallations: async (): Promise<ClientInstallationSnapshot> => {
       if (scenario === 'import-slow') await new Promise(resolve => setTimeout(resolve, 9000));
       if (scenario === 'large-lists') {
@@ -308,7 +504,7 @@ export function createPreviewApi(): XwXDeckApi {
       const installedIds: readonly DownloadClientId[] = ['import-layout', 'import-slow'].includes(scenario ?? '')
         ? ['codex', 'claude', 'vscode', 'copilot-cli']
         : ['codex', 'claude', 'cursor', 'vscode', 'antigravity-cli'];
-      return { available: true, clients: installedIds.map(id => ({ id, installed: true, modelManagement: id !== 'antigravity-cli' && id !== 'cursor' })) };
+      return { available: true, clients: installedIds.map(id => ({ id, installed: true, modelManagement: id !== 'cursor' })) };
     },
     inspectClientInstallation: async ({ location }) => ({ location, installed: true, modelManagement: true }),
     chooseConfigurationImportFile: async () => '/demo/selected.json',
@@ -349,19 +545,147 @@ export function createPreviewApi(): XwXDeckApi {
       subscriptionPreview = { ...subscriptionPreview, accounts: subscriptionPreview.accounts.map(account => account.id === accountId ? { ...account, label } : account) };
       return structuredClone(providers);
     },
-    beginSubscriptionSignIn: async (input: { accountId?: string; platform?: SubscriptionRoutingGroup }) => {
-      subscriptionPreview = { ...subscriptionPreview, flow: { id: 'preview-login', platform: input.platform === 'chatgpt-official' ? 'chatgpt' : input.platform, authKind: input.platform === 'chatgpt-official' ? 'official' : 'api', accountId: input.accountId, status: 'waiting', ...(input.platform === 'copilot' ? { userCode: 'DEMO-CODE' } : {}) } };
+    beginSubscriptionSignIn: async (input: { accountId?: string; platform?: SubscriptionRoutingGroup; loginMethod?: 'enterprise' | 'builderid' | 'portal'; startUrl?: string; region?: string }) => {
+      if (input.platform === 'chatgpt-official' && scenario === 'chatgpt-auth-failed' && !officialCodexOverrideSelected) {
+        const message = '微软商店版 ChatGPT 目录受系统权限保护，无法直接调用';
+        subscriptionPreview = {
+          ...subscriptionPreview,
+          flow: { id: 'evt-preview-msix', platform: 'chatgpt', authKind: 'official', status: 'failed', errorCode: 'msix_permission', eventId: 'evt-preview-msix', error: message }
+        };
+        throw new Error(message);
+      }
+      if (input.platform === 'chatgpt-official' && scenario === 'chatgpt-auth-invalid-path' && !officialCodexOverrideSelected) {
+        const message = '找不到指定的登录组件文件';
+        subscriptionPreview = {
+          ...subscriptionPreview,
+          flow: { id: 'evt-preview-path', platform: 'chatgpt', authKind: 'official', status: 'failed', errorCode: 'invalid_binary', eventId: 'evt-preview-path', error: message }
+        };
+        throw new Error(message);
+      }
+      const isOfficial = input.platform === 'chatgpt-official';
+      const browserFailed = isOfficial && scenario === 'chatgpt-auth-waiting';
+      const flowId = `preview-login-${Date.now()}`;
+      if (previewFlowTimer) { clearTimeout(previewFlowTimer); previewFlowTimer = null; }
+      subscriptionPreview = {
+        ...subscriptionPreview,
+        flow: {
+          id: flowId,
+          platform: input.platform === 'chatgpt-official' ? 'chatgpt' : input.platform,
+          authKind: isOfficial ? 'official' : 'api',
+          accountId: input.accountId,
+          status: 'waiting',
+          ...(isOfficial ? { canReopenBrowser: true, browserOpenFailed: browserFailed } : {}),
+          ...(input.platform === 'copilot' ? { userCode: 'DEMO-CODE' } : {})
+        }
+      };
+      if (reloginPreview && input.accountId) {
+        const targetId = input.accountId;
+        previewFlowTimer = setTimeout(() => {
+          previewFlowTimer = null;
+          if (subscriptionPreview.flow?.id !== flowId || subscriptionPreview.flow?.status !== 'waiting') return;
+          subscriptionPreview = {
+            ...subscriptionPreview,
+            accounts: subscriptionPreview.accounts.map(account => account.id === targetId ? {
+              ...account,
+              status: 'connected' as const,
+              routingStatus: undefined,
+              quotaError: undefined,
+              ...(account.authKind === 'api' ? {} : {
+                quota: { remainingPercent: 86, resetsAt: previewResetAt(5, 9, 0), checkedAt: Date.now() / 1000 },
+                ...(account.authKind === 'official' ? {
+                  quotaDetails: {
+                    source: 'chatgpt-wham',
+                    httpStatus: 200,
+                    checkedAt: Date.now() / 1000,
+                    windows: [
+                      { limitId: 'codex', window: 'primary_window', remainingPercent: 86, usedPercent: 14, windowSeconds: 18_000, resetsAt: previewOffsetSeconds(240) },
+                      { limitId: 'codex', window: 'secondary_window', remainingPercent: 74, usedPercent: 26, windowSeconds: 604_800, resetsAt: previewResetAt(5, 9, 0) }
+                    ]
+                  }
+                } : {})
+              })
+            } : account),
+            flow: { ...subscriptionPreview.flow, status: 'complete', accountId: targetId }
+          };
+        }, 1600);
+      }
       return structuredClone(subscriptionPreview);
     },
+    reopenSubscriptionSignInBrowser: async () => {
+      if (subscriptionPreview.flow) {
+        subscriptionPreview = { ...subscriptionPreview, flow: { ...subscriptionPreview.flow, browserOpenFailed: false } };
+      }
+      return structuredClone(subscriptionPreview);
+    },
+    copySubscriptionSignInUrl: async () => {
+      const sampleUrl = 'https://auth.openai.com/oauth/authorize?client_id=preview-demo';
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(sampleUrl).catch(() => undefined);
+      return { copied: true };
+    },
+    chooseOfficialCodexLocation: async () => {
+      officialCodexOverrideSelected = true;
+      subscriptionPreview = { ...subscriptionPreview, officialLoginInstalled: true, flow: null };
+      return { location: 'C:\\Users\\Preview\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex-win32-x64\\vendor\\codex.exe', snapshot: structuredClone(subscriptionPreview) };
+    },
+    setOfficialCodexLocation: async ({ location }) => {
+      const trimmed = (location ?? '').trim();
+      officialCodexOverrideSelected = Boolean(trimmed);
+      return { location: trimmed || null, snapshot: structuredClone(subscriptionPreview) };
+    },
     cancelSubscriptionSignIn: async () => {
+      if (previewFlowTimer) { clearTimeout(previewFlowTimer); previewFlowTimer = null; }
       subscriptionPreview = { ...subscriptionPreview, flow: null }; return structuredClone(subscriptionPreview);
+    },
+    getOfficialChatgptAccount: async () => {
+      if (reloginPreview) {
+        const officialExpiredMode = previewQuery?.get('official-expired');
+        if (officialExpiredMode === '401') {
+          return {
+            id: 'official-chatgpt',
+            platform: 'chatgpt',
+            authKind: 'official',
+            externalLogin: true,
+            label: '林青',
+            email: 'lin@example.test',
+            status: 'connected',
+            quotaDetails: { source: 'chatgpt-wham', httpStatus: 401, checkedAt: Date.now() / 1000, windows: [] },
+            quotaError: '官方登录暂时未通过验证（HTTP 401），请在 ChatGPT 中确认登录后刷新'
+          };
+        }
+        return {
+          id: 'official-chatgpt',
+          platform: 'chatgpt',
+          authKind: 'official',
+          label: '陈雨',
+          email: 'chen@example.test',
+          status: 'signed-out'
+        };
+      }
+      const windows = officialPreviewWindows();
+      return {
+        id: 'official-chatgpt',
+        platform: 'chatgpt',
+        authKind: 'official',
+        externalLogin: true,
+        label: '林青',
+        email: 'lin@example.test',
+        status: subscriptionState === 'signed-out' ? 'signed-out' : 'connected',
+        ...(subscriptionState === 'missing' || subscriptionState === 'error' ? {} : {
+          quota: { remainingPercent: windows[0].remainingPercent, resetsAt: windows[0].resetsAt, checkedAt: Date.now() / 1000 },
+          quotaDetails: { source: 'chatgpt-wham', httpStatus: 200, checkedAt: Date.now() / 1000, windows }
+        }),
+        ...(subscriptionState === 'error' ? { quotaError: '样例：官方额度暂时无法读取，请重试' } : {})
+      };
     },
     refreshSubscriptionUsage: async () => structuredClone(subscriptionPreview),
     setSubscriptionRouting: async ({ platform, policy }: { platform: SubscriptionRoutingGroup; policy: SubscriptionRoutingPolicy }) => {
       subscriptionPreview = { ...subscriptionPreview, routing: { ...subscriptionPreview.routing, [platform]: structuredClone(policy) } };
       return structuredClone(subscriptionPreview);
     },
-    connectSubscriptionAccount: async () => structuredClone(providers),
+    connectSubscriptionAccount: async () => {
+      subscriptionPreview = { ...subscriptionPreview, officialLocalLoginAvailable: false, flow: null };
+      return structuredClone(providers);
+    },
     signOutSubscriptionAccount: async () => ({ revoked: true, localCredentialsCleared: true }),
     openSubscriptionUsage: async () => undefined,
     setupWebsites: setupWebsitesFor(navigator.platform.startsWith('Mac') ? 'darwin' : 'win32', 'arm64'),
@@ -371,7 +695,7 @@ export function createPreviewApi(): XwXDeckApi {
     updateCompatibleServiceConfig: async input => {compatible={...compatible,...input};return compatible;},
     inspectTraceIndexRepair: async () => { throw Error('请在桌面应用中检查索引'); },
     applyTraceIndexRepair: async () => { throw Error('请在桌面应用中修复索引'); },
-    getProviders: async () => structuredClone(providers),
+    getProviders: async () => buildProvidersSnapshot(),
     saveProvider: async input => {
       const existing = providers.connections.find(p => p.id === input.id);
       const p = { ...existing, ...input, providerPreset: input.providerPreset ?? existing?.providerPreset ?? "custom" as const, id: existing?.id ?? crypto.randomUUID(), codexProviderId: existing?.displayName === input.displayName ? existing.codexProviderId : input.displayName, codexApiFormat: automaticAdapters.includes(input.adapter) ? 'responses' as const : input.adapter as import("./types").CompatibleServiceConfigSnapshot["codexApiFormat"],
@@ -413,21 +737,41 @@ export function createPreviewApi(): XwXDeckApi {
           throw new Error('EPERM: ChatGPT config.toml 只读，无法写入。');
         }
       }
-      providers = { ...providers, selected: providerId || !(client === 'codex' || client === 'claude') ? { ...providers.selected, [client]: providerId } : providers.selected, active: { ...providers.active, [client]: providerId } };
+      providers = { ...providers, selected: { ...providers.selected, [client]: providerId }, active: { ...providers.active, [client]: providerId } };
       if ((client === 'codex' || client === 'claude')) services = { ...services, [client]: !!p };
       if (client === 'claude' && p) claude = { ...p.claudeModels };
       if (client === 'codex') {
         if (p) compatible = { ...p };
+        const route = p ? previewCodexRoute(p, p.codexModel || '') : undefined;
         codex = {
           ...codex,
           mode: p ? 'compatible' : 'official',
           activeProvider: p ? providerCodexId(p, codexEnhancements.unifySessionHistory) : codexEnhancements.unifySessionHistory ? 'xwx_deck' : 'openai',
           modelCatalogSource: takeOverExternalConfig ? 'none' : codex.modelCatalogSource,
           configOwnership: takeOverExternalConfig ? 'deck' : codex.configOwnership,
-          compatible: p ? { ...codex.compatible, provider: providerCodexId(p, codexEnhancements.unifySessionHistory), baseUrl: p.baseUrl, bearerToken: p.bearerToken, model: p.codexModel || 'gpt-5.6-sol' } : codex.compatible
+          compatible: p ? { ...codex.compatible, provider: providerCodexId(p, codexEnhancements.unifySessionHistory), baseUrl: p.baseUrl, bearerToken: p.bearerToken, model: p.codexModel || 'gpt-5.6-sol' } : codex.compatible,
+          traceRequired: route?.traceRequired ?? false,
+          traceRequirementReason: route?.reason ?? 'none',
+          directSupported: route?.directSupported ?? true,
+          model: route?.model ?? '',
+          wire: route?.wire ?? 'responses'
         };
       }
-      return structuredClone(providers);
+      const snap = buildProvidersSnapshot();
+      const activeProvider = snap.connections.find(item => item.id === providerId);
+      const clientRoute = activeProvider?.clientRoutes?.[client === 'claude' ? 'claude' : 'codex'];
+      if (clientRoute) {
+        return {
+          ...snap,
+          traceRequired: clientRoute.traceRequired,
+          traceRequirementReason: clientRoute.reason,
+          directSupported: clientRoute.directSupported,
+          model: clientRoute.model,
+          wire: clientRoute.wire,
+          tracePrerequisiteWarning: clientRoute.traceRequired && !state.tracingEnabled,
+        };
+      }
+      return snap;
     },
     getClaudeEnvironmentOverrides: async () => ({
       platform: 'windows',
@@ -543,8 +887,58 @@ export function createPreviewApi(): XwXDeckApi {
       }
     }),
     getBackupHistory: async () => [
-      { id: 'preview-settings', title: '应用设置', path: 'preview-settings-backup.bak', createdAt: Date.now() - 3600000, canRestore: !state.tracingEnabled, restoreState: state.tracingEnabled ? 'trace-active' : 'ready', sourceDigest: 'preview', targetDigest: 'preview' },
-      { id: 'preview-codex', title: 'ChatGPT 配置', path: 'preview-codex-backup.toml', createdAt: Date.now() - 86400000, canRestore: !state.tracingEnabled, restoreState: state.tracingEnabled ? 'trace-active' : 'ready', sourceDigest: 'preview', targetDigest: 'preview' },
+      {
+        id: 'preview-settings',
+        title: '应用设置',
+        reason: '导入配置前自动备份',
+        summary: '含 3 个服务（中转服务、DeepSeek、火山方舟）',
+        details: [
+          '模型服务：中转服务、DeepSeek、火山方舟',
+          'Claude 当前使用：中转服务',
+          'ChatGPT 当前使用：DeepSeek'
+        ],
+        isCurrent: false,
+        path: 'C:\\Users\\Preview\\AppData\\Local\\XwX Deck\\backups\\settings-import-preview.json',
+        createdAt: Date.now() - 3600000,
+        canRestore: true,
+        restoreState: 'ready',
+        sourceDigest: 'preview-1',
+        targetDigest: 'preview-live'
+      },
+      {
+        id: 'preview-codex',
+        title: 'ChatGPT 配置',
+        reason: '修改 ChatGPT 配置前自动备份',
+        summary: '官方登录，模型 gpt-5.4',
+        details: [
+          '连接方式：ChatGPT 官方登录',
+          '默认模型：gpt-5.4'
+        ],
+        isCurrent: true,
+        path: 'C:\\Users\\Preview\\AppData\\Local\\XwX Deck\\backups\\config-backup-preview.toml',
+        createdAt: Date.now() - 7200000,
+        canRestore: true,
+        restoreState: 'ready',
+        sourceDigest: 'preview-codex',
+        targetDigest: 'preview-codex'
+      },
+      {
+        id: 'preview-claude-env',
+        title: 'Claude 配置',
+        reason: '清理环境变量前备份',
+        summary: '含 2 项原环境变量记录',
+        details: [
+          '记录变量名：ANTHROPIC_BASE_URL、ANTHROPIC_AUTH_TOKEN',
+          '仅作留底参考，不支持一键恢复'
+        ],
+        isCurrent: false,
+        path: 'C:\\Users\\Preview\\AppData\\Local\\XwX Deck\\backups\\claude-environment-before-preview.json',
+        createdAt: Date.now() - 86400000,
+        canRestore: false,
+        restoreState: 'unsupported',
+        sourceDigest: 'preview-env',
+        targetDigest: null
+      }
     ],
     openBackupFolder: async () => undefined,
     restoreBackup: async () => ({ restored: true, backupPath: 'preview-settings-backup.bak' }),
@@ -629,6 +1023,15 @@ export function createPreviewApi(): XwXDeckApi {
       if (mode === 'compatible' && (!(value.compatibleBaseUrl as string)?.trim() || !(value.compatibleBearerToken as string)?.trim())) {
         throw new Error(`先在设置中填写 ${compatible.displayName} 地址和密钥。`);
       }
+      const activeProvider = providers.connections.find(item => item.id === providers.active.codex);
+      const savedModel = mode === 'compatible' ? ((value.compatibleModel as string) || codex.compatible.model) : ((value.officialModel as string) || codex.officialModel);
+      if (activeProvider && mode === 'compatible') {
+        providers = {
+          ...providers,
+          connections: providers.connections.map(item => item.id === activeProvider.id ? { ...item, codexModel: savedModel } : item),
+        };
+      }
+      const route = activeProvider && mode === 'compatible' ? previewCodexRoute({ ...activeProvider, codexModel: savedModel }, savedModel) : undefined;
       codex = {
         ...codex, mode,
         officialModel: (value.officialModel as string) || codex.officialModel,
@@ -641,7 +1044,13 @@ export function createPreviewApi(): XwXDeckApi {
           model: (value.compatibleModel as string) || codex.compatible.model,
           baseUrl: (value.compatibleBaseUrl as string) ?? codex.compatible.baseUrl,
           bearerToken: (value.compatibleBearerToken as string) ?? codex.compatible.bearerToken
-        }
+        },
+        traceRequired: route?.traceRequired ?? false,
+        traceRequirementReason: route?.reason ?? 'none',
+        directSupported: route?.directSupported ?? true,
+        model: route?.model ?? savedModel,
+        wire: route?.wire ?? 'responses',
+        tracePrerequisiteWarning: Boolean(route?.traceRequired && !state.tracingEnabled),
       };
       return structuredClone(codex);
     },
@@ -770,6 +1179,71 @@ export function createPreviewApi(): XwXDeckApi {
     onUpdateState: (_listener: (state: XwXDeckUpdateState) => void) => () => undefined,
     onShowUpdateDetails: (_listener: () => void) => () => undefined,
     onNotice: (_listener) => () => undefined,
+    onOfficialQuotaReminder: (_listener) => () => undefined,
+    onOfficialQuotaReminderClear: (_listener) => () => undefined,
+    onOfficialQuotaReminderResolved: (_listener) => () => undefined,
+    checkOfficialQuotaReminder: async () => ({
+      eligible: false,
+      exhausted: false,
+      shouldRemind: false,
+      alreadyReminded: false,
+      reminder: null,
+    }),
+    dismissOfficialQuotaReminder: async () => ({ ok: true }),
+    getDiagnosticPreview: async (context) => ({
+      schemaVersion: 1,
+      deviceId: 'd_preview00000001',
+      appVersion: '1.3.7',
+      platform: 'windows',
+      arch: 'x64',
+      portable: true,
+      osVersion: 'Windows 11 24H2 (26100)',
+      updateChannel: opsChannel,
+      opsConfigured: true,
+      context: context ?? {},
+      recentEvents: [
+        {
+          id: 'ev_preview_001',
+          at: new Date(Date.now() - 18_000).toISOString(),
+          category: 'official_account',
+          code: 'official.spawn_failed',
+          level: 'error',
+          message: '微软商店版 ChatGPT 目录受系统权限保护，无法直接调用',
+          details: {
+            errorCode: 'msix_permission',
+            source: 'windowsapps-msix',
+            path: '<PROGRAMFILES>\\WindowsApps\\OpenAI.ChatGPT-Desktop_1.2026\\app\\resources\\codex.exe',
+            osCode: 5,
+            ioKind: 'PermissionDenied'
+          }
+        },
+        {
+          id: 'ev_preview_002',
+          at: new Date(Date.now() - 15_000).toISOString(),
+          category: 'official_account',
+          code: 'official.candidates_exhausted',
+          level: 'warn',
+          message: '所有候选 Codex 启动项均未成功启动，等待用户选择替代路径或关联本地登录',
+          details: { candidateCount: 1, localLoginAvailable: true }
+        }
+      ],
+    }),
+    saveDiagnosticBundle: async () => ({ saved: true, path: 'C:\\Users\\Preview\\Desktop\\xwx-deck-diagnostics-preview.json' }),
+    submitDiagnosticReport: async () => ({ reportId: 'RPT-PREVIEW-0001', status: 'open', feishuNotified: false }),
+    getOpsStatus: async () => ({ deviceId: 'd_preview00000001', channel: opsChannel, opsUrl: null, reachable: false }),
+    setUpdateChannel: async (channel) => {
+      opsChannel = channel === 'canary' ? 'canary' : 'stable';
+      return { channel: opsChannel };
+    },
+    runDoctorCheck: async () => ({
+      checkedAt: new Date().toISOString(),
+      overall: 'ok',
+      checks: [
+        { id: 'data-dir', label: '本地数据目录权限', status: 'ok', detail: '可正常读写' },
+        { id: 'gateway-port', label: '本地 Gateway 端口', status: 'ok', detail: '端口可用' },
+        { id: 'proxy-env', label: '系统代理环境变量', status: 'ok', detail: '未检测到异常代理配置' },
+      ],
+    }),
   };
   return api;
 }

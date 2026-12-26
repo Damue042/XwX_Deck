@@ -70,16 +70,14 @@ async function settle(method, index, result) {
 render(); render();
 const current = { tracingEnabled: false, revision: 3 };
 value.patch({ runtime: current, providers: { active: { codex: 'latest' } },
-  codexConfig: { model: 'latest-model' }, modelServices: { codex: true } });
+  codexConfig: { model: 'latest-model' } });
 render();
 await settle('getState', 0, { tracingEnabled: true, revision: 1 });
 assert.equal(value.runtime, current, 'late boot read must not turn Trace back on');
 await settle('getProviders', 0, { active: { codex: 'old' } });
 await settle('getCodexConfig', 0, { model: 'old-model' });
-await settle('getModelServices', 0, { codex: false });
 assert.equal(value.providers.active.codex, 'latest');
 assert.equal(value.codexConfig.model, 'latest-model');
-assert.equal(value.modelServices.codex, true);
 console.log('PASS delayed initial reads preserve Trace and latest service/model');
 
 value.patch({ providers: { active: { codex: 'newest' } }, codexConfig: { model: 'newest-model' } });

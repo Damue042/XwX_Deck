@@ -380,8 +380,8 @@ pub(super) fn responses(
             }
         }
         let parsed=if sse && wire=="gemini"{finish_gemini_stream(&gemini,&pending)}else if sse{std::str::from_utf8(&raw).map_err(err).and_then(|s|protocol::collapse_sse(s,&wire,text(&body,"model")))}else{serde_json::from_slice::<Value>(&raw).map_err(err)};
-        let upstream=match parsed{Ok(v)=>v,Err(e)=>{capture.record["error"]=json!(e);yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"incomplete_stream","message":e}}}),&mut client_raw));return;}};
-        if let Err(e)=protocol::validate_response(&upstream,&wire){capture.record["error"]=json!(e);yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"invalid_response","message":e}}}),&mut client_raw));return;}
+        let upstream=match parsed{Ok(v)=>v,Err(e)=>{let failed=json!({"id":events.id,"status":"failed","error":{"type":"incomplete_stream","message":e}});capture.record["error"]=json!(e);capture.record["response"]["body"]=failed.clone();yield Ok(events.emit("response.failed",json!({"response":failed}),&mut client_raw));capture.record["clientRawBody"]=json!(String::from_utf8_lossy(&client_raw));capture.finish(None);return;}};
+        if let Err(e)=protocol::validate_response(&upstream,&wire){let error_type=if protocol::refusal_trace_error(&upstream,&wire).is_some(){"upstream_refusal"}else{"invalid_response"};let failed=json!({"id":events.id,"status":"failed","error":{"type":error_type,"message":e}});capture.record["error"]=json!(e);capture.record["response"]["body"]=failed.clone();yield Ok(events.emit("response.failed",json!({"response":failed}),&mut client_raw));capture.record["clientRawBody"]=json!(String::from_utf8_lossy(&client_raw));capture.finish(Some(if wire=="gemini"{gemini_outbound::sanitize(&upstream)}else{upstream}));return;}
         let mut value=if wire=="gemini"{match gemini_outbound::response(&upstream,&context){Ok(value)=>value,Err(error)=>{yield Ok(events.emit("response.failed",json!({"response":{"id":events.id,"status":"failed","error":{"type":"invalid_gemini_response","message":error}}}),&mut client_raw));return;}}}else if wire=="chat-completions"{protocol::chat_response(&upstream,&context)}else{protocol::messages_response(&upstream,&context)};value["id"]=json!(events.id);
         let mut ordered=vec![];let mut final_items=value["output"].as_array().cloned().unwrap_or_default();
         for (key,start,sent) in events.slots.clone() {
@@ -534,5 +534,133 @@ mod argument_tests {
         let mut changed = json!({"type":"function_call","arguments":"{\"a\":\"changed\",\"z\":1}"});
         assert!(reconcile_tool_arguments(&mut changed, raw).is_err());
         assert!(reconcile_tool_arguments(&mut changed, "invalid json").is_err());
+    }
+
+    #[tokio::test]
+    async fn anthropic_refusal_stream_emits_response_failed_and_preserves_trace_stop_details() {
+        use axum::routing::get;
+
+        let sse_body = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_refusal_demo\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"stop_details\":null,\"usage\":{\"input_tokens\":100,\"output_tokens\":0}}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_sequence\":null,\"stop_details\":{\"type\":\"refusal\",\"category\":\"reasoning_extraction\",\"explanation\":\"This request was blocked as it seems to violate Anthropic's Terms of Service restrictions.\"}},\"usage\":{\"output_tokens\":0}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let app = axum::Router::new().route(
+            "/anthropic/v1/messages",
+            get(move || async move {
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(sse_body))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "xwx-refusal-live-test-{}-{}",
+            std::process::id(),
+            millis()
+        ));
+        let trace_dir = temp_root.join("traces");
+        fs::create_dir_all(&trace_dir).unwrap();
+        let store =
+            storage::TraceStore::open(trace_dir.clone(), 10 * 1024 * 1024, false, &temp_root)
+                .unwrap();
+        let capture = storage::Capture {
+            _detail_lease: None,
+            store: store.clone(),
+            record: json!({
+                "id": "trace-refusal-live-1",
+                "startedAtMs": millis() as u64,
+                "source": "codex",
+                "session": "sess-refusal-1",
+                "provider": {"id": "relay"},
+                "request": {"method": "POST", "model": "claude-opus-5-5", "clientModel": "claude-opus-5-5"},
+                "upstream": {"statusCode": 200},
+                "response": {"statusCode": 200},
+                "contextChanges": {},
+                "error": null
+            }),
+            wire: "anthropic-messages".into(),
+            key: "codex::sess-refusal-1".into(),
+            raw: vec![],
+            chunk_receipts: vec![],
+            overflow: false,
+            done: false,
+            client_evidence: None,
+        };
+        let upstream_resp = reqwest::Client::new()
+            .get(format!("http://{addr}/anthropic/v1/messages"))
+            .send()
+            .await
+            .unwrap();
+        let (_tx, cancel) = tokio::sync::watch::channel(false);
+        let out = responses(
+            upstream_resp,
+            capture,
+            ResponseContext {
+                tools: protocol::ToolContext::default(),
+                provider: Provider::default(),
+                root: temp_root.clone(),
+                session: "sess-refusal-1".into(),
+            },
+            json!({"model": "claude-opus-5-5"}),
+            cancel,
+        );
+        let collected = axum::body::to_bytes(out.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let client_sse = String::from_utf8(collected.to_vec()).unwrap();
+        server.abort();
+
+        assert!(
+            client_sse.contains("event: response.failed"),
+            "expected response.failed, got: {client_sse}"
+        );
+        assert!(
+            !client_sse.contains("event: response.completed"),
+            "must not emit response.completed on refusal: {client_sse}"
+        );
+        assert!(client_sse.contains("upstream_refusal"), "sse={client_sse}");
+        assert!(
+            client_sse.contains("reasoning_extraction"),
+            "sse={client_sse}"
+        );
+        assert!(client_sse.contains("Terms of Service"), "sse={client_sse}");
+
+        // Verify Trace persisted both error and full upstream.body.stop_details.
+        let mut trace_files = vec![];
+        for entry in fs::read_dir(&trace_dir).unwrap().flatten() {
+            if entry.path().extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                trace_files.push(entry.path());
+            }
+        }
+        assert_eq!(trace_files.len(), 1, "expected one session jsonl");
+        let line = fs::read_to_string(&trace_files[0]).unwrap();
+        let saved: Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        assert!(
+            text(&saved, "error").contains("reasoning_extraction"),
+            "saved error={}",
+            saved["error"]
+        );
+        assert_eq!(
+            saved["upstream"]["body"]["stop_details"]["category"],
+            "reasoning_extraction"
+        );
+        assert!(
+            text(&saved["upstream"]["body"]["stop_details"], "explanation")
+                .contains("Terms of Service")
+        );
+        assert_eq!(saved["response"]["body"]["status"], "failed");
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

@@ -35,6 +35,18 @@ fn positive(primary: Option<u64>, mirror: Option<u64>) -> Option<u64> {
         mirror.or(primary)
     }
 }
+fn kiro_context_total(u: &Value) -> Option<u64> {
+    let pct = u["context_usage_percentage"]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n > 0.0)?;
+    let window = first(&[&u["context_window"]]).filter(|&n| n > 0)?;
+    let raw = (window as f64) * pct / 100.0;
+    if !raw.is_finite() || raw <= 0.0 || raw > 9_007_199_254_740_991.0 {
+        return None;
+    }
+    let total = raw.round() as u64;
+    (total > 0 && total <= 9_007_199_254_740_991).then_some(total)
+}
 pub(super) fn normalize(value: &Value, wire: &str) -> Value {
     normalize_for_request(value, wire, &Value::Null)
 }
@@ -290,6 +302,21 @@ pub(super) fn normalize_for_request(value: &Value, wire: &str, request: &Value) 
         positive(detail_write, top_write)
     };
     let supplied = |values: &[&Value]| values.iter().any(|v| !v.is_null());
+    let usage_unreported = u["usage_unreported"] == true
+        || u["cache_unknown"] == true
+        || (["messages", "anthropic-messages"].contains(&wire)
+            && u["credit"].is_number()
+            && read.is_none()
+            && write.is_none());
+    if usage_unreported {
+        if let Some(total) = kiro_context_total(u) {
+            return json!({
+                "totalTokens": total,
+                "incompleteFields": ["input", "cacheRead", "cacheWrite", "output"]
+            });
+        }
+        return json!({"incompleteFields":["input","cacheRead","cacheWrite","output","total"]});
+    }
     let optional = [
         "chat-completions",
         "openai-chat-completions",
@@ -633,6 +660,61 @@ mod tests {
             for (key, expected) in case["expected"].as_object().unwrap() {
                 assert_eq!(&got[key], expected, "{} / {}", case["name"], key);
             }
+        }
+    }
+    #[test]
+    fn unreported_kiro_usage_stays_unknown_without_estimates() {
+        for raw in [
+            json!({"input_tokens":0,"output_tokens":0,"credit":0.29,"usage_unreported":true}),
+            json!({"input_tokens":12975,"output_tokens":33,"credit":0.29}),
+        ] {
+            let got = normalize(&json!({"usage":raw}), "anthropic-messages");
+            assert!(got["inputTotalTokens"].is_null());
+            assert!(got["outputTokens"].is_null());
+            assert!(got["totalTokens"].is_null());
+            assert!(got["cacheReadTokens"].is_null());
+            assert!(got["cacheCreationTokens"].is_null());
+            assert_eq!(
+                got["incompleteFields"],
+                json!(["input", "cacheRead", "cacheWrite", "output", "total"])
+            );
+        }
+        let reported = normalize(
+            &json!({"usage":{"input_tokens":200,"output_tokens":33,"cache_read_input_tokens":12775,"cache_creation_input_tokens":0,"credit":0.14}}),
+            "anthropic-messages",
+        );
+        assert_eq!(reported["cacheReadTokens"], 12775);
+        assert_eq!(reported["inputTotalTokens"], 12975);
+        assert_eq!(reported["incompleteFields"], json!([]));
+    }
+    #[test]
+    fn unreported_kiro_usage_derives_only_total_tokens_from_context_window() {
+        let got = normalize(
+            &json!({"usage":{"input_tokens":0,"output_tokens":0,"credit":0.306,"usage_unreported":true,"context_usage_percentage":2.2463,"context_window":1000000}}),
+            "anthropic-messages",
+        );
+        assert_eq!(got["totalTokens"], 22463);
+        assert!(got["inputTotalTokens"].is_null());
+        assert!(got["inputUncachedTokens"].is_null());
+        assert!(got["outputTokens"].is_null());
+        assert!(got["cacheReadTokens"].is_null());
+        assert!(got["cacheCreationTokens"].is_null());
+        assert_eq!(
+            got["incompleteFields"],
+            json!(["input", "cacheRead", "cacheWrite", "output"])
+        );
+        for missing in [
+            json!({"input_tokens":0,"output_tokens":0,"credit":0.29,"usage_unreported":true,"context_usage_percentage":2.2463}),
+            json!({"input_tokens":0,"output_tokens":0,"credit":0.29,"usage_unreported":true,"context_usage_percentage":0.0,"context_window":1000000}),
+            json!({"input_tokens":0,"output_tokens":0,"credit":0.29,"usage_unreported":true,"context_usage_percentage":-1.0,"context_window":1000000}),
+            json!({"input_tokens":0,"output_tokens":0,"credit":0.29,"usage_unreported":true,"context_usage_percentage":2.2463,"context_window":0}),
+        ] {
+            let empty = normalize(&json!({"usage":missing}), "anthropic-messages");
+            assert!(empty["totalTokens"].is_null());
+            assert_eq!(
+                empty["incompleteFields"],
+                json!(["input", "cacheRead", "cacheWrite", "output", "total"])
+            );
         }
     }
 }

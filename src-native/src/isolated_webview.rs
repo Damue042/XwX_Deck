@@ -192,7 +192,7 @@ pub(crate) fn cleanup_reset(root: &Path, persistent_main: bool) -> Result<(), St
 fn remove_stores(ids: Vec<[u8; 16]>) -> Result<(), String> {
     let result = std::sync::Arc::new(std::sync::Mutex::new(None));
     let shared = result.clone();
-    let mut context = tauri::generate_context!();
+    let mut context = crate::app_context();
     let window = &mut context.config_mut().app.windows[0];
     window.visible = false;
     window.incognito = true;

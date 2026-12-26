@@ -36,7 +36,10 @@ export function ReadoutDigits({ text, mode }: Props): React.ReactElement {
         {chars.map((char, index) => {
           const place = chars.length - index;
           const digit = DIGITS.indexOf(char);
-          if (digit < 0) return <span key={`c${place}-${char}`} className="digit-char">{char}</span>;
+          if (digit < 0) {
+            const extra = char === '$' ? ' digit-currency' : (char === ',' || char === '.') ? ' digit-punct' : '';
+            return <span key={`c${place}-${char}`} className={`digit-char${extra}`}>{char}</span>;
+          }
           return (
             <span key={`d${place}`} className="digit-char digit-col">
               <span className="digit-strip" style={{ transform: `translateY(${-digit * 10}%)` }}>

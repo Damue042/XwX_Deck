@@ -17,7 +17,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 dom.window.matchMedia=()=>({matches:false,addEventListener(){},removeEventListener(){}});
 const require=createRequire(resolve(base,'package.json'));
 const React=require('react'),{act}=React,{createRoot}=require('react-dom/client');
-const notices=[],switches=[],usageRequests=[],policyWrites=[],redemptions=[],signouts=[],confirmations=[],websiteOpens=[];
+const notices=[],switches=[],usageRequests=[],policyWrites=[],redemptions=[],signouts=[],confirmations=[],websiteOpens=[],feedbackOpens=[],reopens=[],copiedUrls=[],codexPicks=[];
 const removals=[];let removalImpact=[],removalFails=false;
 const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return{promise,resolve}};
 const official=(id,label)=>({id,label,email:label+'@example.test',platform:'chatgpt',authKind:'official',accountKey:'identity-'+id,externalLogin:id==='official-chatgpt',status:'connected',quota:{remainingPercent:77,resetsAt:2000000000,checkedAt:1},quotaDetails:{source:'chatgpt-wham',httpStatus:200,checkedAt:1,availableResetCredits:1,windows:[{limitId:'codex',window:'primary_window',remainingPercent:77,usedPercent:23,windowSeconds:18000,resetsAt:2000000000}]}});
@@ -36,14 +36,14 @@ const bridge={providers:{active:{codex:null,claude:null},connections:[]},patch:v
  renameSubscriptionAccount:async({accountId,label})=>{if(renameFail)throw Error('账号改名失败');snapshot={...snapshot,accounts:snapshot.accounts.map(account=>account.id===accountId?{...account,label}:account)};return bridge.providers},
  setupWebsites:{},openSetupWebsite:async site=>{websiteOpens.push(site)},
 }};
-globalThis.__codexModelFixture={bridge,notices,confirm:async args=>{confirmations.push(args);return confirmAllowed}};
+globalThis.__codexModelFixture={bridge,notices,feedbackOpens,confirm:async args=>{confirmations.push(args);return confirmAllowed}};
 const entry=resolve(base,'src/renderer/features/settings/SubscriptionAccountsPanel.tsx');
 const result=await esbuild.build({entryPoints:[entry],bundle:true,platform:'node',format:'cjs',write:false,alias:{'@':resolve(base,'src/renderer')},external:['react','react/*','react-dom','react-dom/*'],plugins:[{name:'fixtures',setup(build){
  build.onResolve({filter:/^\.\/confirm-dialog$/},()=>({path:'@/components/ui/confirm-dialog',namespace:'fixture'}));
- build.onResolve({filter:/^\.\/(CodexEnhancements|ClaudeEnhancements|GatewayClientModels|CompatibleQuota)$/},args=>({path:args.path.slice(2),namespace:'empty'}));
+ build.onResolve({filter:/^\.\/(CodexEnhancements|ClaudeEnhancements|GatewayClientModels)$/},args=>({path:args.path.slice(2),namespace:'empty'}));
  build.onLoad({filter:/.*/,namespace:'empty'},args=>({contents:`export const ${args.path}=()=>null;`}));
  build.onResolve({filter:/^@\/(bridge\/store|lib\/i18n|lib\/toast|components\/ui\/confirm-dialog)$/},args=>({path:args.path,namespace:'fixture'}));
- build.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:args.path.endsWith('i18n')?'export const t=(s,...args)=>s.replace(/\\{(\\d+)\\}/g,(_,n)=>args[n]??_);export const useLanguage=()=>{};export const getLanguage=()=>"zh-CN";':args.path.endsWith('store')?'export const useBridge=()=>globalThis.__codexModelFixture.bridge;':args.path.endsWith('confirm-dialog')?'export const useConfirm=()=>globalThis.__codexModelFixture.confirm;':`export const showToast=(...v)=>globalThis.__codexModelFixture.notices.push(['toast',...v]);export const showErrorToast=(...v)=>globalThis.__codexModelFixture.notices.push(['error',...v]);export const showLifecycleNotice=(...v)=>globalThis.__codexModelFixture.notices.push(['lifecycle',...v]);export const clearLifecycleNotice=()=>{};export const closeToast=()=>{};export const openConfiguration=()=>{};export const openProviderSettings=()=>{};export const runNoticeAction=()=>{};export const REPAIR_CODEX_CONFIG_EVENT='repair';export const RESTORE_CLIENT_CONFIG_EVENT='restore';`}));
+ build.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:args.path.endsWith('i18n')?'export const t=(s,...args)=>s.replace(/\\{(\\d+)\\}/g,(_,n)=>args[n]??_);export const useLanguage=()=>{};export const getLanguage=()=>"zh-CN";':args.path.endsWith('store')?'export const useBridge=()=>globalThis.__codexModelFixture.bridge;':args.path.endsWith('confirm-dialog')?'export const useConfirm=()=>globalThis.__codexModelFixture.confirm;':`export const showToast=(...v)=>globalThis.__codexModelFixture.notices.push(['toast',...v]);export const showErrorToast=(...v)=>globalThis.__codexModelFixture.notices.push(['error',...v]);export const showLifecycleNotice=(...v)=>globalThis.__codexModelFixture.notices.push(['lifecycle',...v]);export const clearLifecycleNotice=()=>{};export const closeToast=()=>{};export const openConfiguration=()=>{};export const openProviderSettings=()=>{};export const openDiagnosticFeedback=ctx=>globalThis.__codexModelFixture.feedbackOpens.push(ctx);export const runNoticeAction=()=>{};export const REPAIR_CODEX_CONFIG_EVENT='repair';export const RESTORE_CLIENT_CONFIG_EVENT='restore';`}));
 }}]});
 const mod={exports:{}};new Function('require','module','exports',result.outputFiles[0].text)(require,mod,mod.exports);
 window.addEventListener('restore',async event=>{const providers=await bridge.api.switchClientProvider({client:event.detail.client,providerId:null});bridge.patch({providers});event.detail.onComplete?.()});
@@ -194,19 +194,70 @@ try{
  snapshot.flow=null;snapshot.accounts=[official('official-chatgpt','林青'),{id:'api-removal',label:'API',platform:'chatgpt',authKind:'api',status:'connected'},...['cursor-a','cursor-b'].map(id=>({id,label:id,platform:'cursor',status:'connected'}))];
  bridge.providers={...bridge.providers,connections:snapshot.accounts.map(a=>({id:'provider-'+a.id,subscriptionAccountId:a.id}))};
  await renderService('cursor');
- const removalButton=()=>document.querySelector('.prov-save-bar .configuration-destructive');
- assert.equal(removalButton().textContent,'移除订阅');assert.ok(removalButton().compareDocumentPosition(document.querySelector('.prov-save-bar .subscription-login-button'))&Node.DOCUMENT_POSITION_FOLLOWING);
- confirmAllowed=false;await act(async()=>removalButton().click());assert.equal(removals.length,0);
+ const removalTrigger=()=>document.querySelector('.prov-save-bar .configuration-destructive');
+ const clickRemoval=async()=>{assert.ok(removalTrigger(),'bottom bar quiet removal button');assert.equal(removalTrigger().textContent,'移除全部账号');await act(async()=>removalTrigger().click());};
+ assert.equal(document.querySelector('.configuration-detail-heading .configuration-delete-trigger'),null);
+ assert.ok(removalTrigger());
+ confirmAllowed=false;await clickRemoval();assert.equal(removals.length,0);
  confirmAllowed=true;removalImpact=['Claude'];let navigated=0;const navigation=event=>{if(event.detail==='models')navigated++};window.addEventListener('xwxdeck:navigate',navigation);
- await act(async()=>removalButton().click());assert.equal(removals.length,0);assert.equal(navigated,1);assert.equal(confirmations.at(-1).confirmText,'前往模型页');
- removalImpact=[];removalFails=true;await act(async()=>removalButton().click());assert.equal(removals.length,0);assert.equal(document.querySelectorAll('[data-account-id]').length,2);
- removalFails=false;const signoutsBefore=signouts.length;await act(async()=>removalButton().click());assert.deepEqual(removals.at(-1),['cursor-a','cursor-b']);assert.equal(removalButton(),null);assert.equal(signouts.length,signoutsBefore);assert.ok(!bridge.providers.connections.some(p=>p.subscriptionAccountId.startsWith('cursor')));
+ await clickRemoval();assert.equal(removals.length,0);assert.equal(navigated,1);assert.equal(confirmations.at(-1).confirmText,'前往模型页');
+ removalImpact=[];removalFails=true;await clickRemoval();assert.equal(removals.length,0);assert.equal(document.querySelectorAll('[data-account-id]').length,2);
+ removalFails=false;const signoutsBefore=signouts.length;await clickRemoval();assert.deepEqual(removals.at(-1),['cursor-a','cursor-b']);assert.equal(removalTrigger(),null);assert.equal(signouts.length,signoutsBefore);assert.ok(!bridge.providers.connections.some(p=>p.subscriptionAccountId.startsWith('cursor')));
  await act(async()=>root.render(null));await render(true);
  await act(async()=>document.querySelector('[aria-label="林青 的更多操作"]').click());await wait(()=>[...document.querySelectorAll('[role="menuitem"]')].some(el=>el.textContent==='移除账号'),'account removal action');
  assert.ok([...document.querySelectorAll('[role="menuitem"]')].some(el=>el.textContent==='退出登录'));
  await act(async()=>[...document.querySelectorAll('[role="menuitem"]')].find(el=>el.textContent==='移除账号').click());assert.deepEqual(removals.at(-1),['official-chatgpt']);assert.equal(signouts.length,signoutsBefore);assert.ok(snapshot.accounts.some(a=>a.id==='api-removal'));
- await act(async()=>removalButton().click());assert.deepEqual(removals.at(-1),['api-removal']);assert.equal(removalButton(),null);
+ await clickRemoval();assert.deepEqual(removals.at(-1),['api-removal']);assert.equal(removalTrigger(),null);
  window.removeEventListener('xwxdeck:navigate',navigation);
- console.log('PASS shared footer removal supports cancellation, failure retention, dependency navigation, whole-subscription and individual-account unlink without source sign-out');
+ console.log('PASS header overflow removal supports cancellation, failure retention, dependency navigation, whole-subscription and individual-account unlink without source sign-out');
+
+ // Official ChatGPT failure shows pinpoint cause + 1 recommended action + report (never a 5-button dump), and waiting state offers browser reopen/copy.
+ let signInMode='msix';
+ bridge.api.beginSubscriptionSignIn=async()=>{
+  if(signInMode==='msix'){
+   const error='微软商店版 ChatGPT 目录受系统权限保护，无法直接调用';
+   snapshot={...snapshot,flow:{id:'evt-msix',platform:'chatgpt',authKind:'official',status:'failed',errorCode:'msix_permission',eventId:'evt-msix',error}};
+   throw Error(error);
+  }
+  if(signInMode==='invalid'){
+   const error='找不到指定的登录组件文件';
+   snapshot={...snapshot,flow:{id:'evt-path',platform:'chatgpt',authKind:'official',status:'failed',errorCode:'invalid_binary',eventId:'evt-path',error}};
+   throw Error(error);
+  }
+  snapshot={...snapshot,flow:{id:'wait-1',platform:'chatgpt',authKind:'official',status:'waiting',browserOpenFailed:true,canReopenBrowser:true}};
+  return structuredClone(snapshot);
+ };
+ bridge.api.reopenSubscriptionSignInBrowser=async()=>{reopens.push(1);snapshot={...snapshot,flow:{...snapshot.flow,browserOpenFailed:false}};return structuredClone(snapshot)};
+ bridge.api.copySubscriptionSignInUrl=async()=>{copiedUrls.push(1);return{copied:true}};
+ bridge.api.chooseOfficialCodexLocation=async()=>{codexPicks.push(1);snapshot={...snapshot,flow:null};return{location:'C:\\codex.exe',snapshot:structuredClone(snapshot)}};
+ bridge.api.connectSubscriptionAccount=async id=>{snapshot={...snapshot,officialLocalLoginAvailable:false,flow:null,accounts:[...snapshot.accounts,official(id,'本地已登录')]};return bridge.providers};
+ snapshot={...snapshot,officialLoginInstalled:true,officialLocalLoginAvailable:true,flow:null,accounts:[]};
+ await act(async()=>root.render(null));await render(true);
+ // 1. msix_permission + local login available -> recommends ONLY 关联已有登录 + 反馈此问题
+ await act(async()=>document.querySelector('.subscription-login-button').click());
+ await wait(()=>[...document.querySelectorAll('.subscription-recovery-actions button')].map(b=>b.textContent).join('|')==='关联已有登录|反馈此问题','msix with local login recommends link');
+ await act(async()=>[...document.querySelectorAll('.subscription-recovery-actions button')].find(b=>b.textContent==='反馈此问题').click());
+ assert.equal(feedbackOpens.length,1);assert.ok(feedbackOpens[0].error.includes('微软商店版 ChatGPT'));
+ // 2. msix_permission without local login -> recommends ONLY 安装 Codex CLI + 反馈此问题
+ snapshot={...snapshot,officialLocalLoginAvailable:false,flow:null};
+ await act(async()=>root.render(null));await render(true);
+ await act(async()=>document.querySelector('.subscription-login-button').click());
+ await wait(()=>[...document.querySelectorAll('.subscription-recovery-actions button')].map(b=>b.textContent).join('|')==='安装 Codex CLI|反馈此问题','msix without local login recommends install');
+ // 3. invalid_binary -> recommends ONLY 选择程序位置 + 反馈此问题
+ signInMode='invalid';
+ await act(async()=>document.querySelector('.subscription-login-button').click());
+ await wait(()=>[...document.querySelectorAll('.subscription-recovery-actions button')].map(b=>b.textContent).join('|')==='选择程序位置|反馈此问题','invalid binary recommends pick location');
+ await act(async()=>[...document.querySelectorAll('.subscription-recovery-actions button')].find(b=>b.textContent==='选择程序位置').click());
+ assert.equal(codexPicks.length,1);
+ // 4. waiting state with browser open failure -> reopen/copy/cancel
+ signInMode='wait';
+ await act(async()=>document.querySelector('.subscription-login-button').click());
+ await wait(()=>document.body.textContent.includes('无法自动打开浏览器'),'browser open fallback waiting state');
+ await act(async()=>[...document.querySelectorAll('.subscription-login-progress button')].find(b=>b.textContent==='复制链接').click());
+ assert.equal(copiedUrls.length,1);
+ await act(async()=>[...document.querySelectorAll('.subscription-login-progress button')].find(b=>b.textContent==='重新打开').click());
+ assert.equal(reopens.length,1);
+ await wait(()=>document.body.textContent.includes('请在浏览器中完成登录与授权'),'browser reopen cleared warning');
+ console.log('PASS official ChatGPT failure recommends single targeted action + report per errorCode and waiting bar supports reopen/copy');
 
 }finally{await act(async()=>root.unmount());dom.window.close();delete globalThis.__codexModelFixture;}

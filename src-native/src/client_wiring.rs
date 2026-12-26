@@ -3,6 +3,10 @@ use super::*;
 use sha2::{Digest, Sha256};
 #[path = "client_adapters.rs"]
 mod adapters;
+// MiniMax Code subagents require "<provider>/<model>" with one slash.
+pub(super) fn minimax_model_key(model: &str) -> String {
+    model.replace('/', "~")
+}
 // Harness sessions retain this catalog ID while the selected upstream changes.
 pub(super) const DSH_DEFAULT_MODEL: &str = "xwx_deck/default";
 pub(super) const CLIENTS: &[&str] = &[
@@ -21,6 +25,10 @@ pub(super) const CLIENTS: &[&str] = &[
     "vscode",
     "kimi-code",
     "grok-build",
+    "antigravity-cli",
+    "minimax-code",
+    "zcode",
+    "openchamber",
 ];
 
 pub(super) fn checked_model(id: &str, model: &str) -> Result<()> {
@@ -437,6 +445,14 @@ fn env_patch(source: &str, key: &str, value: Option<&str>) -> String {
     }
 }
 fn json_plan(path: &Path, options: Vec<(Vec<&str>, Value)>) -> Result<Value> {
+    json_plan_removing(path, options, vec![])
+}
+// Removed fields keep their original value in the ledger and return on restore.
+fn json_plan_removing(
+    path: &Path,
+    options: Vec<(Vec<&str>, Value)>,
+    removals: Vec<Vec<&str>>,
+) -> Result<Value> {
     let source = read(path)?.unwrap_or("{}".into());
     let value = parsed(&source)?;
     let mut content = source.clone();
@@ -445,8 +461,45 @@ fn json_plan(path: &Path, options: Vec<(Vec<&str>, Value)>) -> Result<Value> {
         patches.push(json!({"path":keys,"before":value_at(&value,&keys),"existed":value_at(&value,&keys).is_some(),"managed":managed}));
         content = patch(&content, &keys, Some(&managed))?;
     }
+    for keys in removals {
+        let Some(before) = value_at(&value, &keys) else {
+            continue;
+        };
+        patches.push(json!({"path":keys,"before":before,"existed":true,"removed":true}));
+        content = patch(&content, &keys, None)?;
+    }
     Ok(
         json!({"file":path,"before":source,"beforeExisted":path.exists(),"content":content,"patches":patches,"env":false}),
+    )
+}
+// OpenCode's provider shape, shared by OpenCode and OpenChamber's bundled OpenCode.
+// Returns the provider section, the provider value and the model key it lists.
+fn opencode_provider(
+    original: &str,
+    base: &str,
+    model: &str,
+) -> Result<(&'static str, Value, String)> {
+    let v = parsed(original)?;
+    Ok(
+        if v.get("providers").is_some()
+            || v.get("$schema")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("v2"))
+        {
+            (
+                "providers",
+                json!({"name":"XwX Deck","package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":format!("{base}/v1"),"apiKey":"xwx-deck"},"models":{model:{"name":model}}}),
+                model.to_owned(),
+            )
+        } else {
+            (
+                "provider",
+                // Native sessions retain this catalog key. The id remains the
+                // exact upstream model selected in Deck.
+                json!({"name":"XwX Deck","npm":"@ai-sdk/openai-compatible","options":{"baseURL":format!("{base}/v1"),"apiKey":"xwx-deck"},"models":{"selected":{"id":model,"name":model}}}),
+                "selected".to_owned(),
+            )
+        },
     )
 }
 impl Pilot {
@@ -721,6 +774,11 @@ impl Pilot {
                             v.is_array() && v.as_array().is_some_and(|rows| !rows.is_empty())
                                 || v.get("chat.defaultModel").is_some()
                         }
+                        "antigravity-cli" => v["gateway"]["url"]
+                            .as_str()
+                            .is_some_and(|url| !url.contains("/clients/antigravity-cli")),
+                        // Deck owns separate rows or providers in these files.
+                        "zcode" | "openchamber" => false,
                         _ => v["model"]["name"].as_str().is_some_and(|v| !v.is_empty()),
                     };
                 }
@@ -766,30 +824,11 @@ impl Pilot {
         let options = match id {
             "opencode" | "mimo-code" => {
                 let original = read(&paths[0])?.unwrap_or("{}".into());
-                let v = parsed(&original)?;
-                if v.get("providers").is_some()
-                    || v.get("$schema")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.contains("v2"))
-                {
-                    vec![
-                        (
-                            vec!["providers", "xwx_deck"],
-                            json!({"name":"XwX Deck","package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":format!("{base}/v1"),"apiKey":"xwx-deck"},"models":{model:{"name":model}}}),
-                        ),
-                        (vec!["model"], json!(format!("xwx_deck/{model}"))),
-                    ]
-                } else {
-                    vec![
-                        (
-                            vec!["provider", "xwx_deck"],
-                            json!({"name":"XwX Deck","npm":"@ai-sdk/openai-compatible","options":{"baseURL":format!("{base}/v1"),"apiKey":"xwx-deck"},"models":{"selected":{"id":model,"name":model}}}),
-                        ),
-                        // Native sessions retain this catalog key. The id
-                        // remains the exact upstream model selected in Deck.
-                        (vec!["model"], json!("xwx_deck/selected")),
-                    ]
-                }
+                let (section, provider, key) = opencode_provider(&original, &base, model)?;
+                vec![
+                    (vec![section, "xwx_deck"], provider),
+                    (vec!["model"], json!(format!("xwx_deck/{key}"))),
+                ]
             }
             "gemini-cli" => vec![
                 (vec!["model", "name"], json!(model)),
@@ -1208,6 +1247,10 @@ fn restore_wiring_ledger(
                 restored = adapters::restore_yaml_block(&current, &plan)?;
             } else if plan["yamlMapping"] == true {
                 restored = adapters::restore_yaml_mapping(&current, &plan)?;
+            } else if plan["yamlFields"] == true {
+                restored = adapters::restore_yaml_fields(&current, &plan)?;
+            } else if plan["jsonRows"] == true {
+                restored = adapters::restore_rows(&current, &plan)?;
             } else if plan["env"] == true {
                 for p in plan["patches"].as_array().ok_or("恢复账本损坏")? {
                     let key = text(p, "key");
@@ -1223,6 +1266,13 @@ fn restore_wiring_ledger(
                         .filter_map(Value::as_str)
                         .collect();
                     let latest = parsed(&restored)?;
+                    if p["removed"] == true {
+                        // A value written back after Deck removed it is newer.
+                        if value_at(&latest, &keys).is_none() {
+                            restored = patch(&restored, &keys, Some(&p["before"]))?;
+                        }
+                        continue;
+                    }
                     let previous = if p["existed"] == true {
                         Some(&p["before"])
                     } else {

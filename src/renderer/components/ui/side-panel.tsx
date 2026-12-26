@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import { LoaderCircle, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { useScrollFadeRef } from '@/lib/usePageScroll';
 import { cn } from '@/lib/utils';
 import { t, useLanguage } from '@/lib/i18n';
 
@@ -33,6 +34,12 @@ interface SidePanelProps {
 /** Shared right-side panel with a consistent slide transition. */
 export function SidePanel({ open, onOpenChange, title, closeLabel, children, trigger, description, id, closeId,
   size = 'default', backdrop = 'dim', status, actions, finalFocus, bodyRef, bodyClassName }: SidePanelProps): React.ReactElement {
+  const scrollFadeRef = useScrollFadeRef('y');
+  const setBodyRef = React.useCallback((node: HTMLDivElement | null) => {
+    scrollFadeRef(node);
+    if (typeof bodyRef === 'function') bodyRef(node);
+    else if (bodyRef && 'current' in bodyRef) (bodyRef as React.MutableRefObject<HTMLDivElement | null>).current = node;
+  }, [bodyRef, scrollFadeRef]);
   return <Dialog.Root open={open} onOpenChange={onOpenChange}>
     {trigger}
     <Dialog.Portal>
@@ -47,7 +54,7 @@ export function SidePanel({ open, onOpenChange, title, closeLabel, children, tri
             <X aria-hidden="true" />
           </Dialog.Close>
         </header>
-        <div ref={bodyRef} className={cn('side-panel-body', bodyClassName)}>{children}</div>
+        <div ref={setBodyRef} className={cn('side-panel-body', bodyClassName)}>{children}</div>
       </Dialog.Popup>
     </Dialog.Portal>
   </Dialog.Root>;

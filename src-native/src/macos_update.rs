@@ -212,22 +212,22 @@ fn regular_app(app: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn idle_policy(hour: u32, seconds: f64) -> bool {
-    (2..5).contains(&hour) && seconds.is_finite() && seconds >= 900.0
+const AUTOMATIC_INSTALL_IDLE_SECONDS: f64 = 900.0;
+fn idle_policy(seconds: f64) -> bool {
+    seconds.is_finite() && seconds >= AUTOMATIC_INSTALL_IDLE_SECONDS
 }
-pub fn idle_for_nightly() -> bool {
+pub fn idle_for_automatic_install() -> bool {
     #[cfg(feature = "update-validation")]
-    if let Some((hour, seconds)) = crate::update_validation::night_clock() {
-        return idle_policy(hour, seconds);
+    if let Some((_, seconds)) = crate::update_validation::night_clock() {
+        return idle_policy(seconds);
     }
-    use chrono::Timelike;
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
     }
     // Combined session state includes hardware and remote-control input.
     let seconds = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
-    idle_policy(chrono::Local::now().hour(), seconds)
+    idle_policy(seconds)
 }
 
 pub fn available() -> bool {
@@ -258,7 +258,7 @@ pub fn discard(job: Job) {
         let _ = fs::remove_dir_all(directory);
     }
 }
-pub fn prepare(dmg: &Path, expected: &str, root: &Path) -> Result<Job> {
+pub fn prepare(dmg: &Path, expected: &str, root: &Path, launch_hidden: bool) -> Result<Job> {
     #[cfg(feature = "update-validation")]
     crate::update_validation::guard_root(root)?;
     version(expected)?;
@@ -353,7 +353,7 @@ pub fn prepare(dmg: &Path, expected: &str, root: &Path) -> Result<Job> {
         fs::copy(target.join("Contents/Helpers/update-helper"), &helper)
             .map_err(|e| e.to_string())?;
         let args = std::env::args().collect::<Vec<_>>();
-        let restart_args = if args.iter().any(|a| a == "--pilot-root") {
+        let mut restart_args = if args.iter().any(|a| a == "--pilot-root") {
             let mut result = vec!["--pilot-root".into(), root.to_string_lossy().into_owned()];
             if args
                 .iter()
@@ -365,6 +365,9 @@ pub fn prepare(dmg: &Path, expected: &str, root: &Path) -> Result<Job> {
         } else {
             vec![]
         };
+        if launch_hidden {
+            restart_args.push("--launch-hidden".into());
+        }
         Ok(Job {
             target,
             staged,
@@ -438,14 +441,17 @@ fn apply(job: &Job, state: &mut ApplyState) -> Result<()> {
     {
         return Err("更新路径不匹配".into());
     }
-    if !job.restart_args.is_empty()
-        && (job.restart_args.len() < 2
-            || job.restart_args[0] != "--pilot-root"
-            || Path::new(&job.restart_args[1]) != job.root
+    let mut restart_args = job.restart_args.as_slice();
+    if restart_args.last().is_some_and(|a| a == "--launch-hidden") {
+        restart_args = &restart_args[..restart_args.len() - 1];
+    }
+    if !restart_args.is_empty()
+        && (restart_args.len() < 2
+            || restart_args[0] != "--pilot-root"
+            || Path::new(&restart_args[1]) != job.root
             || !job.root.join(".xwx-rust-pilot").is_file()
-            || job.restart_args.len() > 3
-            || job
-                .restart_args
+            || restart_args.len() > 3
+            || restart_args
                 .get(2)
                 .is_some_and(|a| a != "--smoke-update-restarted"))
     {
@@ -481,8 +487,14 @@ fn apply(job: &Job, state: &mut ApplyState) -> Result<()> {
         .target
         .join("Contents/MacOS")
         .join(env!("CARGO_PKG_NAME"));
-    if health::executable_in_use(&executable)? {
-        return Err("仍有应用进程使用目标程序，未替换".into());
+    for attempt in 0..25 {
+        if !health::executable_in_use(&executable)? {
+            break;
+        }
+        if attempt == 24 {
+            return Err("仍有应用进程使用目标程序，未替换".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
     let expected = health::digest(
         &job.staged
@@ -645,17 +657,11 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
     #[test]
-    fn unattended_update_requires_night_window_and_fifteen_idle_minutes() {
-        assert!(idle_policy(2, 900.0));
-        assert!(idle_policy(4, 1000.0));
-        for (hour, seconds) in [
-            (1, 1000.0),
-            (5, 1000.0),
-            (3, 899.0),
-            (3, f64::NAN),
-            (3, f64::INFINITY),
-        ] {
-            assert!(!idle_policy(hour, seconds));
+    fn unattended_update_requires_fifteen_idle_minutes() {
+        assert!(idle_policy(900.0));
+        assert!(idle_policy(1000.0));
+        for seconds in [-1.0, 0.0, 899.0, f64::NAN, f64::INFINITY] {
+            assert!(!idle_policy(seconds));
         }
     }
     #[test]

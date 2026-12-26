@@ -1,7 +1,7 @@
 "use client";
 
 import { Combobox as ComboboxPrimitive } from "@base-ui/react/combobox";
-import { ChevronsUpDownIcon } from "lucide-react";
+import { Check, ChevronDown } from "lucide-react";
 import * as React from "react";
 import { cn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
@@ -54,7 +54,7 @@ export function ComboboxInput({
         data-slot="combobox-trigger"
       >
         <ComboboxPrimitive.Icon data-slot="combobox-icon">
-          <ChevronsUpDownIcon />
+          <ChevronDown className="size-4" aria-hidden="true" />
         </ComboboxPrimitive.Icon>
       </ComboboxPrimitive.Trigger>}
     </ComboboxPrimitive.InputGroup>
@@ -95,7 +95,7 @@ export function ComboboxPopup({
       >
         <span
           className={cn(
-            "relative flex max-h-full min-w-(--anchor-width) max-w-(--available-width) origin-(--transform-origin) rounded-lg border bg-popover not-dark:bg-clip-padding shadow-lg/5 transition-[scale,opacity] before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] dark:before:shadow-[0_-1px_--theme(--color-white/6%)]",
+            "relative flex max-h-full min-w-(--anchor-width) max-w-(--available-width) origin-(--transform-origin) rounded-lg border bg-popover not-dark:bg-clip-padding shadow-[var(--shadow-raise)] transition-[transform,opacity] duration-150 [transition-timing-function:var(--ease-enter)] has-data-starting-style:scale-[.975] has-data-starting-style:opacity-0 has-data-ending-style:scale-[.975] has-data-ending-style:opacity-0 has-data-ending-style:duration-95 has-data-ending-style:[transition-timing-function:var(--ease-exit)] motion-reduce:transition-opacity motion-reduce:duration-150 motion-reduce:has-data-starting-style:scale-100 motion-reduce:has-data-ending-style:scale-100 motion-reduce:has-data-ending-style:duration-150",
             className,
           )}
         >
@@ -127,9 +127,7 @@ export function ComboboxItem({
       {...props}
     >
       <ComboboxPrimitive.ItemIndicator className="col-start-1">
-        <svg aria-hidden="true" fill="none" height="24" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" viewBox="0 0 24 24" width="24" xmlns="http://www.w3.org/2000/svg">
-          <path d="M5.252 12.7 10.2 18.63 18.748 5.37" />
-        </svg>
+        <Check size={14} aria-hidden="true" />
       </ComboboxPrimitive.ItemIndicator>
       <div className="col-start-2">{children}</div>
     </ComboboxPrimitive.Item>

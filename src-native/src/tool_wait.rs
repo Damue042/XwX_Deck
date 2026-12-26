@@ -4,10 +4,13 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+const STALE_TOOL_WAIT_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 #[derive(Default)]
 pub(super) struct Pending {
     groups: BTreeMap<u64, Group>,
     overflow: bool,
+    overflow_at: Option<std::time::Instant>,
 }
 #[derive(Clone)]
 struct Group {
@@ -20,6 +23,7 @@ struct Group {
     uncertain: bool,
     native_response: String,
     native_model: String,
+    updated_at: std::time::Instant,
 }
 #[derive(Clone)]
 struct Call {
@@ -166,6 +170,21 @@ fn proof(input: &Value) -> Proof {
     }
 }
 impl Pending {
+    pub fn prune_stale_at(&mut self, now: std::time::Instant, max_age: std::time::Duration) {
+        self.groups
+            .retain(|_, g| now.saturating_duration_since(g.updated_at) < max_age);
+        if self.overflow
+            && self
+                .overflow_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= max_age)
+        {
+            self.overflow = false;
+            self.overflow_at = None;
+        }
+    }
+    pub fn prune_stale(&mut self) {
+        self.prune_stale_at(std::time::Instant::now(), STALE_TOOL_WAIT_TTL);
+    }
     pub fn count(&self) -> usize {
         self.groups
             .values()
@@ -174,15 +193,19 @@ impl Pending {
             + usize::from(self.overflow)
     }
     fn start(&mut self, token: u64, group: &Group) {
+        self.prune_stale();
         if self.groups.len() >= 1024 && !self.groups.contains_key(&token) {
             self.overflow = true;
+            self.overflow_at = Some(std::time::Instant::now());
             return;
         }
         let mut group = group.clone();
         group.uncertain = true;
+        group.updated_at = std::time::Instant::now();
         self.groups.insert(token, group);
     }
     fn accept(&mut self, token: u64, current: &Group, input: &Proof) {
+        self.prune_stale();
         if !input.complete {
             return;
         }
@@ -244,6 +267,7 @@ impl Pending {
             .retain(|_, g| g.uncertain || !g.calls.is_empty());
     }
     fn accept_native(&mut self, current: &Group, previous: &str, input: &Proof) {
+        self.prune_stale();
         if previous.is_empty() || current.native_model.is_empty() || !input.complete {
             return;
         }
@@ -281,6 +305,7 @@ impl Pending {
             .retain(|_, g| g.uncertain || !g.calls.is_empty());
     }
     fn complete(&mut self, token: u64, current: &Group, calls: Vec<Call>, partial: bool) {
+        self.prune_stale();
         // A purported terminal frame omitting previously emitted calls is not proof
         // that the client never saw a tool. Retain the explicit force-stop path.
         if partial && calls.is_empty() {
@@ -291,11 +316,13 @@ impl Pending {
         if !calls.is_empty() {
             if self.groups.len() >= 1024 || calls.len() > 256 || self.count() + calls.len() > 4096 {
                 self.overflow = true;
+                self.overflow_at = Some(std::time::Instant::now());
                 return;
             }
             let mut group = current.clone();
             group.calls = calls;
             group.uncertain = false;
+            group.updated_at = std::time::Instant::now();
             self.groups.insert(token, group);
         }
     }
@@ -332,6 +359,7 @@ impl Observer {
             uncertain: false,
             native_response: String::new(),
             native_model: String::new(),
+            updated_at: std::time::Instant::now(),
         };
         let opaque = input.is_null() || !proof.complete;
         // The client has already returned these results. A later upstream error,
@@ -387,7 +415,7 @@ impl Observer {
             "responses" if value["status"] == "completed" => value.clone(),
             "anthropic-messages"
                 if protocol::validate_response(value, "anthropic-messages").is_ok()
-                    && value["stop_reason"] != "max_tokens" =>
+                    && !["max_tokens", "refusal"].contains(&text(value, "stop_reason")) =>
             {
                 protocol::messages_response(value, &protocol::ToolContext::default())
             }
@@ -626,6 +654,7 @@ mod tests {
             uncertain: false,
             native_response: String::new(),
             native_model: String::new(),
+            updated_at: std::time::Instant::now(),
         }
     }
     fn calls(item: Value) -> Vec<Call> {
@@ -721,12 +750,12 @@ mod tests {
         let activity = Arc::new(request_activity::Activity::default());
         let g = group(&json!([]));
         activity.tools(|p| p.start(1, &g));
-        activity.begin_stop(false).unwrap();
+        activity.begin_stop().unwrap();
         activity.reopen();
         assert!(activity.enter().is_ok());
         activity.tools(|p| p.complete(1, &g, vec![], true));
         assert_eq!(activity.waiting_tools(), 1);
-        activity.begin_stop(true).unwrap();
+        activity.begin_stop().unwrap();
         assert!(activity.enter().is_err());
         activity.reopen();
         assert!(activity.enter().is_ok());
@@ -774,7 +803,7 @@ mod tests {
             "responses",
         );
         assert_eq!(activity.waiting_tools(), 0);
-        activity.begin_stop(false).unwrap();
+        activity.begin_stop().unwrap();
         assert!(activity.enter().is_err());
         activity.reopen();
         next.event(
@@ -783,7 +812,7 @@ mod tests {
         );
         drop(next);
         drop(lease);
-        activity.begin_stop(false).unwrap();
+        activity.begin_stop().unwrap();
     }
     #[test]
     fn native_result_requires_exact_response_owner_session_and_model() {
@@ -843,11 +872,11 @@ mod tests {
             &json!({"model":"model-a","previous_response_id":"native-response","input":result}),
         );
         assert_eq!(activity.waiting_tools(), 0);
-        activity.begin_stop(false).unwrap();
+        activity.begin_stop().unwrap();
         activity.reopen();
         drop(next);
         drop(lease);
-        activity.begin_stop(false).unwrap();
+        activity.begin_stop().unwrap();
     }
     #[test]
     fn duplicate_native_response_ids_cannot_discharge_tool_waits() {
@@ -887,7 +916,7 @@ mod tests {
         );
         drop(observer);
         assert_eq!(activity.waiting_tools(), 1);
-        activity.begin_stop(false).unwrap();
+        activity.begin_stop().unwrap();
         activity.reopen();
     }
     #[test]
@@ -911,9 +940,24 @@ mod tests {
             observer.event(&frame, b"");
         }
         assert_eq!(activity.waiting_tools(), 1);
-        activity.begin_stop(false).unwrap();
+        activity.begin_stop().unwrap();
         activity.reopen();
         observer.event(&json!({"candidates":[{"finishReason":"STOP"}]}), b"");
         assert_eq!(activity.waiting_tools(), 1);
+    }
+    #[test]
+    fn stale_and_uncertain_tool_waits_expire_without_wedging_idle_checks() {
+        let mut pending = Pending::default();
+        let g = group(&json!([{"role":"user","content":"abandoned"}]));
+        pending.start(1, &g);
+        pending.complete(2, &g, calls(call("{\"q\":1}")), false);
+        pending.overflow = true;
+        pending.overflow_at = Some(std::time::Instant::now());
+        assert_eq!(pending.count(), 3);
+        let later =
+            std::time::Instant::now() + STALE_TOOL_WAIT_TTL + std::time::Duration::from_secs(1);
+        pending.prune_stale_at(later, STALE_TOOL_WAIT_TTL);
+        assert_eq!(pending.count(), 0);
+        assert!(!pending.overflow);
     }
 }

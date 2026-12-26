@@ -17,7 +17,7 @@ dom.window.matchMedia=()=>({matches:false,addEventListener(){},removeEventListen
 const requireTarget=createRequire(resolve(base,'package.json'));
 const React=requireTarget('react'),{act}=React,{createRoot}=requireTarget('react-dom/client');
 const notices=[],patches=[],writes=[],copies=[],opened=[],readQueue=[],catalogQueue=new Map();let saved={client:'pi',providerId:'a',model:'a-old',automatic:true,configDigest:'digest-1'},writeFailure=false,writeHold=null,confirmResult=true,runtimeHold=null,reads=0,copyFailure=false;
-const catalog=id=>[{id:id+'-old',vendor:'custom',protocols:['chat-completions'],clients:['codex']},{id:id+'-new',vendor:'custom',protocols:['chat-completions'],clients:['codex']}];
+const catalog=id=>[{id:id+'-old',vendor:'custom',protocols:['chat-completions'],clients:['codex']},{id:id+'-new',vendor:'custom',protocols:['chat-completions'],clients:['codex']},{id:id+'-gemini',vendor:'Google',protocols:['gemini'],clients:['codex']}];
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return{promise,resolve,reject}};
 const bridge={runtime:{tracingEnabled:true},providers:{connections:['a','b'].map(id=>({id,displayName:id,baseUrl:'https://example.invalid/v1',adapter:'chat-completions',codexApiFormat:'chat-completions',claudeModels:{}})),active:{codex:null,claude:null}},patch:value=>patches.push(value),api:{
  getClientRoute:async()=>{reads++;return readQueue.length?await readQueue.shift():{...saved}},
@@ -28,7 +28,7 @@ const bridge={runtime:{tracingEnabled:true},providers:{connections:['a','b'].map
 globalThis.__clientModelsFixture={bridge,notices,confirm:async()=>confirmResult};
 const result=await esbuild.build({stdin:{contents:"export {GatewayClientModels} from './src/renderer/features/models/GatewayClientModels';export {SecretInput} from './src/renderer/components/ui/secret-input';export * from './src/shared/clientDownloads';export {CLIENT_GATEWAY_HELP} from './src/shared/clientGatewaySetup';",resolveDir:base},bundle:true,platform:'node',format:'cjs',write:false,alias:{'@':resolve(base,'src/renderer')},external:['react','react/*','react-dom','react-dom/*'],plugins:[{name:'fixtures',setup(build){
  build.onResolve({filter:/^@\/(bridge\/store|lib\/i18n|lib\/toast|components\/ui\/confirm-dialog)$/},args=>({path:args.path,namespace:'fixture'}));
- build.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:args.path.endsWith('i18n')?'export const t=(s,...args)=>s.replace(/\\{(\\d+)\\}/g,(_,n)=>args[n]??_);export const useLanguage=()=>{};export const getLanguage=()=>"zh-CN";':args.path.endsWith('store')?'export const useBridge=()=>globalThis.__clientModelsFixture.bridge;':args.path.endsWith('confirm-dialog')?'export const useConfirm=()=>globalThis.__clientModelsFixture.confirm;':'export const showToast=(...v)=>globalThis.__clientModelsFixture.notices.push(["success",...v]);export const showErrorToast=(...v)=>globalThis.__clientModelsFixture.notices.push(["error",...v]);'}));
+ build.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:args.path.endsWith('i18n')?'export const t=(s,...args)=>s.replace(/\\{(\\d+)\\}/g,(_,n)=>args[n]??_);export const useLanguage=()=>{};export const getLanguage=()=>"zh-CN";':args.path.endsWith('store')?'export const useBridge=()=>globalThis.__clientModelsFixture.bridge;':args.path.endsWith('confirm-dialog')?'export const useConfirm=()=>globalThis.__clientModelsFixture.confirm;':'export const showToast=(...v)=>globalThis.__clientModelsFixture.notices.push(["success",...v]);export const closeToast=()=>{};export const showErrorToast=(...v)=>globalThis.__clientModelsFixture.notices.push(["error",...v]);export const openConfiguration=(...v)=>globalThis.__clientModelsFixture.notices.push(["openConfiguration",...v]);export const openProviderSettings=(...v)=>globalThis.__clientModelsFixture.notices.push(["openProviderSettings",...v]);'}));
 }}]});
 const mod={exports:{}};new Function('require','module','exports',result.outputFiles[0].text)(createRequire(resolve(base,'package.json')),mod,mod.exports);
 const {GatewayClientModels,SecretInput,supportsModelManagement,supportsManagedModels,canonicalModelClient,CLIENT_DOWNLOADS,CLIENT_GATEWAY_HELP}=mod.exports;
@@ -38,13 +38,14 @@ const render=async(active,client='pi')=>act(async()=>root.render(React.createEle
 const providerButton=()=>document.querySelector('[aria-label="Pi 使用的模型服务"]');
 const modelButton=()=>document.querySelector('[aria-label="选择模型"]');
 async function wait(test,label){for(let n=0;n<100;n++){await act(async()=>{await new Promise(r=>setTimeout(r,10))});if(test())return}throw Error(label+' '+document.body.textContent)}
-async function choose(button,label){await act(async()=>button.click());await wait(()=>[...document.querySelectorAll('[role="option"]')].some(e=>e.textContent===label),'open '+label);await act(async()=>{const option=[...document.querySelectorAll('[role="option"]')].find(e=>e.textContent===label);const down=new MouseEvent('pointerdown',{bubbles:true,button:0,buttons:1});Object.defineProperty(down,'pointerType',{value:'mouse'});option.dispatchEvent(down);option.click();});}
+const optionText=e=>e.querySelector('.model-option-id')?.textContent??e.textContent;
+async function choose(button,label,inspect){await act(async()=>button.click());await wait(()=>[...document.querySelectorAll('[role="option"]')].some(e=>optionText(e)===label),'open '+label);inspect?.([...document.querySelectorAll('[role="option"]')]);await act(async()=>{const option=[...document.querySelectorAll('[role="option"]')].find(e=>optionText(e)===label);const down=new MouseEvent('pointerdown',{bubbles:true,button:0,buttons:1});Object.defineProperty(down,'pointerType',{value:'mouse'});option.dispatchEvent(down);option.click();});}
 try{
- for(const id of ['pi','oh-my-pi','crush','gemini-cli','copilot-cli','goose','zed','hermes-agent','vscode','cline','deepseek-harness','kimi-code','grok-build'])assert.equal(supportsModelManagement(id),true,id);
- for(const id of ['trae','cursor','antigravity-cli','openchamber','t3-code'])assert.equal(supportsModelManagement(id),false,id);
+ for(const id of ['pi','oh-my-pi','crush','gemini-cli','copilot-cli','goose','zed','hermes-agent','vscode','cline','deepseek-harness','kimi-code','grok-build','antigravity-cli','minimax-code','zcode','openchamber','cherry-studio'])assert.equal(supportsModelManagement(id),true,id);
+ for(const id of ['trae','cursor','t3-code'])assert.equal(supportsModelManagement(id),false,id);for(const id of ['antigravity-cli','minimax-code','zcode','openchamber'])assert.equal(supportsManagedModels(id),true,id);assert.equal(supportsManagedModels('cherry-studio'),false);
  assert.equal(supportsManagedModels('oh-my-pi'),false);assert.notEqual(canonicalModelClient('pi'),canonicalModelClient('oh-my-pi'));
  assert.equal(canonicalModelClient('codex-cli'),'codex');assert.equal(canonicalModelClient('claude-code'),'claude');assert.equal(supportsManagedModels('deepseek-harness'),true);
- assert.equal(CLIENT_DOWNLOADS.find(c=>c.id==='minimax-code').label,'MiniMax Agent');assert.equal(CLIENT_DOWNLOADS.find(c=>c.id==='minimax-code').downloadLabel,'MiniMax Desktop');assert.equal(supportsModelManagement('minimax-code'),false);assert.equal(canonicalModelClient('minimax-code'),'minimax-code');
+ assert.equal(CLIENT_DOWNLOADS.find(c=>c.id==='minimax-code').label,'MiniMax Agent');assert.equal(CLIENT_DOWNLOADS.find(c=>c.id==='minimax-code').downloadLabel,'MiniMax Desktop');assert.equal(canonicalModelClient('minimax-code'),'minimax-code');
  assert.equal(CLIENT_DOWNLOADS.find(c=>c.id==='workbuddy').url,'https://www.workbuddy.cn/');pass('independent CLI products retain management, manual setup stays distinct and WorkBuddy uses the desktop website');
  await render(true);await wait(()=>!providerButton()?.disabled&&modelButton()?.textContent.includes('a-old'),'initial route');
  const oldRead=deferred();readQueue.push(oldRead.promise);await render(false);await render(true);
@@ -102,9 +103,53 @@ try{
  await choose(modelButton(),'a-new');await wait(()=>saved.model==='a-new'&&!modelButton().disabled,'Copilot saved');assert.equal(writes.at(-1).client,'vscode');assert.equal(notices.findLast(n=>n[0]==='success')[1],'模型已同步，可在 Copilot 中选择');
  pass('VS Code is clearly named Copilot, the scope stays in hover and saving directs model selection to Copilot');
  bridge.runtime={tracingEnabled:false};await render(true,'vscode');
- await choose(modelButton(),'a-old');await wait(()=>saved.model==='a-old'&&!modelButton().disabled,'Copilot direct saved');
+ await choose(modelButton(),'a-old',options=>{
+  assert.ok(!options.find(e=>optionText(e)==='a-old')?.textContent.includes('需 Trace'),'direct VS Code model has no Trace badge');
+  assert.ok(options.find(e=>optionText(e)==='a-gemini')?.textContent.includes('需 Trace'),'Gemini-only VS Code model displays 需 Trace badge');
+ });await wait(()=>saved.model==='a-old'&&!modelButton().disabled,'Copilot direct saved');
  assert.equal(notices.findLast(n=>n[0]==='success')[1],'模型已同步，可在 Copilot 中选择');
- pass('Copilot saves a direct model without asking to enable Trace');
+ await choose(modelButton(),'a-gemini');await wait(()=>saved.model==='a-gemini'&&!modelButton().disabled,'Copilot bridged saved');
+ assert.equal(notices.findLast(n=>n[0]==='success')[1],'模型已保存，开启 Trace 后可用');
+ assert.equal(notices.findLast(n=>n[0]==='success')[4]?.actionProps?.children,'开启 Trace');
+ pass('Copilot saves direct models without asking for Trace and annotates Trace-only models with 需 Trace');
+ const traceDispatches=[];const captureTrace=e=>traceDispatches.push(e.detail);
+ window.addEventListener('xwxdeck:trace-action',captureTrace);
+ // Trace ON + VS Code OFF -> bridged model asks to turn on VS Code Copilot
+ bridge.runtime={tracingEnabled:true,clients:[{id:'vscode',label:'VS Code Copilot',enabled:false,status:'off',statusText:'已暂停',detail:''}]};
+ await render(true,'vscode');
+ await choose(modelButton(),'a-gemini');await wait(()=>saved.model==='a-gemini'&&!modelButton().disabled,'Copilot disabled bridged');
+ assert.equal(notices.at(-1)[1],'模型已保存，在 Trace 中开启 VS Code Copilot 后可用');
+ assert.equal(notices.at(-1)[4]?.actionProps?.children,'开启 VS Code Copilot');
+ notices.at(-1)[4].actionProps.onClick();
+ assert.deepEqual(traceDispatches.at(-1),{enabled:true,clientId:'vscode'});
+ // Trace OFF + VS Code OFF -> direct model asks to turn on VS Code Copilot without starting Trace
+ bridge.runtime={tracingEnabled:false,clients:[{id:'vscode',label:'VS Code Copilot',enabled:false,status:'off',statusText:'已暂停',detail:''}]};
+ await render(true,'vscode');
+ await choose(modelButton(),'a-old');await wait(()=>saved.model==='a-old'&&!modelButton().disabled,'Copilot disabled direct');
+ assert.equal(notices.at(-1)[1],'模型已保存，在 Trace 中开启 VS Code Copilot 后可用');
+ notices.at(-1)[4].actionProps.onClick();
+ assert.deepEqual(traceDispatches.at(-1),{clientId:'vscode'});
+ // Trace OFF + Pi OFF -> asks to start Trace and turn on Pi
+ saved={client:'pi',providerId:'a',model:'a-old',automatic:true,configDigest:'auto'};
+ bridge.runtime={tracingEnabled:false,clients:[{id:'pi',label:'Pi',enabled:false,status:'off',statusText:'已暂停',detail:''}]};
+ await render(true,'pi');await wait(()=>modelButton()&&!modelButton().disabled,'Pi disabled trace off');
+ await choose(modelButton(),'a-new');await wait(()=>saved.model==='a-new'&&!modelButton().disabled,'Pi disabled saved off');
+ assert.equal(notices.at(-1)[1],'模型已保存，开启 Trace 并接入 Pi 后可用');
+ assert.equal(notices.at(-1)[4]?.actionProps?.children,'开启并接入');
+ notices.at(-1)[4].actionProps.onClick();
+ assert.deepEqual(traceDispatches.at(-1),{enabled:true,clientId:'pi'});
+ // Trace ON + Pi OFF -> asks to turn on Pi
+ bridge.runtime={tracingEnabled:true,clients:[{id:'pi',label:'Pi',enabled:false,status:'off',statusText:'已暂停',detail:''}]};
+ await render(true,'pi');
+ await choose(modelButton(),'a-old');await wait(()=>saved.model==='a-old'&&!modelButton().disabled,'Pi disabled saved on');
+ assert.equal(notices.at(-1)[1],'模型已保存，在 Trace 中开启 Pi 后可用');
+ assert.equal(notices.at(-1)[4]?.actionProps?.children,'开启 Pi');
+ notices.at(-1)[4].actionProps.onClick();
+ assert.deepEqual(traceDispatches.at(-1),{enabled:true,clientId:'pi'});
+ window.removeEventListener('xwxdeck:trace-action',captureTrace);
+ pass('disabled Gateway clients warn across Trace off/on states and dispatch client-scoped enablement actions');
+ saved={client:'vscode',providerId:'a',model:'a-old',automatic:true,configDigest:'vscode'};
+ bridge.runtime={tracingEnabled:false};
  saved={...saved,compatibilityNotice:'请更新 VS Code 至支持当前配置格式的版本'};
  await render(false,'vscode');await render(true,'vscode');
  await wait(()=>notices.some(n=>n[2]==='warning'&&n[1]==='客户端需要更新'),'version warning');

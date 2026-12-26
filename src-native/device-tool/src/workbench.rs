@@ -60,8 +60,10 @@ async fn remove_device(device: &str) -> Result<()> {
     // Pairing removed in Finder or on the phone leaves nothing to stop or unpair.
     // If the record cannot be read, still try both so a real failure is reported.
     if ios_control::paired(device).unwrap_or(true) {
-        if let Err(e) = ios_control::stop_helper(device).await {
-            errors.push(format!("未能确认手机助手已退出：{e}"));
+        match tokio::time::timeout(Duration::from_secs(4), ios_control::stop_helper(device)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => errors.push(format!("未能确认手机助手已退出：{e}")),
+            Err(_) => errors.push("停止手机助手超时".into()),
         }
         let unpair = tokio::process::Command::new("/usr/bin/xcrun")
             .args([
@@ -72,8 +74,9 @@ async fn remove_device(device: &str) -> Result<()> {
                 device,
                 "--quiet",
                 "--timeout",
-                "15",
+                "8",
             ])
+            .kill_on_drop(true)
             .output()
             .await;
         match unpair {
@@ -100,12 +103,36 @@ pub async fn run(op: &str, device: &str) -> Result<()> {
     identifier(device)?;
     let result = match op {
         "frames" => {
-            ios_control::ensure(device)
-                .await
-                .map_err(|e| e.to_string())?;
+            let resuming = std::env::var_os("XWX_DECK_RESUME_FRAME").is_some();
+            if !resuming {
+                ios_control::ensure(device)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            if ios_control::phone_home(device, json!({"open": !resuming})).await == Some(true) {
+                return Err(ios_control::PHONE_STOPPED.into());
+            }
             let (mut stream, head) = match first_frame(device).await {
                 Ok(opened) => opened,
                 Err(first) => {
+                    if ios_control::phone_home(device, json!({})).await == Some(true) {
+                        return Err(ios_control::PHONE_STOPPED.into());
+                    }
+                    if resuming
+                        || ios_control::wired_id(device)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .is_none()
+                    {
+                        return Err(json!({"retryable": true, "reason": first.to_string()})
+                            .to_string()
+                            .into());
+                    }
+                    if xwx_device::activity::current(device)?.is_some() {
+                        return Err(
+                            format!("画面未就绪，正在进行的客户端任务已保留：{first}").into()
+                        );
+                    }
                     eprintln!("画面无响应，正在重启 XwX Phone：{first}");
                     ios_control::restart(device)
                         .await
@@ -117,8 +144,25 @@ pub async fn run(op: &str, device: &str) -> Result<()> {
             };
             let mut out = tokio::io::stdout();
             out.write_all(&head).await?;
-            tokio::io::copy(&mut stream, &mut out).await?;
-            return Ok(());
+            let watch = async {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    interval.tick().await;
+                    if ios_control::phone_home(device, json!({})).await == Some(true) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                result = tokio::io::copy(&mut stream, &mut out) => {
+                    if ios_control::phone_home(device, json!({})).await == Some(true) {
+                        return Err(ios_control::PHONE_STOPPED.into());
+                    }
+                    let reason = result.err().map_or_else(|| "手机画面连接已关闭".into(), |error| error.to_string());
+                    return Err(json!({"retryable": true, "reason": reason}).to_string().into());
+                }
+                () = watch => return Err(ios_control::PHONE_STOPPED.into()),
+            }
         }
         "setWirelessAddress" => {
             let data = input()?;
@@ -134,6 +178,7 @@ pub async fn run(op: &str, device: &str) -> Result<()> {
         "enableWireless" => json!(ios_control::prepare_wifi(device)
             .await
             .map_err(|e| e.to_string())?),
+        "legacyIosWdaStatus" => mcp::legacy_usb_wda_status(device).await?,
         "stopIfIdle" => {
             ios_control::stop_if_idle(device)
                 .await
@@ -155,13 +200,19 @@ pub async fn run(op: &str, device: &str) -> Result<()> {
             let wired = ios_control::wired_id(device)
                 .await
                 .map_err(|e| e.to_string())?;
-            let step = if let (None, Some(ip)) = (wired, ip) {
-                xwx_device::ios_wifi::verify(device, ip)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                "ready".into()
-            } else {
-                mcp::ios_setup(device)?
+            let step = match mcp::ios_setup(device) {
+                Err(system_error) if wired.is_none() => {
+                    let Some(ip) = ip else {
+                        return Err(system_error);
+                    };
+                    xwx_device::ios_wifi::verify(device, ip)
+                        .await
+                        .map_err(|error| {
+                            format!("{system_error}；已保存的无线地址也未连接：{error}")
+                        })?;
+                    "ready".into()
+                }
+                result => result?,
             };
             if step == "ready" && !ios_control::running(device).await {
                 json!("start_helper")
@@ -173,7 +224,12 @@ pub async fn run(op: &str, device: &str) -> Result<()> {
             let step = mcp::ios_setup(device).unwrap_or_default();
             if matches!(
                 step.as_str(),
-                "ready" | "start_helper" | "update_helper" | "install_helper" | "developer_mode"
+                "ready"
+                    | "start_helper"
+                    | "update_helper"
+                    | "update_helper_required"
+                    | "install_helper"
+                    | "developer_mode"
             ) {
                 json!(step)
             } else {

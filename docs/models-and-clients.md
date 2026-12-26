@@ -53,10 +53,12 @@ Trace 开启后，本机 Gateway 接收已接入客户端的请求。
 已有模型配置继续保留。
 下载入口也不代表该客户端已经完成接入。
 
-Codex、Claude、OpenCode、Gemini CLI、Qwen Code 等提供受管配置。
+Codex、Claude、OpenCode、Gemini CLI、Qwen Code、Kiro、Antigravity 等提供受管配置或配置同步支持。
 其他客户端按界面提示手动接入。
 安装检测、配置写入和实际请求验证分别进行。
 快速开始以 Codex 为例；具体兼容性以对应客户端的验证结果为准。
+
+当当前选中的订阅账号出现登录过期或 401 身份失效时，模型页顶部会显示失效提醒，并提供“重新登录”入口。重新登录不会改动已选服务和模型。
 
 Qoder 等需手动配置的客户端，应使用其官方向导。
 仅在向导允许时填写界面提供的 Gateway 信息。

@@ -29,7 +29,9 @@ pub(super) fn label(id: &str) -> &str {
         "workbuddy" => "WorkBuddy",
         "codebuddy-code" => "CodeBuddy Code",
         "hermes-agent" => "Hermes Agent",
-        "antigravity-cli" => "Antigravity CLI",
+        "antigravity-cli" => "Antigravity",
+        "minimax-code" => "MiniMax Code",
+        "zcode" => "ZCode",
         "openchamber" => "OpenChamber",
         "t3-code" => "T3 Code",
         "zed" => "Zed",
@@ -165,64 +167,93 @@ fn gemini_schema(value: &Value) -> Value {
         _ => value.clone(),
     }
 }
-pub(super) fn first_prompt(body: &Value) -> String {
+pub(super) fn is_client_context(value: &str) -> bool {
+    let trimmed = value.trim_start();
+    trimmed.is_empty()
+        || trimmed.starts_with("<environment_context>")
+        || trimmed.starts_with("<external_codex_apps_open_page>")
+        || trimmed.starts_with("<codex_apps_")
+        || trimmed.starts_with("<heartbeat>")
+        || trimmed.starts_with("<turn_aborted>")
+        || trimmed.starts_with("<permissions")
+        || trimmed.starts_with("<collaboration_mode>")
+        || trimmed.starts_with("<skills_instructions>")
+        || trimmed.starts_with("<recommended_plugins>")
+        || trimmed.starts_with("<apps_instructions>")
+        || trimmed.starts_with("<system-reminder>")
+        || trimmed.starts_with("<local-command-caveat>")
+        || trimmed.starts_with("<ide_opened_file>")
+        || trimmed.starts_with("<ide_selection>")
+        || (trimmed.starts_with("# AGENTS.md instructions")
+            && value.contains("<INSTRUCTIONS>")
+            && value.contains("</INSTRUCTIONS>"))
+}
+pub(super) fn message_text(message: &Value) -> String {
+    message["content"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+}
+pub(super) fn user_prompts(body: &Value) -> Vec<String> {
     if let Some(input) = body["input"].as_str() {
-        return input.into();
+        return if is_client_context(input) {
+            vec![]
+        } else {
+            vec![input.into()]
+        };
     }
     if let Some(items) = body["input"].as_array() {
+        let mut prompts = vec![];
         for message in items.iter().filter(|m| m["role"] == "user") {
-            let value = message["content"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    message["content"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|p| p["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
-            let client_context = value.trim_start().starts_with("<environment_context>")
-                || value
-                    .trim_start()
-                    .starts_with("<external_codex_apps_open_page>")
-                || value.trim_start().starts_with("<codex_apps_")
-                || (value
-                    .trim_start()
-                    .starts_with("# AGENTS.md instructions for ")
-                    && value.contains("<INSTRUCTIONS>")
-                    && value.contains("</INSTRUCTIONS>"));
-            if !value.trim().is_empty() && !client_context {
-                return value;
+            let value = message_text(message);
+            if !is_client_context(&value) {
+                prompts.push(value);
             }
         }
-    }
-    let message = body["messages"]
-        .as_array()
-        .and_then(|ms| ms.iter().find(|m| m["role"] == "user"));
-    if let Some(m) = message {
-        if let Some(text) = m["content"].as_str() {
-            return text.into();
+        if !prompts.is_empty() {
+            return prompts;
         }
-        return m["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
     }
-    body["contents"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|m| m["role"] == "user")
-        .into_iter()
-        .flat_map(|m| m["parts"].as_array().into_iter().flatten())
-        .filter_map(|p| p["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
+    if let Some(messages) = body["messages"].as_array() {
+        let mut prompts = vec![];
+        for message in messages.iter().filter(|m| m["role"] == "user") {
+            let value = message_text(message);
+            if !is_client_context(&value) {
+                prompts.push(value);
+            }
+        }
+        if !prompts.is_empty() {
+            return prompts;
+        }
+    }
+    if let Some(contents) = body["contents"].as_array() {
+        let mut prompts = vec![];
+        for message in contents.iter().filter(|m| m["role"] == "user") {
+            let value = message["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !is_client_context(&value) {
+                prompts.push(value);
+            }
+        }
+        return prompts;
+    }
+    vec![]
+}
+pub(super) fn first_prompt(body: &Value) -> String {
+    user_prompts(body).into_iter().next().unwrap_or_default()
 }
 fn gemini_input(body: &Value, model: &str, stream: bool) -> Result<Value> {
     let mut messages = vec![];
@@ -507,6 +538,49 @@ fn hold_response(response: Response, lease: Arc<request_activity::Lease>) -> Res
     };
     Response::from_parts(parts, Body::from_stream(stream))
 }
+// Client pickers need Deck's merged catalog. A provider's OpenAI endpoint may
+// omit models that Deck serves through Anthropic or Gemini conversion.
+fn local_model_list(route: &Route, relative: &str) -> Option<Response> {
+    if !matches!(relative, "/models" | "/v1/models" | "/v1beta/models") {
+        return None;
+    }
+    let provider = route.provider.as_ref()?;
+    let rows = catalog::Catalog {
+        root: route.root.clone(),
+        codex_home: route.codex_home.clone(),
+        imported: Value::Null,
+        selected: String::new(),
+        trace_enabled: true,
+        defer_publication: true,
+    }
+    .local_catalog(provider)
+    .ok()?;
+    let ids: Vec<&str> = rows
+        .as_array()?
+        .iter()
+        .filter(|row| {
+            row["clients"]
+                .as_array()
+                .is_none_or(|clients| clients.iter().any(|c| c == "codex"))
+        })
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let body = if relative == "/v1beta/models" {
+        json!({"models":ids.iter().map(|id| json!({"name":format!("models/{id}"),"displayName":id,"supportedGenerationMethods":["generateContent","streamGenerateContent"]})).collect::<Vec<_>>()})
+    } else {
+        json!({"object":"list","data":ids.iter().map(|id| json!({"id":id,"object":"model","owned_by":"xwx-deck"})).collect::<Vec<_>>()})
+    };
+    Some(
+        Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+}
+
 async fn forward_inner(
     State(routes): State<Arc<std::sync::RwLock<Route>>>,
     request: Request,
@@ -551,6 +625,11 @@ async fn forward_inner(
         };
         route.provider = Some(provider.clone());
         route.claude = Some(provider);
+    }
+    if scoped && id != "claude" && request.method() == axum::http::Method::GET {
+        if let Some(response) = local_model_list(&route, &relative) {
+            return response;
+        }
     }
     let request = match request_encoding::decode(request).await {
         Ok(request) => request,
@@ -660,6 +739,15 @@ async fn forward_inner(
         {
             // Only the exact Deck-owned Harness catalog ID follows selection.
             // Preserve the native request in Origin and all explicit model IDs.
+            consumed["model"] = json!(provider.codex_model);
+        }
+    }
+    if id == "minimax-code" {
+        if let Some(provider) = route.provider.as_ref().filter(|p| {
+            !p.codex_model.is_empty()
+                && text(&consumed, "model") == client_wiring::minimax_model_key(&p.codex_model)
+        }) {
+            // MiniMax Code keys models with one slash at most; send the real ID.
             consumed["model"] = json!(provider.codex_model);
         }
     }

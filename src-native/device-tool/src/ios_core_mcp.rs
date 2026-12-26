@@ -1,5 +1,6 @@
-//! Windows CoreDevice MCP uses screenshots and normalized touch coordinates.
-use super::{ios_core, Result};
+//! Windows iOS MCP uses screenshots and normalized touch coordinates
+//! (CoreDevice for iOS 17.4+, usbmuxd + WDA for iOS 15.0–17.3).
+use super::{ios_core, ios_legacy, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -25,30 +26,154 @@ pub fn tools() -> Value {
     ]})
 }
 
+#[derive(Clone)]
+enum Backend {
+    Core(Arc<ios_core::Controls>),
+    Legacy(String),
+}
+
+/// MCP 只用控制通道，不开画面流。这样不会占用工作台的画面，手机也不显示屏幕共享。
 #[derive(Default)]
-pub struct Phone(Option<Arc<ios_core::Session>>);
+pub struct Phone(Option<Backend>);
 
 impl Phone {
     pub async fn begin(&mut self, device: &str, app: Option<&str>) -> Result<()> {
-        let session = ios_core::session(device).await?;
-        if let Some(bundle) = app.filter(|s| !s.is_empty()) {
-            if let Err(error) = session.launch(bundle).await {
-                ios_core::close(device).await;
-                return Err(error.into());
+        if ios_legacy::is_legacy_device(device).await {
+            ios_legacy::ensure_wda(device).await?;
+            if let Some(bundle) = app.filter(|s| !s.is_empty()) {
+                ios_legacy::launch_app(device, bundle).await?;
             }
+            self.0 = Some(Backend::Legacy(device.to_owned()));
+            return Ok(());
         }
-        self.0 = Some(session);
+        let controls = ios_core::Controls::open(device).await?;
+        if let Some(bundle) = app.filter(|s| !s.is_empty()) {
+            controls.launch(bundle).await?;
+        }
+        self.0 = Some(Backend::Core(Arc::new(controls)));
         Ok(())
     }
 
-    pub async fn close(&mut self, device: &str) {
-        if self.0.take().is_some() {
-            ios_core::close(device).await;
+    pub async fn close(&mut self, _device: &str) {
+        self.0 = None;
+    }
+
+    /// 执行一次工具调用。数据线中途拔掉时改走 Wi-Fi 重做一次（CoreDevice）。
+    pub async fn call(&mut self, device: &str, name: &str, args: &Value) -> Result<Value> {
+        let backend = self.0.clone().ok_or("请先调用 begin")?;
+        match backend {
+            Backend::Core(s) => match Self::run_core(&s, name, args).await {
+                Err(error) if s.unplugged().await => {
+                    let s = Arc::new(
+                        ios_core::Controls::open(device)
+                            .await
+                            .map_err(|e| format!("{error}；{e}"))?,
+                    );
+                    self.0 = Some(Backend::Core(s.clone()));
+                    Self::run_core(&s, name, args).await
+                }
+                result => result,
+            },
+            Backend::Legacy(udid) => Self::run_legacy(&udid, name, args).await,
         }
     }
 
-    pub async fn call(&self, name: &str, args: &Value) -> Result<Value> {
-        let s = self.0.as_ref().ok_or("请先调用 begin")?;
+    async fn run_legacy(udid: &str, name: &str, args: &Value) -> Result<Value> {
+        let point = |v: &Value| -> Result<(f64, f64)> {
+            let coord = |key: &str| {
+                v[key]
+                    .as_f64()
+                    .filter(|n| (0.0..=1.0).contains(n))
+                    .ok_or("坐标须在 0 到 1 之间")
+            };
+            Ok((coord("x")?, coord("y")?))
+        };
+        match name {
+            "screen" => {
+                let jpeg = ios_legacy::preview_jpeg(udid).await?;
+                return Ok(
+                    json!({"content":[{"type":"image","mimeType":"image/jpeg","data":STANDARD.encode(jpeg)}]}),
+                );
+            }
+            "tap" => {
+                let (x, y) = point(args)?;
+                ios_legacy::desktop_action(udid, &json!({"op":"tap","x":x,"y":y})).await?;
+            }
+            "swipe" | "drag" => {
+                let (from_x, from_y) = point(&args["from"])?;
+                let (to_x, to_y) = point(&args["to"])?;
+                let (duration_ms, hold_ms) = if name == "drag" {
+                    let millis = |key: &str, default, min, max| match args.get(key) {
+                        None => Ok(default),
+                        Some(value) => value
+                            .as_u64()
+                            .filter(|n| (min..=max).contains(n))
+                            .ok_or_else(|| format!("{key} 须在 {min} 到 {max} 毫秒之间")),
+                    };
+                    (
+                        millis("duration_ms", 600, 50, 10000)?,
+                        millis("hold_ms", 600, 0, 5000)?,
+                    )
+                } else {
+                    (350, 0)
+                };
+                ios_legacy::desktop_action(
+                    udid,
+                    &json!({
+                        "op": name,
+                        "x": from_x,
+                        "y": from_y,
+                        "endX": to_x,
+                        "endY": to_y,
+                        "duration": duration_ms as f64 / 1000.0,
+                        "holdMs": hold_ms,
+                    }),
+                )
+                .await?;
+            }
+            "zoom" => {
+                let scale = args["scale"]
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .ok_or("scale 须大于 0")?;
+                ios_legacy::desktop_action(
+                    udid,
+                    &json!({"op":"zoom","x":0.5,"y":0.5,"scale":scale}),
+                )
+                .await?;
+            }
+            "apps" => {
+                let filter = args["filter"].as_str().unwrap_or("").to_lowercase();
+                let mut apps = ios_legacy::list_user_apps(udid)
+                    .await?
+                    .into_iter()
+                    .map(|(bundle, name)| format!("{name} ({bundle})"))
+                    .filter(|line| line.to_lowercase().contains(&filter))
+                    .collect::<Vec<_>>();
+                apps.sort();
+                return Ok(json!({"content":[{"type":"text","text":apps.join("\n")}]}));
+            }
+            "type" => {
+                let text = args["text"].as_str().ok_or("缺少文字")?;
+                ios_legacy::desktop_action(udid, &json!({"op":"input","text":text,"submit":false}))
+                    .await?;
+            }
+            "press" if args["key"] == "home" => {
+                ios_legacy::desktop_action(udid, &json!({"op":"home"})).await?;
+            }
+            "open" => {
+                let bundle = args["target"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 Bundle ID")?;
+                ios_legacy::launch_app(udid, bundle).await?;
+            }
+            _ => return Err(format!("不支持的工具或参数：{name}").into()),
+        }
+        Ok(json!({"content":[{"type":"text","text":"操作已执行"}]}))
+    }
+
+    async fn run_core(s: &ios_core::Controls, name: &str, args: &Value) -> Result<Value> {
         let point = |v: &Value| -> Result<(f64, f64)> {
             let coord = |key: &str| {
                 v[key]

@@ -1,0 +1,11 @@
+[
+  { "source": "opus", "target": "claude-opus-5.5" },
+  { "source": "claude-opus-*", "target": "claude-opus-5.5" },
+  { "source": "gpt-6.1-sol", "target": "claude-opus-5.5" },
+  { "source": "sonnet", "target": "claude-sonnet-5.5" },
+  { "source": "claude-sonnet-*", "target": "claude-sonnet-5.5" },
+  { "source": "gpt-6.1-terra", "target": "claude-sonnet-5.5" },
+  { "source": "haiku", "target": "claude-haiku-5.5" },
+  { "source": "claude-haiku-*", "target": "claude-haiku-5.5" },
+  { "source": "gpt-6-luna", "target": "claude-haiku-5.5" }
+]

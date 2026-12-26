@@ -339,6 +339,105 @@ fn executable(path: &Path) -> bool {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexCandidate {
+    pub path: PathBuf,
+    pub source: &'static str,
+}
+
+fn runnable_binary(path: &Path) -> bool {
+    executable(path) && fs::metadata(path).is_ok_and(|meta| meta.len() > 0)
+}
+
+fn normalized_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw
+    }
+}
+
+fn is_windowsapps_alias_dir(dir: &Path) -> bool {
+    cfg!(windows) && normalized_key(dir).contains("/microsoft/windowsapps")
+}
+
+fn is_appdata_codex_bin(dir: &Path) -> bool {
+    cfg!(windows) && normalized_key(dir).contains("/openai/codex/bin")
+}
+
+fn npm_vendor_codex_binaries(bin_dir: &Path) -> Vec<PathBuf> {
+    if cfg!(windows) {
+        let arches: &[(&str, &str)] = if cfg!(target_arch = "aarch64") {
+            &[
+                ("arm64", "aarch64-pc-windows-msvc"),
+                ("x64", "x86_64-pc-windows-msvc"),
+            ]
+        } else {
+            &[
+                ("x64", "x86_64-pc-windows-msvc"),
+                ("arm64", "aarch64-pc-windows-msvc"),
+            ]
+        };
+        let mut found = vec![];
+        let modules = bin_dir.join("node_modules/@openai");
+        if !modules.is_dir() {
+            return found;
+        }
+        for (arch, triple) in arches {
+            found.push(modules.join("codex/node_modules/@openai").join(format!(
+                "codex-win32-{arch}/vendor/{triple}/codex/codex.exe"
+            )));
+            found.push(modules.join(format!(
+                "codex-win32-{arch}/vendor/{triple}/codex/codex.exe"
+            )));
+        }
+        return found;
+    }
+    if cfg!(target_os = "macos") {
+        let arches: &[(&str, &str)] = if cfg!(target_arch = "aarch64") {
+            &[
+                ("arm64", "aarch64-apple-darwin"),
+                ("x64", "x86_64-apple-darwin"),
+            ]
+        } else {
+            &[
+                ("x64", "x86_64-apple-darwin"),
+                ("arm64", "aarch64-apple-darwin"),
+            ]
+        };
+        let mut module_roots = vec![bin_dir.join("node_modules/@openai")];
+        if bin_dir.file_name().is_some_and(|n| n == "bin") {
+            if let Some(parent) = bin_dir.parent() {
+                module_roots.push(parent.join("lib/node_modules/@openai"));
+            }
+        }
+        let mut found = vec![];
+        for modules in module_roots {
+            if !modules.is_dir() {
+                continue;
+            }
+            for (arch, triple) in arches {
+                found.push(
+                    modules
+                        .join("codex/node_modules/@openai")
+                        .join(format!("codex-darwin-{arch}/vendor/{triple}/codex/codex")),
+                );
+                found
+                    .push(modules.join(format!("codex-darwin-{arch}/vendor/{triple}/codex/codex")));
+            }
+        }
+        return found;
+    }
+    vec![]
+}
+
+fn modified_time(path: &Path) -> std::time::SystemTime {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .unwrap_or(std::time::UNIX_EPOCH)
+}
+
 fn codex_bundle_identity(path: &Path) -> bool {
     if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() <= 256 * 1024)
     {
@@ -645,51 +744,187 @@ impl Discovery {
         }
     }
 
-    /// Locate the native account interface shipped with the desktop app or CLI.
+    /// Locate all candidate native account interfaces shipped with the desktop app or CLI,
+    /// ordered from most reliable user-space binaries to MSIX sandboxed resources.
     /// Never launch ChatGPT.exe/Codex.exe from the GUI root as an account helper.
-    pub fn codex_executable(&self) -> Option<PathBuf> {
+    pub fn codex_executables(&self) -> Vec<CodexCandidate> {
         if let Some(location) = self.manual_locations.get("codex") {
-            return Self::for_location(location).codex_executable();
-        }
-        let mut candidates = vec![];
-        for (name, root) in &self.packages {
-            if package_client(name) == Some("codex") {
-                for base in [root.clone(), root.join("app")] {
-                    candidates.push(base.join("resources/codex.exe"));
-                    candidates.push(base.join("resources/codex-cli/bin/codex.exe"));
+            if location.is_file() {
+                let mut manual = vec![];
+                if let Some(parent) = location.parent() {
+                    if cfg!(windows) && parent.join("resources").is_dir() {
+                        for rel in ["resources/codex.exe", "resources/codex-cli/bin/codex.exe"] {
+                            let helper = parent.join(rel);
+                            if runnable_binary(&helper) {
+                                manual.push(CodexCandidate {
+                                    path: helper,
+                                    source: "manual",
+                                });
+                            }
+                        }
+                    }
                 }
+                let file_name = location
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if manual.is_empty()
+                    && matches!(file_name.as_str(), "codex.exe" | "codex")
+                    && runnable_binary(location)
+                {
+                    manual.push(CodexCandidate {
+                        path: location.clone(),
+                        source: "manual",
+                    });
+                }
+                return manual;
+            }
+            if cfg!(target_os = "macos")
+                && location.is_dir()
+                && location.extension().is_some_and(|ext| ext == "app")
+            {
+                let mut manual = vec![];
+                if codex_bundle_identity(&location.join("Contents/Info.plist")) {
+                    for rel in [
+                        "Contents/Resources/codex-cli/bin/codex",
+                        "Contents/Resources/codex",
+                    ] {
+                        let helper = location.join(rel);
+                        if runnable_binary(&helper) {
+                            manual.push(CodexCandidate {
+                                path: helper,
+                                source: "manual",
+                            });
+                        }
+                    }
+                }
+                return manual;
+            }
+            return Self::for_location(location)
+                .codex_executables()
+                .into_iter()
+                .map(|mut item| {
+                    item.source = "manual";
+                    item
+                })
+                .collect();
+        }
+
+        let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+        let mut raw_candidates: Vec<CodexCandidate> = vec![];
+
+        // 1. User-space OpenAI Codex managed bins (newest binary first).
+        let mut appdata_bins: Vec<PathBuf> = self
+            .bins
+            .iter()
+            .filter(|dir| is_appdata_codex_bin(dir))
+            .map(|dir| dir.join(name))
+            .filter(|path| runnable_binary(path))
+            .collect();
+        appdata_bins.sort_by_key(|b| std::cmp::Reverse(modified_time(b)));
+        raw_candidates.extend(appdata_bins.into_iter().map(|path| CodexCandidate {
+            path,
+            source: "appdata-codex-bin",
+        }));
+
+        // 2. Native binaries inside global npm `@openai/codex` installations.
+        for dir in &self.bins {
+            for path in npm_vendor_codex_binaries(dir) {
+                raw_candidates.push(CodexCandidate {
+                    path,
+                    source: "npm-vendor",
+                });
             }
         }
+
+        // 3. Regular PATH / CLI bin directories (skipping WindowsApps execution aliases and Electron GUI roots).
+        for dir in &self.bins {
+            if is_appdata_codex_bin(dir)
+                || is_windowsapps_alias_dir(dir)
+                || (cfg!(windows) && dir.join("resources").is_dir())
+            {
+                continue;
+            }
+            raw_candidates.push(CodexCandidate {
+                path: dir.join(name),
+                source: "path-bin",
+            });
+        }
+
+        // 4. Desktop application installations outside MSIX WindowsApps.
         for root in &self.apps {
             if ["ChatGPT.exe", "Codex.exe"]
                 .iter()
-                .any(|name| executable(&root.join(name)))
+                .any(|exe_name| executable(&root.join(exe_name)))
             {
-                candidates.push(root.join("resources/codex.exe"));
-                candidates.push(root.join("resources/codex-cli/bin/codex.exe"));
+                raw_candidates.push(CodexCandidate {
+                    path: root.join("resources/codex.exe"),
+                    source: "desktop-app",
+                });
+                raw_candidates.push(CodexCandidate {
+                    path: root.join("resources/codex-cli/bin/codex.exe"),
+                    source: "desktop-app",
+                });
             }
             for app in ["Codex", "ChatGPT"] {
                 let bundle = root.join(format!("{app}.app"));
                 if codex_bundle_identity(&bundle.join("Contents/Info.plist")) {
-                    candidates.push(bundle.join("Contents/Resources/codex-cli/bin/codex"));
-                    candidates.push(bundle.join("Contents/Resources/codex"));
+                    raw_candidates.push(CodexCandidate {
+                        path: bundle.join("Contents/Resources/codex-cli/bin/codex"),
+                        source: "desktop-app",
+                    });
+                    raw_candidates.push(CodexCandidate {
+                        path: bundle.join("Contents/Resources/codex"),
+                        source: "desktop-app",
+                    });
                 }
                 for folder in [root.join(app), root.join("OpenAI").join(app)] {
-                    candidates.push(folder.join("resources/codex.exe"));
-                    candidates.push(folder.join("resources/codex-cli/bin/codex.exe"));
+                    raw_candidates.push(CodexCandidate {
+                        path: folder.join("resources/codex.exe"),
+                        source: "desktop-app",
+                    });
+                    raw_candidates.push(CodexCandidate {
+                        path: folder.join("resources/codex-cli/bin/codex.exe"),
+                        source: "desktop-app",
+                    });
                 }
             }
         }
-        let name = if cfg!(windows) { "codex.exe" } else { "codex" };
-        candidates.extend(
-            self.bins
-                .iter()
-                // A registered or manually selected Electron desktop folder
-                // can also contain Codex.exe, which is not the CLI interface.
-                .filter(|root| !(cfg!(windows) && root.join("resources").is_dir()))
-                .map(|root| root.join(name)),
-        );
-        candidates.into_iter().find(|path| executable(path))
+
+        // 5. MSIX WindowsApps desktop packages (newest package path first).
+        let mut codex_packages: Vec<&PathBuf> = self
+            .packages
+            .iter()
+            .filter(|(pkg_name, _)| package_client(pkg_name) == Some("codex"))
+            .map(|(_, root)| root)
+            .collect();
+        codex_packages.sort_by(|a, b| b.cmp(a));
+        for root in codex_packages {
+            for base in [root.join("app"), root.clone()] {
+                raw_candidates.push(CodexCandidate {
+                    path: base.join("resources/codex.exe"),
+                    source: "windowsapps-msix",
+                });
+                raw_candidates.push(CodexCandidate {
+                    path: base.join("resources/codex-cli/bin/codex.exe"),
+                    source: "windowsapps-msix",
+                });
+            }
+        }
+
+        let mut seen = HashSet::new();
+        raw_candidates
+            .into_iter()
+            .filter(|candidate| runnable_binary(&candidate.path))
+            .filter(|candidate| seen.insert(normalized_key(&candidate.path)))
+            .collect()
+    }
+
+    /// Locate the highest-priority native account interface shipped with the desktop app or CLI.
+    #[cfg(test)]
+    pub fn codex_executable(&self) -> Option<PathBuf> {
+        self.codex_executables().into_iter().next().map(|c| c.path)
     }
 
     pub fn installed(&self, id: &str) -> bool {
@@ -702,7 +937,8 @@ impl Discovery {
             "deepseek-harness" => (&["DeepSeek Harness", "DSH"], &["dsh"]),
             "zcode" => (&["ZCode"], &["zcode"]),
             "kimi-code" => (&["Kimi Code"], &["kimi"]),
-            "minimax-code" => (&["MiniMax Code"], &["mcode"]),
+            // The desktop app ships as "MiniMax Agent" (global) and "MiniMax" (China).
+            "minimax-code" => (&["MiniMax Code", "MiniMax Agent", "MiniMax"], &["mcode"]),
             "gemini-cli" => (&[], &["gemini"]),
             "qwen-code" => (&["Qwen Code", "Qwen Code Desktop"], &["qwen"]),
             "grok-build" => (&[], &["grok"]),
@@ -1006,8 +1242,41 @@ mod tests {
             },
             true,
         );
-        assert!(discovery.installed("codex"));
-        assert!(discovery.installed("codex-cli"));
+        let refreshed = Discovery::in_home(&f.0);
+        assert!(refreshed.installed("codex"));
+        assert!(refreshed.installed("codex-cli"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_codex_executables_support_npm_vendor_and_manual_app_bundle() {
+        let f = Fixture::new();
+        f.file(
+            ".npm-global/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/codex/codex",
+            true,
+        );
+        f.file(".npm-global/bin/codex", true);
+        let all = Discovery::in_home(&f.0).codex_executables();
+        let sources: Vec<&str> = all.iter().map(|c| c.source).collect();
+        assert_eq!(sources, vec!["npm-vendor", "path-bin"]);
+
+        f.file("Applications/Codex Beta.app/Contents/Resources/codex", true);
+        f.file("Applications/Codex Beta.app/Contents/Info.plist", false);
+        fs::write(
+            f.0.join("Applications/Codex Beta.app/Contents/Info.plist"),
+            "<plist><dict><key>CFBundleIdentifier</key><string>com.openai.codex</string></dict></plist>",
+        )
+        .unwrap();
+        let bundle = f.0.join("Applications/Codex Beta.app");
+        let picked = Discovery::in_home(&f.0)
+            .with_manual_locations(BTreeMap::from([("codex".into(), bundle)]))
+            .codex_executables();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].source, "manual");
+        assert_eq!(
+            picked[0].path,
+            f.0.join("Applications/Codex Beta.app/Contents/Resources/codex")
+        );
     }
 
     #[test]
@@ -1058,6 +1327,45 @@ mod tests {
         );
         discovery.packages[0].0 = "Unrelated.Codex".into();
         assert_eq!(discovery.codex_executable(), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn prefers_user_space_and_npm_vendor_binaries_over_msix_and_skips_zero_byte_aliases() {
+        let f = Fixture::new();
+        f.file("AppData/Local/OpenAI/Codex/bin/v1/codex.exe", true);
+        f.file(
+            "AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex/codex.exe",
+            true,
+        );
+        f.file("msix/codex/app/resources/codex.exe", true);
+        // Simulate a 0-byte WindowsApps App Execution Alias in PATH.
+        let alias = f.0.join("AppData/Local/Microsoft/WindowsApps/codex.exe");
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        fs::write(&alias, b"").unwrap();
+        let mut discovery = Discovery::in_home(&f.0);
+        discovery.bins.push(alias.parent().unwrap().to_path_buf());
+        discovery
+            .packages
+            .push(("OpenAI.Codex".into(), f.0.join("msix/codex")));
+        let all = discovery.codex_executables();
+        let sources: Vec<&str> = all.iter().map(|c| c.source).collect();
+        assert_eq!(
+            sources,
+            vec!["appdata-codex-bin", "npm-vendor", "windowsapps-msix"]
+        );
+        assert!(all.iter().all(|c| c.path != alias));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn manual_codex_binary_file_is_accepted_directly() {
+        let f = Fixture::new();
+        f.file("portable-cli/codex.exe", true);
+        let picked = f.0.join("portable-cli/codex.exe");
+        let discovery = Discovery::for_home(&f.0)
+            .with_manual_locations(BTreeMap::from([("codex".into(), picked.clone())]));
+        assert_eq!(discovery.codex_executable(), Some(picked));
     }
 
     #[test]

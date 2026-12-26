@@ -115,17 +115,24 @@ fn launch_from_explorer(arguments: &str) -> Result<(), String> {
     }
 }
 
-pub(crate) fn detach_normal_launch() -> Result<bool, String> {
-    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+fn should_detach_launch(args: &[std::ffi::OsString], update_handoff: bool) -> bool {
     // Explorer's child may have its own compatibility job. It has already
     // crossed the launcher's boundary and must not hand off repeatedly.
-    if args.iter().any(|arg| arg == "--independent-launch") {
-        return Ok(false);
+    // An update-restarted child owns the startup readiness challenge and PID
+    // tracked by the update helper; handing off via Explorer drops the env vars
+    // and exits early, falsely failing launch_and_confirm().
+    if update_handoff || args.iter().any(|arg| arg == "--independent-launch") {
+        return false;
     }
     // RPC, validation and update helpers retain their explicit process owner.
-    if !(args.is_empty()
-        || args.len() == 1 && (args[0] == "--hidden" || args[0] == "--launch-hidden"))
-    {
+    args.is_empty() || args.len() == 1 && (args[0] == "--hidden" || args[0] == "--launch-hidden")
+}
+
+pub(crate) fn detach_normal_launch() -> Result<bool, String> {
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let update_handoff = std::env::var_os("XWX_DECK_UPDATE_READY_DIR").is_some()
+        || std::env::var_os("XWX_DECK_UPDATE_READY_NONCE").is_some();
+    if !should_detach_launch(&args, update_handoff) {
         return Ok(false);
     }
     if !in_job()? {
@@ -261,5 +268,17 @@ mod tests {
         std::fs::write(root.join("job-closed"), b"closed").unwrap();
         wait(&root.join("survived"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn update_restart_challenge_never_detaches_via_explorer() {
+        let hidden = vec![std::ffi::OsString::from("--launch-hidden")];
+        assert!(should_detach_launch(&[], false));
+        assert!(should_detach_launch(&hidden, false));
+        assert!(!should_detach_launch(&[], true));
+        assert!(!should_detach_launch(&hidden, true));
+        assert!(!should_detach_launch(
+            &[std::ffi::OsString::from("--independent-launch")],
+            false
+        ));
     }
 }

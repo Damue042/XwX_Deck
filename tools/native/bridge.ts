@@ -28,16 +28,17 @@ const methods = [
   'getModelClients', 'addModelClient', 'removeModelClient', 'detectClientInstallations',
   'inspectClientInstallation',
   'getClientRoute', 'setClientRoute',
-  'getOfficialChatgptAccount', 'getOfficialChatgptResetCredits', 'consumeOfficialChatgptResetCredit', 'setSubscriptionRouting', 'refreshSubscriptionUsage', 'getSubscriptionAccounts', 'beginSubscriptionSignIn', 'cancelSubscriptionSignIn', 'connectSubscriptionAccount', 'renameSubscriptionAccount', 'signOutSubscriptionAccount', 'openSubscriptionUsage',
+  'getOfficialChatgptAccount', 'checkOfficialQuotaReminder', 'dismissOfficialQuotaReminder', 'getOfficialChatgptResetCredits', 'consumeOfficialChatgptResetCredit', 'setSubscriptionRouting', 'refreshSubscriptionUsage', 'getSubscriptionAccounts', 'beginSubscriptionSignIn', 'reopenSubscriptionSignInBrowser', 'copySubscriptionSignInUrl', 'chooseOfficialCodexLocation', 'setOfficialCodexLocation', 'cancelSubscriptionSignIn', 'connectSubscriptionAccount', 'renameSubscriptionAccount', 'signOutSubscriptionAccount', 'openSubscriptionUsage',
+  'getDiagnosticPreview', 'saveDiagnosticBundle', 'recordFrontendDiagnostic',
   'getState', 'getTraceStats', 'getUpdateState', 'getClaudeModels', 'getClaudeDesktopSync',
   'getCodexConfig', 'getCodexEnhancements', 'getCompatibleServiceConfig', 'getModelServices',
   'getServiceSwitching', 'setServiceSwitching', 'updateProviderClientModel', 'getProviders', 'saveProvider', 'deleteProvider', 'getConfigurationRemovalImpact', 'removeSubscriptionAccounts', 'switchClientProvider', 'fetchProviderModels',
   'fetchModels', 'validateProvider', 'getClaudeEnvironmentOverrides', 'isChatGptRunning',
   'setTheme', 'setLanguage', 'setAutomaticUpdates', 'setTraceAppearance', 'setTraceStoragePolicy', 'toggleTracing', 'toggleClient',
   'updateCodexConfig', 'setModelService', 'refresh', 'disableBreaksCodex',
-  'minimizeWindow', 'toggleFullscreen', 'toggleMaximize', 'setManagerView', 'closeWindow', 'confirmApplicationExit', 'acknowledgeApplicationResetResult',
-  'moveWindowStart', 'moveWindow', 'moveWindowEnd', 'resizeWindowStart', 'resizeWindowMove', 'resizeWindowEnd',
-  'openSetupWebsite', 'checkForUpdates', 'downloadUpdate', 'restartAndInstall', 'cancelUpdate', 'confirmUpdateStartup',
+  'minimizeWindow', 'toggleFullscreen', 'toggleMaximize', 'closeWindow', 'confirmApplicationExit', 'acknowledgeApplicationResetResult',
+  'moveWindowStart', 'resizeWindowStart',
+  'openSetupWebsite', 'openClientImport', 'checkForUpdates', 'downloadUpdate', 'restartAndInstall', 'cancelUpdate', 'confirmUpdateStartup',
   'setStartupEnabled', 'chooseTraceBackground', 'clearTraceBackground', 'repairApplication', 'migrateWebCryptoKey',
   'repairUnreadableSettings', 'repairInvalidCodexConfiguration', 'repairClientProviderSwitch', 'getBackupHistory', 'openBackupFolder', 'restoreBackup',
   'resetApplication', 'getApplicationResetResult', 'updateCodexEnhancements', 'updateClaudeModels', 'updateClaudeDesktopSync',
@@ -57,28 +58,11 @@ bridge.onShowUpdateDetails = (listener: any) => subscribe('showUpdate', listener
 bridge.getPathForFile = () => ''; // Tauri supplies real paths through its native drag-drop event.
 bridge.onNotice = (listener: any) => subscribe('notice', listener);
 bridge.onClientRouteDisabled = (listener: any) => subscribe('clientRouteDisabled', listener);
+bridge.onOfficialQuotaReminder = (listener: any) => subscribe('officialQuotaReminder', listener);
+bridge.onOfficialQuotaReminderClear = (listener: any) => subscribe('officialQuotaReminderClear', listener);
+bridge.onOfficialQuotaReminderResolved = (listener: any) => subscribe('officialQuotaReminderResolved', listener);
 registerEditionBridge({bridge,rpc,native,subscribe,publish});
 (window as any).xwxDeck = bridge;
-let lastSubscriptionNotice = 0;
-let noticesInitialized = false;
-let checkingNotices = false;
-void rpc('getSubscriptionNotices').then(notices => {
-  lastSubscriptionNotice = Math.max(0, ...notices.map((notice: any) => notice.id));
-  noticesInitialized = true;
-}).catch(() => { noticesInitialized = true; });
-setInterval(() => {
-  if (document.visibilityState !== 'visible' || checkingNotices) return;
-  checkingNotices = true;
-  void rpc('getSubscriptionNotices').then(notices => {
-    for (const notice of notices) {
-      if (notice.id > lastSubscriptionNotice) {
-        lastSubscriptionNotice = notice.id;
-        if (noticesInitialized) publish('notice', { message: notice.message, type: 'info' });
-      }
-    }
-    noticesInitialized = true;
-  }).catch(() => undefined).finally(() => { checkingNotices = false; });
-}, 2000);
 native.event.listen('pilot-metadata', () => window.dispatchEvent(new CustomEvent('xwxdeck:metadata-changed')));
 native.event.listen('pilot-exit-requested', () => window.dispatchEvent(new Event('xwxdeck:request-exit')));
 native.event.listen('pilot-trace-action', (event: any) => {
@@ -86,6 +70,10 @@ native.event.listen('pilot-trace-action', (event: any) => {
 });
 native.event.listen('pilot-notice', (event: any) => publish('notice', event.payload));
 native.event.listen('pilot-client-route-disabled', (event: any) => publish('clientRouteDisabled', event.payload));
+native.event.listen('pilot-official-quota-reminder', (event: any) => publish('officialQuotaReminder', event.payload));
+native.event.listen('pilot-official-quota-reminder-clear', () => publish('officialQuotaReminderClear', undefined));
+native.event.listen('pilot-official-quota-reminder-resolved', (event: any) => publish('officialQuotaReminderResolved', event.payload));
+native.event.listen('pilot-official-quota-reminder-open-models', () => window.dispatchEvent(new CustomEvent('xwxdeck:select-model-client', { detail: 'codex' })));
 native.event.listen('pilot-state', (event: any) => publish('state', event.payload));
 native.event.listen('pilot-update', (event: any) => publish('update', event.payload));
 native.event.listen('pilot-window', (event: any) => { windowState = event.payload; publish('window', windowState); });

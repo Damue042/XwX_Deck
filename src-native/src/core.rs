@@ -46,6 +46,16 @@ mod official_usage_cache;
 pub(crate) fn is_imported_subscription(id: &str) -> bool {
     imported_subscriptions::is_imported(id)
 }
+#[path = "app_diagnostics.rs"]
+pub(crate) mod app_diagnostics;
+#[allow(dead_code)]
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    write(path, content)
+}
+#[allow(dead_code)]
+pub(crate) fn device_id(root: &Path) -> String {
+    app_diagnostics::device_id(root)
+}
 #[path = "continuation.rs"]
 mod continuation;
 #[path = "conversation_identity.rs"]
@@ -80,6 +90,10 @@ mod history;
 mod image_limits;
 #[path = "ingress.rs"]
 mod ingress;
+#[path = "kiro_accounts.rs"]
+mod kiro_accounts;
+#[path = "kiro_protocol.rs"]
+mod kiro_protocol;
 #[path = "legacy_codex.rs"]
 mod legacy_codex;
 #[path = "legacy_helper.rs"]
@@ -98,6 +112,9 @@ pub(crate) mod native_auth;
 mod official_accounts;
 #[path = "official_chatgpt.rs"]
 mod official_chatgpt;
+pub(crate) fn official_quota_disabled_copy(language: &str) -> (&'static str, &'static str) {
+    official_chatgpt::disabled_copy(language)
+}
 #[path = "portable_summary.rs"]
 mod portable_summary;
 #[path = "prompt_cache.rs"]
@@ -268,6 +285,20 @@ struct ManagedClientRoutes {
     codex_official: bool,
     claude_path: PathBuf,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteScope {
+    All,
+    CodexOnly,
+    ClaudeOnly,
+}
+impl RouteScope {
+    fn touches_codex(self) -> bool {
+        !matches!(self, Self::ClaudeOnly)
+    }
+    fn touches_claude(self) -> bool {
+        !matches!(self, Self::CodexOnly)
+    }
+}
 struct Gateway {
     activity: Arc<request_activity::Activity>,
     routes: Arc<std::sync::RwLock<Route>>,
@@ -281,6 +312,13 @@ struct Gateway {
     codex_managed: bool,
     codex_official: bool,
     cancel: tokio::sync::watch::Sender<bool>,
+    route_version: tokio::sync::watch::Sender<u64>,
+}
+impl Gateway {
+    fn bump_routes(&self) {
+        let next = self.route_version.borrow().wrapping_add(1);
+        let _ = self.route_version.send(next);
+    }
 }
 #[derive(Clone)]
 struct Route {
@@ -303,6 +341,7 @@ struct Route {
     store: storage::Store,
     root: PathBuf,
     cancel: tokio::sync::watch::Receiver<bool>,
+    route_version: tokio::sync::watch::Receiver<u64>,
     codex_home: PathBuf,
 }
 async fn forward_with_desktop_partition(
@@ -336,6 +375,19 @@ impl Drop for Dashboard {
         self.task.abort();
     }
 }
+struct CachedBackground {
+    name: String,
+    len: u64,
+    modified: Option<SystemTime>,
+    url: String,
+}
+struct CachedConfigError {
+    path: PathBuf,
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    error: Option<String>,
+}
 pub struct Pilot {
     reset_pending: bool,
     catalog_generation: u64,
@@ -347,6 +399,7 @@ pub struct Pilot {
     settings: Settings,
     gateway: Option<Gateway>,
     count: Arc<AtomicU64>,
+    activity_sequence: Arc<AtomicU64>,
     lock: fs::File,
     store: storage::Store,
     dashboard: Option<Dashboard>,
@@ -357,8 +410,11 @@ pub struct Pilot {
     recovery_problem: Option<String>,
     renderer_preferences_problem: Option<String>,
     updates: updates::Updates,
+    app_diagnostics: app_diagnostics::Log,
     extension: extension::State,
     metadata: metadata::Metadata,
+    background_cache: std::sync::Mutex<Option<CachedBackground>>,
+    config_error_cache: std::sync::Mutex<Option<CachedConfigError>>,
 }
 pub type Shared = Arc<Mutex<Pilot>>;
 pub(crate) fn admit_rpc(method: &str) -> Result<application_reset::RpcGuard> {
@@ -372,6 +428,9 @@ pub(crate) fn pending_reset(root: &Path) -> Result<Option<PathBuf>> {
 }
 pub(crate) fn resume_reset(path: &Path) -> Result<()> {
     application_reset::resume(path)
+}
+pub(crate) fn reset_committed() -> bool {
+    application_reset::reset_committed()
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
@@ -777,6 +836,73 @@ impl Pilot {
             self.data_root(),
         )
     }
+    pub fn official_quota_reminder_target(
+        &self,
+    ) -> Option<(official_chatgpt::ReadAccount, String)> {
+        if !self.preserve_official_login() || self.auth_mode() != "chatgpt" {
+            return None;
+        }
+        let provider = self.selected().filter(|p| {
+            !p.official
+                && !self.codex_native_official(p)
+                && !official_accounts::is_official(&p.subscription_account_id)
+        })?;
+        Some((self.official_chatgpt_job(), provider.display_name.clone()))
+    }
+    pub fn evaluate_official_quota_reminder(
+        &self,
+        account: &Value,
+        record_reminded: bool,
+        force_include_reminded: bool,
+    ) -> Value {
+        let Some((_, provider_name)) = self.official_quota_reminder_target() else {
+            return json!({"eligible":false,"exhausted":false,"shouldRemind":false,"alreadyReminded":false,"reminder":Value::Null});
+        };
+        let now_sec = (millis() / 1000) as u64;
+        let Some((account_key, reset_at)) = official_chatgpt::evaluate_exhaustion(account, now_sec)
+        else {
+            return json!({"eligible":true,"exhausted":false,"shouldRemind":false,"alreadyReminded":false,"reminder":Value::Null});
+        };
+        let root = self.data_root();
+        let already_reminded =
+            official_chatgpt::is_cycle_reminded(&root, &account_key, reset_at, now_sec);
+        let should_remind = !already_reminded;
+        if record_reminded && should_remind {
+            official_chatgpt::mark_cycle_reminded(&root, &account_key, reset_at, now_sec, false);
+        }
+        let language = self
+            .settings
+            .language
+            .clone()
+            .unwrap_or_else(crate::language::system_language);
+        let reminder = if should_remind || force_include_reminded {
+            official_chatgpt::reminder_payload(&account_key, reset_at, &provider_name, &language)
+        } else {
+            Value::Null
+        };
+        json!({
+            "eligible": true,
+            "exhausted": true,
+            "shouldRemind": should_remind,
+            "alreadyReminded": already_reminded,
+            "reminder": reminder,
+        })
+    }
+    pub fn mark_official_quota_reminded(
+        &self,
+        account_key: &str,
+        reset_at: Option<u64>,
+        dismissed: bool,
+    ) {
+        let now_sec = (millis() / 1000) as u64;
+        official_chatgpt::mark_cycle_reminded(
+            &self.data_root(),
+            account_key,
+            reset_at,
+            now_sec,
+            dismissed,
+        );
+    }
     pub fn validation_job(&self, input: &Value) -> Result<(PathBuf, Provider, Option<String>)> {
         let provider = self
             .settings
@@ -852,10 +978,8 @@ impl Pilot {
         }
     }
     fn inspect_client_installation(&self, id: &str, location: &str) -> Result<PathBuf> {
-        let catalog: Value = serde_json::from_str(include_str!(
-            "../../test-results/native-assets/clients.json"
-        ))
-        .map_err(err)?;
+        let catalog: Value =
+            serde_json::from_str(crate::embedded_assets::clients()?).map_err(err)?;
         let id = client_installations::canonical_id(id);
         if !catalog.as_array().is_some_and(|rows| {
             rows.iter()
@@ -865,7 +989,7 @@ impl Pilot {
         }
         let path = PathBuf::from(location);
         if !path.is_absolute() || !path.is_dir() {
-            return Err("请选择客户端的安装目录".into());
+            return Err("请选择已安装的客户端目录".into());
         }
         let path = std::fs::canonicalize(path).map_err(err)?;
         if self.isolated && !path.starts_with(std::fs::canonicalize(&self.root).map_err(err)?) {
@@ -873,7 +997,7 @@ impl Pilot {
         }
         let discovery = client_installations::Discovery::for_location(&path);
         if !discovery.installed(id) {
-            return Err("所选位置未找到对应客户端，请选择其安装目录".into());
+            return Err("所选目录未找到对应客户端，请选择已安装的客户端目录".into());
         }
         if !discovery.management_supported(id) {
             return Err("所选客户端版本不支持模型配置，请更新后重试".into());
@@ -922,6 +1046,9 @@ impl Pilot {
     }
     pub fn open(root: PathBuf) -> Result<Shared> {
         let isolated = std::env::args().any(|a| a == "--pilot-root");
+        Self::open_with_isolation(root, isolated)
+    }
+    fn open_with_isolation(root: PathBuf, isolated: bool) -> Result<Shared> {
         // Isolated verification never discovers live client configuration.
         if !root.is_absolute()
             || root
@@ -1037,6 +1164,12 @@ impl Pilot {
             None => (Settings::fresh(), None),
         };
         let trace_root = Self::directory(&root, &settings.trace_root, "traces")?;
+        let initial_log_root = if settings.log_root.is_empty() {
+            root.join("logs")
+        } else {
+            PathBuf::from(&settings.log_root)
+        };
+        let app_diagnostics = app_diagnostics::Log::new(initial_log_root);
         let store = storage::TraceStore::open_background(
             trace_root,
             (settings.trace_warning_gb * 1024.0f64.powi(3)) as u64,
@@ -1059,8 +1192,9 @@ impl Pilot {
             catalog_generation: 0,
             catalog_repair_generation: 0,
             state_revision: std::sync::Mutex::new((0, Value::Null)),
-            subscriptions: subscriptions::Accounts::open(&root, isolated)?,
+            subscriptions: subscriptions::Accounts::open(&root, isolated, app_diagnostics.clone())?,
             updates: updates::Updates::new(root.clone()),
+            app_diagnostics,
             extension: extension::State::new(&root, isolated),
             metadata: metadata::Metadata::new(root.clone(), isolated)?,
             root,
@@ -1068,6 +1202,7 @@ impl Pilot {
             settings,
             gateway: None,
             count: Arc::new(AtomicU64::new(0)),
+            activity_sequence: Arc::new(AtomicU64::new(0)),
             lock,
             store,
             dashboard: None,
@@ -1077,6 +1212,8 @@ impl Pilot {
             settings_problem,
             recovery_problem: None,
             renderer_preferences_problem: None,
+            background_cache: std::sync::Mutex::new(None),
+            config_error_cache: std::sync::Mutex::new(None),
         };
         pilot.recovery_problem = pilot.recover_runtime().err();
         if let Err(error) = pilot.prepare_desktop_partition() {
@@ -1097,6 +1234,9 @@ impl Pilot {
     }
     pub fn data_root(&self) -> PathBuf {
         self.root.clone()
+    }
+    pub fn subscription_notices(&self) -> tokio::sync::broadcast::Receiver<Value> {
+        self.subscriptions.pool.subscribe_notices()
     }
     pub fn renderer_preferences_context(&self) -> (PathBuf, Vec<String>) {
         (
@@ -1132,6 +1272,343 @@ impl Pilot {
         } else {
             PathBuf::from(&self.settings.log_root)
         }
+    }
+    pub fn device_id(&self) -> String {
+        app_diagnostics::device_id(&self.root)
+    }
+    pub fn record_rpc_error(&self, method: &str, error: &str) {
+        self.app_diagnostics
+            .record("rpc", method, "error", error, json!({ "method": method }));
+    }
+    fn redacted_provider_summary(provider: &Provider) -> Value {
+        json!({
+            "id": provider.id,
+            "displayName": app_diagnostics::redact_text(&provider.display_name),
+            "preset": provider.provider_preset,
+            "adapter": provider.adapter,
+            "host": app_diagnostics::redact_host(&provider.base_url),
+            "apiFormat": provider.codex_api_format,
+            "hasToken": !provider.bearer_token.trim().is_empty(),
+            "isSubscription": !provider.subscription_account_id.is_empty(),
+            "codexModel": provider.codex_model,
+            "claudeModels": provider.claude_models,
+        })
+    }
+    pub fn diagnostic_bundle(&self, context: Value) -> Value {
+        let update_state = self.updates.state();
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        };
+        let portable = update_state["portable"] == true;
+        let sanitized_update = json!({
+            "status": update_state["status"],
+            "currentVersion": update_state["currentVersion"],
+            "targetVersion": update_state["targetVersion"],
+            "channel": update_state["channel"],
+            "portable": portable,
+            "error": update_state["error"].as_str().map(app_diagnostics::redact_text),
+            "lastInstallError": update_state["lastInstallError"].as_str().map(app_diagnostics::redact_text),
+        });
+        let (sessions, traces, storage_bytes, retention_notice, read_problem) = {
+            let store = self.store.lock().unwrap();
+            let (sessions, traces, bytes) = store.totals();
+            (
+                sessions,
+                traces,
+                bytes,
+                store.retention_notice.clone(),
+                store.read_problem.clone(),
+            )
+        };
+        let config_error = self.cached_config_error();
+        let post_stop_warning = self
+            .settings
+            .other
+            .get("postStopWarning")
+            .and_then(Value::as_str)
+            .map(app_diagnostics::redact_text);
+        let claude_desktop_sync_warning = self.settings.claude_desktop["syncWarning"]
+            .as_str()
+            .map(app_diagnostics::redact_text);
+        let mut problems = serde_json::Map::new();
+        for (key, value) in [
+            (
+                "settingsProblem",
+                self.settings_problem
+                    .as_deref()
+                    .map(app_diagnostics::redact_text),
+            ),
+            (
+                "recoveryProblem",
+                self.recovery_problem
+                    .as_deref()
+                    .map(app_diagnostics::redact_text),
+            ),
+            (
+                "rendererPreferencesProblem",
+                self.renderer_preferences_problem
+                    .as_deref()
+                    .map(app_diagnostics::redact_text),
+            ),
+            ("postStopWarning", post_stop_warning),
+            ("claudeDesktopSyncWarning", claude_desktop_sync_warning),
+            (
+                "storeReadProblem",
+                read_problem.as_deref().map(app_diagnostics::redact_text),
+            ),
+            (
+                "traceStorageNotice",
+                retention_notice
+                    .as_deref()
+                    .map(app_diagnostics::redact_text),
+            ),
+            (
+                "configError",
+                config_error.as_deref().map(app_diagnostics::redact_text),
+            ),
+        ] {
+            if let Some(text) = value.filter(|s| !s.trim().is_empty()) {
+                problems.insert(key.into(), json!(text));
+            }
+        }
+        let last_error = self
+            .recovery_problem
+            .as_deref()
+            .or(self.settings_problem.as_deref())
+            .or(self.renderer_preferences_problem.as_deref())
+            .or(read_problem.as_deref())
+            .or(config_error.as_deref())
+            .map(app_diagnostics::redact_text);
+        let active = self.gateway.is_some();
+        let mut clients = vec![
+            json!({
+                "id": "claude-cli",
+                "label": "Claude",
+                "enabled": self.client_enabled("claude"),
+                "status": if self.gateway.as_ref().is_some_and(|g| g.claude.is_some()) { "taken" } else { "idle" },
+            }),
+            json!({
+                "id": "codex-cli",
+                "label": "ChatGPT",
+                "enabled": self.client_enabled("codex"),
+                "status": if self.gateway.as_ref().is_some_and(|g| g.codex_managed) { "taken" } else { "idle" },
+            }),
+        ];
+        let routes = self.generic_routes();
+        let mut generic_active = serde_json::Map::new();
+        for (id, v) in self
+            .settings
+            .other
+            .get("clientRoutes")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let enabled = v["enabled"] != false;
+            let automatic = client_wiring::automatic_client(id);
+            let listening = active && routes.contains_key(id);
+            let wired = listening
+                && (!automatic || self.root.join(format!("client-wiring-{id}.json")).exists());
+            let skipped = listening && automatic && !wired;
+            clients.push(json!({
+                "id": id,
+                "label": ingress::label(id),
+                "enabled": enabled,
+                "status": if !enabled { "off" } else if skipped { "skipped" } else if wired { "taken" } else { "idle" },
+            }));
+            let provider = self
+                .settings
+                .connections
+                .iter()
+                .find(|p| p.id == text(v, "providerId"));
+            generic_active.insert(
+                id.clone(),
+                json!({
+                    "enabled": enabled,
+                    "providerId": text(v, "providerId"),
+                    "displayName": provider.map(|p| app_diagnostics::redact_text(&p.display_name)),
+                    "preset": provider.map(|p| p.provider_preset.as_str()),
+                    "host": provider.and_then(|p| app_diagnostics::redact_host(&p.base_url)),
+                    "model": text(v, "model"),
+                }),
+            );
+        }
+        let codex_selected = self.selected_for("codex").map(|p| {
+            let mut summary = Self::redacted_provider_summary(p);
+            summary["enabled"] = json!(self.client_enabled("codex"));
+            summary
+        });
+        let claude_selected = self.selected_for("claude").map(|p| {
+            let mut summary = Self::redacted_provider_summary(p);
+            summary["enabled"] = json!(self.client_enabled("claude"));
+            summary
+        });
+        let active_routes = json!({
+            "codex": codex_selected.unwrap_or_else(|| json!({
+                "official": true,
+                "enabled": self.client_enabled("codex"),
+                "model": self.settings.codex_models["official"],
+            })),
+            "claude": claude_selected.unwrap_or_else(|| json!({
+                "official": true,
+                "enabled": self.client_enabled("claude"),
+                "claudeModels": self.settings.claude_models,
+            })),
+            "generic": generic_active,
+        });
+        let providers: Vec<Value> = self
+            .settings
+            .connections
+            .iter()
+            .map(Self::redacted_provider_summary)
+            .collect();
+        let switching = self.settings.other.get("serviceSwitching");
+        let switching_summary = |client: &str| {
+            let entry = switching.and_then(|s| s.get(client));
+            json!({
+                "enabled": entry.and_then(|e| e.get("enabled")).and_then(Value::as_bool).unwrap_or(false),
+                "fallbackCount": entry
+                    .and_then(|e| e.get("services"))
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len),
+            })
+        };
+        let channel = crate::edition::ops_update_channel(&self.root);
+        let ops_configured = crate::edition::ops_configured(&self.root);
+        let codex_candidates = self.subscriptions.official_candidate_diagnostics();
+        let proxy_vars = app_diagnostics::proxy_env_summary();
+        json!({
+            "schemaVersion": 1,
+            "generatedAt": storage::iso(millis()),
+            "deviceId": self.device_id(),
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "platform": platform,
+            "arch": arch,
+            "portable": portable,
+            "osVersion": app_diagnostics::os_version(),
+            "updateChannel": channel,
+            "opsConfigured": ops_configured,
+            "traceActive": active,
+            "modelClients": self.model_clients(),
+            "runtime": {
+                "traceActive": active,
+                "gatewayPort": self.gateway.as_ref().map(|g| g.port),
+                "activeRequests": self.gateway.as_ref().map(|g| g.activity.count()).unwrap_or(0),
+                "waitingTools": self.gateway.as_ref().map(|g| g.activity.waiting_tools()).unwrap_or(0),
+                "readiness": {
+                    "proxyListening": active,
+                    "claudeConfigReady": self.gateway.as_ref().is_some_and(|g| g.claude.is_some()),
+                    "codexConfigReady": self.gateway.as_ref().is_some_and(|g| g.codex_managed),
+                },
+                "sessions": sessions,
+                "traces": traces,
+                "storageBytes": storage_bytes,
+                "storageText": format_bytes(storage_bytes),
+                "traceUsageOnly": self.settings.trace_usage_only(),
+                "traceDetailLimitGB": self.settings.trace_detail_limit_gb(),
+                "traceAutoCleanup": self.settings.trace_auto_cleanup,
+                "language": self.settings.language.clone().unwrap_or_else(crate::language::system_language),
+                "theme": self.settings.theme,
+                "automaticUpdates": self.settings.automatic_updates,
+                "startupEnabled": self.settings.startup_enabled,
+                "isolated": self.isolated,
+                "directories": {
+                    "dataRoot": app_diagnostics::redact_path(&self.root),
+                    "traceRoot": app_diagnostics::redact_path(&self.trace_root()),
+                    "logRoot": app_diagnostics::redact_path(&self.log_root()),
+                },
+                "problems": problems,
+            },
+            "clients": clients,
+            "activeRoutes": active_routes,
+            "providers": providers,
+            "features": {
+                "preserveOfficialLogin": self.settings.codex_enhancements["preserveOfficialLogin"] != false,
+                "unifySessionHistory": self.settings.codex_enhancements["unifySessionHistory"] == true,
+                "pendingHistoryRestore": self.settings.codex_enhancements["pendingHistoryRestore"] == true,
+                "claudeDesktopSync": self.settings.claude_desktop["syncEnabled"] == true,
+                "serviceSwitching": {
+                    "codex": switching_summary("codex"),
+                    "claude": switching_summary("claude"),
+                },
+            },
+            "environment": {
+                "proxyVars": proxy_vars,
+                "codexCandidateCount": codex_candidates.len(),
+            },
+            "codexCandidates": codex_candidates,
+            "updateState": sanitized_update,
+            "lastError": last_error,
+            "context": app_diagnostics::redact_value(context),
+            "recentEvents": self.app_diagnostics.recent_events(80),
+            "recentUpstreamErrors": self.app_diagnostics.recent_upstream_errors(40),
+        })
+    }
+    pub fn set_official_codex_location(&mut self, location: Option<&str>) -> Result<Value> {
+        let mut locations = self
+            .settings
+            .other
+            .get("clientInstallationLocations")
+            .cloned()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let saved_location = match location.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let candidate = PathBuf::from(raw);
+                if !candidate.is_absolute() || (!candidate.is_dir() && !candidate.is_file()) {
+                    return Err("请选择有效的 Codex 安装目录或 codex 可执行文件".into());
+                }
+                if self.isolated {
+                    let allowed = candidate
+                        .canonicalize()
+                        .ok()
+                        .zip(self.root.canonicalize().ok())
+                        .is_some_and(|(path, root)| path.starts_with(root));
+                    if !allowed {
+                        return Err("隔离模式下只能选择隔离目录内的程序位置".into());
+                    }
+                }
+                let mut probe = std::collections::BTreeMap::new();
+                probe.insert("codex".to_owned(), candidate.clone());
+                let found = client_installations::Discovery::for_home(&self.root)
+                    .with_manual_locations(probe)
+                    .codex_executables();
+                if found.is_empty() {
+                    return Err(
+                        "所选位置未找到可用的 Codex 命令行接口（codex.exe / resources/codex.exe），请勿直接选择 ChatGPT.exe 界面程序"
+                            .into(),
+                    );
+                }
+                let normalized = candidate.to_string_lossy().into_owned();
+                locations["codex"] = json!(normalized);
+                self.app_diagnostics.record(
+                    "official-auth",
+                    "manual_codex_location_set",
+                    "info",
+                    "已手动设置 Codex 官方账号接口位置",
+                    json!({"location": app_diagnostics::redact_path(&candidate)}),
+                );
+                Some(normalized)
+            }
+            None => {
+                locations.as_object_mut().unwrap().remove("codex");
+                None
+            }
+        };
+        self.settings
+            .other
+            .insert("clientInstallationLocations".into(), locations);
+        self.persist()?;
+        Ok(json!({ "location": saved_location }))
     }
     fn default_claude_dir(&self) -> PathBuf {
         self.resolve_claude_directory("")
@@ -1171,7 +1648,15 @@ impl Pilot {
                 .unwrap_or_else(|| Self::home().join(".codex"))
         }
     }
-    fn config_path(&self) -> PathBuf {
+    #[allow(dead_code)]
+    pub(crate) fn codex_feedback_files(&self) -> Option<Vec<PathBuf>> {
+        let store = self.store.lock().ok()?;
+        if store.usage_only || store.limit == 0 || store.read_problem.is_some() {
+            return None;
+        }
+        Some(store.recent_codex_files())
+    }
+    pub(crate) fn config_path(&self) -> PathBuf {
         self.codex_home().join("config.toml")
     }
     fn config(&self) -> Result<DocumentMut> {
@@ -1230,16 +1715,18 @@ impl Pilot {
     pub fn trace_resource_counts(&self) -> Result<Value> {
         Ok(self.store.lock().map_err(err)?.resource_counts())
     }
-    pub fn nightly_eligible(&self) -> bool {
+    pub fn automatic_update_eligible(&self) -> bool {
         if !self.settings.automatic_updates {
             return false;
         }
         let state = self.updates.state();
-        read(&self.root.join("declined-update.json"))
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .is_none_or(|v| v["version"] != state["targetVersion"])
+        !self.updates.is_declined(text(&state, "targetVersion"))
+    }
+    pub fn request_busy(&self) -> bool {
+        self.gateway.as_ref().is_some_and(|g| g.activity.busy())
+    }
+    pub fn activity_sequence(&self) -> u64 {
+        self.activity_sequence.load(Ordering::Relaxed)
     }
     async fn providers(&self) -> Value {
         // Keep saved models and explicit selections, but do not offer an API
@@ -1269,19 +1756,64 @@ impl Pilot {
         }
         json!({"version":1,"identityVersion":2,"connections":connections,"selected":self.settings.selected,"active":self.settings.selected,"warning":self.settings_problem})
     }
+    fn cached_config_error(&self) -> Option<String> {
+        let path = self.config_path();
+        let meta = fs::symlink_metadata(&path).ok();
+        let exists = meta.is_some();
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta.as_ref().and_then(|m| m.modified().ok());
+        let stable = !exists
+            || modified
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .is_some_and(|age| age > Duration::from_secs(1));
+        if stable {
+            if let Ok(guard) = self.config_error_cache.lock() {
+                if let Some(entry) = guard.as_ref() {
+                    if entry.path == path
+                        && entry.exists == exists
+                        && entry.len == len
+                        && entry.modified == modified
+                    {
+                        return entry.error.clone();
+                    }
+                }
+            }
+        }
+        let error = self.config().err();
+        if let Ok(mut guard) = self.config_error_cache.lock() {
+            *guard = Some(CachedConfigError {
+                path,
+                exists,
+                len,
+                modified,
+                error: error.clone(),
+            });
+        }
+        error
+    }
     pub fn state(&self) -> Value {
         let active = self.gateway.is_some();
-        let (sessions, count, bytes) = self.store.lock().unwrap().totals();
-        let history_revision = self.store.lock().unwrap().history_revision;
+        let (sessions, count, bytes, history_revision, retention_notice, read_problem) = {
+            let store = self.store.lock().unwrap();
+            let (sessions, count, bytes) = store.totals();
+            (
+                sessions,
+                count,
+                bytes,
+                store.history_revision,
+                store.retention_notice.clone(),
+                store.read_problem.clone(),
+            )
+        };
         let mut state = json!({"waitingTools":self.gateway.as_ref().map(|g|g.activity.waiting_tools()).unwrap_or(0),"activeRequests":self.gateway.as_ref().map(|g|g.activity.count()).unwrap_or(0),"tracingEnabled":active,"readiness":{"startupPhase":"ready","proxyListening":active,"recordingEnabled":active,"claudeConfigReady":self.gateway.as_ref().is_some_and(|g|g.claude.is_some()),"claudeRouteReady":self.gateway.as_ref().is_some_and(|g|g.claude.is_some()),"codexConfigReady":self.gateway.as_ref().is_some_and(|g|g.codex_managed),"codexRouteReady":self.gateway.as_ref().is_some_and(|g|g.codex_managed),"codexGatewayEnabled":self.gateway.as_ref().is_some_and(|g|g.codex_managed)},
           "applicationResetArchives":true,
           "traceHistoryRevision":history_revision,
           "localBaseUrl":self.gateway.as_ref().map(|g|format!("http://127.0.0.1:{}",g.port)),"traceRoot":self.trace_root(),"logRoot":self.log_root(),"claudeConfigDir":self.claude_dir(),"claudeConfigPath":self.claude_path(),
           "backgroundGatewayActive":active,"backgroundGatewayAction":if active {Some("close")} else {None},"chatGptRestartRecommended":false,
-          "codexModelCatalogManaged":self.client_enabled("codex")&&self.selected().is_some_and(|p|p.subscription_account_id.is_empty()),
-          "sessions":sessions,"traces":count,"storageText":format_bytes(bytes),"traceStorageBytes":bytes,"traceWarningGB":self.settings.trace_warning_gb,"traceUsageOnly":self.settings.trace_usage_only(),"traceDetailLimitGB":self.settings.trace_detail_limit_gb(),"traceAutoCleanup":self.settings.trace_auto_cleanup,"traceStorageNotice":self.store.lock().unwrap().retention_notice,
+          "codexModelCatalogManaged":self.client_enabled("codex")&&self.selected().is_some_and(publishes_codex_catalog),
+          "sessions":sessions,"traces":count,"storageText":format_bytes(bytes),"traceStorageBytes":bytes,"traceWarningGB":self.settings.trace_warning_gb,"traceUsageOnly":self.settings.trace_usage_only(),"traceDetailLimitGB":self.settings.trace_detail_limit_gb(),"traceAutoCleanup":self.settings.trace_auto_cleanup,"traceStorageNotice":retention_notice,
           "clients":[{"id":"claude-cli","label":"Claude","enabled":self.client_enabled("claude"),"status":if self.gateway.as_ref().is_some_and(|g|g.claude.is_some()){"taken"}else{"idle"},"statusText":if self.gateway.as_ref().is_some_and(|g|g.claude.is_some()){"追踪中"}else{"待命"},"detail":if self.gateway.as_ref().is_some_and(|g|g.claude.is_some()){"客户端请求正在追踪"}else{"客户端直连"}},{"id":"codex-cli","label":"ChatGPT","enabled":self.client_enabled("codex"),"status":if self.gateway.as_ref().is_some_and(|g|g.codex_managed){"taken"}else{"idle"},"statusText":if self.gateway.as_ref().is_some_and(|g|g.codex_managed){"追踪中"}else{"待命"},"detail":if self.gateway.as_ref().is_some_and(|g|g.codex_managed){"客户端请求正在追踪"}else{"客户端直连"}}],
-          "metadata":self.metadata.state(),"lastError":self.settings_problem.clone().or_else(||self.recovery_problem.clone()).or_else(||self.renderer_preferences_problem.clone()).or_else(||self.settings.other.get("postStopWarning").and_then(Value::as_str).map(str::to_string)).or_else(||self.settings.claude_desktop["syncWarning"].as_str().map(str::to_string)).or_else(||self.store.lock().unwrap().read_problem.clone()).or_else(||self.config().err()),"theme":self.settings.theme,"language":self.settings.language.clone().unwrap_or_else(crate::language::system_language),"automaticUpdates":self.settings.automatic_updates,"traceAppearance":self.trace_appearance(),"startup":{"enabled":self.settings.startup_enabled,"desiredEnabled":self.settings.startup_enabled,"supported":!self.isolated&&cfg!(any(target_os="macos",target_os="windows")),"launchHidden":true,"warning":if self.isolated {Some("隔离验证不注册系统登录项")}else{None}},"update":self.update_state()});
+          "metadata":self.metadata.state(),"lastError":self.settings_problem.clone().or_else(||self.recovery_problem.clone()).or_else(||self.renderer_preferences_problem.clone()).or_else(||self.settings.other.get("postStopWarning").and_then(Value::as_str).map(str::to_string)).or_else(||self.settings.claude_desktop["syncWarning"].as_str().map(str::to_string)).or(read_problem).or_else(||self.cached_config_error()),"theme":self.settings.theme,"language":self.settings.language.clone().unwrap_or_else(crate::language::system_language),"automaticUpdates":self.settings.automatic_updates,"traceAppearance":self.trace_appearance(),"startup":{"enabled":self.settings.startup_enabled,"desiredEnabled":self.settings.startup_enabled,"supported":!self.isolated&&cfg!(any(target_os="macos",target_os="windows")),"launchHidden":true,"warning":if self.isolated {Some("隔离验证不注册系统登录项")}else{None}},"update":self.update_state()});
         if let Some(rows) = state["clients"].as_array_mut() {
             let routes = self.generic_routes();
             for (id, v) in self
@@ -1328,6 +1860,31 @@ impl Pilot {
             }
             state["revision"] = json!(revision.0);
         }
+        state
+    }
+    pub fn state_revision(&self) -> u64 {
+        self.state_revision.lock().map(|r| r.0).unwrap_or(0)
+    }
+    pub fn omit_cached_background(state: &mut Value) {
+        if let Some(appearance) = state
+            .get_mut("traceAppearance")
+            .and_then(Value::as_object_mut)
+        {
+            if appearance
+                .get("customImageUrl")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                appearance.remove("customImageUrl");
+                appearance.insert("customImageUnchanged".into(), json!(true));
+            }
+        }
+    }
+    /// Lightweight state broadcast for Trace capture events: omits multi-MB
+    /// Base64 custom background payloads already cached in the renderer.
+    pub fn state_for_capture(&self) -> Value {
+        let mut state = self.state();
+        Self::omit_cached_background(&mut state);
         state
     }
     fn owns_codex_resume_alias(&self, current: &DocumentMut) -> Result<bool> {
@@ -1380,12 +1937,13 @@ impl Pilot {
             })
             .unwrap_or("");
         let selected = self.selected();
+        let codex_trace_active = self.gateway.as_ref().is_some_and(|g| g.codex_managed);
         let using_selected = selected.is_some_and(|p| {
-            provider == "xwx_deck" && self.active()
+            provider == "xwx_deck" && codex_trace_active
                 || provider == "openai"
                     && self.preserve_official_login()
                     && !self.codex_native_official(p)
-                    && self.active()
+                    && codex_trace_active
                 || !self.needs_gateway(p, "codex")
                     && (provider == p.codex_provider_id
                         || provider == p.id
@@ -1432,7 +1990,7 @@ impl Pilot {
         Ok(extension::codex_snapshot(
             json!({"traceRequired":route["traceRequired"],"traceRequirementReason":route["reason"],"directSupported":route["directSupported"],"model":route["model"],"wire":route["wire"],"configPath":self.config_path(),"authPath":self.codex_home().join("auth.json"),"exists":self.config_path().exists(),"mode":if using_selected{"compatible"}else{"official"},"authMode":self.auth_mode(),"activeProvider":provider,"activeBaseUrl":base,"officialModel":if !using_selected{model}else{""},"modelCatalogSource":if d.get("model_catalog_json").and_then(Item::as_str).is_some_and(|p|Path::new(p)==self.codex_home().join(crate::edition::config::CATALOG_FILE)){"compatible"}else{"none"},"configOwnership":if !self.config_path().exists() || owned_provider {"deck"} else {"external"},
           "modelContextWindow":if selected_native_official {d.get("model_context_window").and_then(Item::as_integer).and_then(|n|u64::try_from(n).ok()).filter(|n|*n>0)}else{selected.map(|p|p.codex_context_window).filter(|n|*n>0).or_else(||if selected.is_none(){d.get("model_context_window").and_then(Item::as_integer).and_then(|n|u64::try_from(n).ok()).filter(|n|*n>0)}else{None})},
-          "officialCodexPathMissing":!self.active() && provider == "xwx_deck" && missing_official_codex_suffix(&d),
+          "officialCodexPathMissing":!codex_trace_active && provider == "xwx_deck" && missing_official_codex_suffix(&d),
           "compatible":{"provider":selected.map(|p|p.display_name.as_str()).unwrap_or(""),"model":selected_model,"baseUrl":selected.map(|p|p.base_url.as_str()).unwrap_or(""),"bearerToken":selected.map(|p|p.bearer_token.as_str()).unwrap_or("")}}),
         ))
     }
@@ -1446,28 +2004,85 @@ impl Pilot {
     fn write_direct(&self, _takeover: bool) -> Result<()> {
         file_write::retry_external_edit(|| self.write_direct_once(false))
     }
+    fn is_deck_codex_catalog(&self, item: Option<&Item>) -> bool {
+        item.and_then(Item::as_str).is_some_and(|path| {
+            Path::new(path) == self.codex_home().join(crate::edition::config::CATALOG_FILE)
+        })
+    }
+    fn remove_codex_catalog(&self) -> Result<()> {
+        let path = self.codex_home().join(crate::edition::config::CATALOG_FILE);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => Ok(()),
+            Ok(meta) if meta.is_file() => match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(err(error)),
+            },
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(err(error)),
+        }
+    }
+    pub(super) fn repair_stale_codex_catalog(&self) -> Result<()> {
+        if self.selected().is_none_or(publishes_codex_catalog) {
+            return Ok(());
+        }
+        let config_result = file_write::retry_external_edit(|| {
+            let path = self.config_path();
+            let Some(source) = read(&path)? else {
+                return Ok(());
+            };
+            let Ok(mut config) = doc(&source) else {
+                return Ok(());
+            };
+            if !self.is_deck_codex_catalog(config.get("model_catalog_json")) {
+                return Ok(());
+            }
+            self.backup_client_repair("codex", &source)?;
+            config.remove("model_catalog_json");
+            write_checked(&path, &source, &config.to_string())
+        });
+        complete_independent([config_result, self.remove_codex_catalog()])
+    }
     fn repair_idle_codex_alias(&self) -> Result<()> {
         if self.settings.client_enabled["codex"] == false {
             return Ok(());
         }
+        let clear_catalog = self.selected().is_none_or(|p| !publishes_codex_catalog(p));
         let path = self.config_path();
-        file_write::retry_external_edit(|| {
+        let config_result = file_write::retry_external_edit(|| {
             let Some(source) = read(&path)? else {
                 return Ok(());
             };
             let mut config = doc(&source)?;
+            let mut changed = false;
             if missing_official_codex_suffix(&config) {
-                self.backup_client_repair("codex", &source)?;
                 set_codex_provider_field(
                     &mut config,
                     "xwx_deck",
                     "base_url",
                     value(CHATGPT_CODEX_BASE),
                 );
+                changed = true;
+            }
+            if clear_catalog && self.is_deck_codex_catalog(config.get("model_catalog_json")) {
+                config.remove("model_catalog_json");
+                changed = true;
+            }
+            if changed {
+                self.backup_client_repair("codex", &source)?;
                 write_checked(&path, &source, &config.to_string())?;
             }
             Ok(())
-        })
+        });
+        complete_independent([
+            config_result,
+            if clear_catalog {
+                self.remove_codex_catalog()
+            } else {
+                Ok(())
+            },
+        ])
     }
     pub(super) fn refresh_codex_direct(&self) -> Result<()> {
         file_write::retry_external_edit(|| self.write_direct_once(true))
@@ -1532,9 +2147,7 @@ impl Pilot {
         {
             providers.remove("openai");
         }
-        let catalog_result = if let Some(p) = self
-            .selected()
-            .filter(|p| p.subscription_account_id.is_empty())
+        let catalog_result = if let Some(p) = direct_provider.filter(|p| publishes_codex_catalog(p))
         {
             self.local_catalog(p).and_then(|entries| {
                 self.publish_codex_catalog(
@@ -1543,6 +2156,8 @@ impl Pilot {
                     false,
                 )
             })
+        } else if self.selected().is_none_or(|p| !publishes_codex_catalog(p)) {
+            self.remove_codex_catalog()
         } else {
             Ok(())
         };
@@ -1550,6 +2165,46 @@ impl Pilot {
             set_codex_field(&mut d, "model_provider", value(direct_id));
             if !p.codex_model.is_empty() {
                 set_codex_field(&mut d, "model", value(&p.codex_model));
+            } else if let Some(current_model) =
+                d.get("model").and_then(Item::as_str).map(str::to_owned)
+            {
+                let previous_connection = previous
+                    .as_ref()
+                    .and_then(|ledger| ledger["connectionId"].as_str());
+                let same_connection = previous_connection == Some(p.id.as_str());
+                if !same_connection {
+                    let previous_managed_model = previous
+                        .as_ref()
+                        .and_then(|ledger| doc(text(ledger, "managed")).ok())
+                        .and_then(|config| {
+                            config
+                                .get("model")
+                                .and_then(Item::as_str)
+                                .map(str::to_owned)
+                        });
+                    let previous_before_model = previous
+                        .as_ref()
+                        .and_then(|ledger| doc(text(ledger, "before")).ok())
+                        .and_then(|config| {
+                            config
+                                .get("model")
+                                .and_then(Item::as_str)
+                                .map(str::to_owned)
+                        });
+                    let from_other_connection = self.settings.connections.iter().any(|other| {
+                        other.id != p.id
+                            && !other.codex_model.is_empty()
+                            && other.codex_model == current_model
+                            && !self.codex_native_official(other)
+                    });
+                    let from_previous_managed = previous_connection.is_some()
+                        && previous_managed_model.as_deref() == Some(current_model.as_str())
+                        && (previous_before_model.as_deref() != Some(current_model.as_str())
+                            || from_other_connection);
+                    if from_previous_managed || from_other_connection {
+                        d.remove("model");
+                    }
+                }
             }
             set_codex_provider_field(&mut d, direct_id, "name", value(&p.display_name));
             set_codex_provider_field(
@@ -1600,7 +2255,7 @@ impl Pilot {
                 native_auth::configure(&mut d, direct_id, &self.root, self.isolated, p)?;
             }
             let catalog_path = self.codex_home().join(crate::edition::config::CATALOG_FILE);
-            if catalog_path.exists() {
+            if publishes_codex_catalog(p) && catalog_result.is_ok() && catalog_path.exists() {
                 set_codex_field(
                     &mut d,
                     "model_catalog_json",
@@ -1619,22 +2274,31 @@ impl Pilot {
             {
                 set_codex_field(&mut d, "model", value(model));
             } else {
-                let original = previous
-                    .as_ref()
-                    .and_then(|ledger| doc(text(ledger, "before")).ok())
-                    .filter(|config| {
-                        config
-                            .get("model_provider")
-                            .and_then(Item::as_str)
-                            .unwrap_or("openai")
-                            == "openai"
+                let is_third_party_model = |model: &Item| {
+                    self.settings.connections.iter().any(|p| {
+                        !p.codex_model.is_empty()
+                            && model.as_str() == Some(p.codex_model.as_str())
+                            && !self.codex_native_official(p)
                     })
-                    .and_then(|config| config.get("model").cloned())
-                    .filter(|model| {
-                        !self.settings.connections.iter().any(|p| {
-                            model.as_str() == Some(p.codex_model.as_str())
-                                && !self.codex_native_official(p)
-                        })
+                };
+                let official_model = |config: &DocumentMut| {
+                    let active = config
+                        .get("model_provider")
+                        .and_then(Item::as_str)
+                        .unwrap_or("openai");
+                    uses_official_codex_route(config, active)
+                        .then(|| config.get("model").cloned())
+                        .flatten()
+                        .filter(|model| !is_third_party_model(model))
+                };
+                let original = doc(&before)
+                    .ok()
+                    .and_then(|config| official_model(&config))
+                    .or_else(|| {
+                        previous
+                            .as_ref()
+                            .and_then(|ledger| doc(text(ledger, "before")).ok())
+                            .and_then(|config| official_model(&config))
                     });
                 if let Some(model) = original {
                     set_codex_field(&mut d, "model", model);
@@ -1770,8 +2434,30 @@ impl Pilot {
                         baseline.remove(key);
                     }
                 }
+                if d.get("model_catalog_json").is_none()
+                    && self.is_deck_codex_catalog(baseline.get("model_catalog_json"))
+                {
+                    baseline.remove("model_catalog_json");
+                }
+                if let Ok(before_doc) = doc(&before) {
+                    let active = before_doc
+                        .get("model_provider")
+                        .and_then(Item::as_str)
+                        .unwrap_or("openai");
+                    if uses_official_codex_route(&before_doc, active) {
+                        if let Some(model) = before_doc.get("model").filter(|model| {
+                            !self.settings.connections.iter().any(|p| {
+                                !p.codex_model.is_empty()
+                                    && model.as_str() == Some(p.codex_model.as_str())
+                                    && !self.codex_native_official(p)
+                            })
+                        }) {
+                            set_codex_field(&mut baseline, "model", model.clone());
+                        }
+                    }
+                }
             }
-            write(&journal,&json!({"providerId":managed_id,"providerIds":ids,"resumeAlias":resume_alias,"adoptedResumeOrigins":adopted_resume_origins,"before":baseline.to_string(),"managed":d.to_string()}).to_string())?;
+            write(&journal,&json!({"providerId":managed_id,"connectionId":self.settings.selected["codex"],"providerIds":ids,"resumeAlias":resume_alias,"adoptedResumeOrigins":adopted_resume_origins,"before":baseline.to_string(),"managed":d.to_string()}).to_string())?;
         }
         write_checked(&self.config_path(), &before, &d.to_string())?;
         if !managed && previous.is_some() {
@@ -1783,31 +2469,35 @@ impl Pilot {
         &mut self,
         _validate: bool,
     ) -> Result<(Option<Provider>, Option<Provider>)> {
-        self.prepare_routes_for(_validate, false).await
+        self.prepare_routes_for(_validate, RouteScope::All).await
     }
     async fn prepare_routes_for(
         &mut self,
         _validate: bool,
-        codex_only: bool,
+        scope: RouteScope,
     ) -> Result<(Option<Provider>, Option<Provider>)> {
-        if self.client_enabled("codex") && self.config().is_err() {
+        if scope.touches_codex() && self.client_enabled("codex") && self.config().is_err() {
             self.write_direct(false)?;
         }
-        if !codex_only && self.client_enabled("claude") && self.claude_config().is_err() {
+        if scope.touches_claude() && self.client_enabled("claude") && self.claude_config().is_err()
+        {
             self.write_claude_direct(false)?;
         }
         // Unreadable client settings are actionable errors, not empty configurations.
         // An explicit off choice excludes that client from route preparation.
-        if self.settings.client_enabled["codex"] != false && self.selected().is_none() {
+        if scope.touches_codex()
+            && self.settings.client_enabled["codex"] != false
+            && self.selected().is_none()
+        {
             self.client_codex()?;
         }
-        if !codex_only
+        if scope.touches_claude()
             && self.settings.client_enabled["claude"] != false
             && self.selected_for("claude").is_none()
         {
             self.official_claude()?;
         }
-        let provider = if self.client_enabled("codex") {
+        let provider = if scope.touches_codex() && self.client_enabled("codex") {
             if let Some(p) = self.selected() {
                 Some(p.clone())
             } else {
@@ -1816,7 +2506,7 @@ impl Pilot {
         } else {
             None
         };
-        let claude = if !codex_only && self.client_enabled("claude") {
+        let claude = if scope.touches_claude() && self.client_enabled("claude") {
             if let Some(p) = self.selected_for("claude") {
                 Some(p.clone())
             } else {
@@ -1827,13 +2517,66 @@ impl Pilot {
         };
         if let Some(ref p) = provider {
             if !p.official {
-                self.write_direct(false)?;
+                let auth_sync = self.sync_official_codex_auth(false).await.map(|_| ());
+                let written = self.write_direct(false);
+                complete_independent([auth_sync, written])?;
+            }
+            self.warm_subscription_catalog(p);
+        }
+        if let Some(ref p) = claude {
+            if !p.official {
+                self.write_claude_direct(false)?;
+            }
+            self.warm_subscription_catalog(p);
+        }
+        if scope == RouteScope::All {
+            let mut seen = std::collections::HashSet::new();
+            for p in [&provider, &claude].into_iter().flatten() {
+                seen.insert(p.id.clone());
+            }
+            let generic_providers: Vec<Provider> = self
+                .generic_routes()
+                .into_values()
+                .filter(|p| !p.id.is_empty() && seen.insert(p.id.clone()))
+                .collect();
+            for p in generic_providers {
+                self.warm_subscription_catalog(&p);
             }
         }
-        if claude.as_ref().is_some_and(|p| !p.official) {
-            self.write_claude_direct(false)?;
-        }
         Ok((provider, claude))
+    }
+    fn warm_subscription_catalog(&self, p: &Provider) {
+        if p.subscription_account_id.is_empty() || !publishes_codex_catalog(p) {
+            return;
+        }
+        let empty = self
+            .local_catalog(p)
+            .ok()
+            .and_then(|v| v.as_array().map(|a| a.is_empty()))
+            .unwrap_or(true);
+        if !empty {
+            return;
+        }
+        let subscriptions = self.subscriptions.clone();
+        let mut catalog_ctx = self.catalog_context();
+        catalog_ctx.trace_enabled = true;
+        let provider = p.clone();
+        tokio::spawn(async move {
+            if let Ok(raw) = subscriptions.model_catalog(&provider).await {
+                if let Ok(enriched) = catalog_ctx.enrich_subscription(&provider, raw) {
+                    let rows = enriched.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    let still_selected = read(&catalog_ctx.root.join("settings.json"))
+                        .ok()
+                        .flatten()
+                        .and_then(|source| serde_json::from_str::<Value>(&source).ok())
+                        .is_some_and(|settings| settings["selected"]["codex"] == provider.id);
+                    if !still_selected {
+                        catalog_ctx.selected.clear();
+                    }
+                    let _ = catalog_ctx.publish_catalog(&provider, rows);
+                }
+            }
+        });
     }
     fn manage_routes(&self, port: u16, provider: &Option<Provider>) -> Result<ManagedClientRoutes> {
         self.manage_routes_for(port, provider, None)
@@ -1842,18 +2585,33 @@ impl Pilot {
         &self,
         port: u16,
         provider: &Option<Provider>,
-        retained: Option<&Gateway>,
+        retained: Option<(&Gateway, RouteScope)>,
     ) -> Result<ManagedClientRoutes> {
+        let touch_codex = retained.is_none_or(|(_, scope)| scope.touches_codex());
+        let touch_claude = retained.is_none_or(|(_, scope)| scope.touches_claude());
         let claude_path = match retained {
-            Some(g) => g.claude_path.clone(),
-            None => self.resolve_claude_path()?,
+            Some((g, _)) if !touch_claude => g.claude_path.clone(),
+            _ => self.resolve_claude_path()?,
         };
-        let codex_managed = provider.is_some();
-        let codex_official = provider.as_ref().is_some_and(|p| p.official);
+        let codex_managed = match retained {
+            Some((g, _)) if !touch_codex => g.codex_managed,
+            _ => provider.is_some(),
+        };
+        let codex_official = match retained {
+            Some((g, _)) if !touch_codex => g.codex_official,
+            _ => provider.as_ref().is_some_and(|p| p.official),
+        };
         let codex_oauth = provider.as_ref().is_some_and(|p| p.oauth);
-        let before = read(&self.config_path())?.unwrap_or_default();
-        let mut managed = doc(&before)?;
-        if codex_managed {
+        let before = match retained {
+            Some((g, _)) if !touch_codex => g.before.clone(),
+            _ => read(&self.config_path())?.unwrap_or_default(),
+        };
+        let mut managed = if touch_codex {
+            doc(&before)?
+        } else {
+            DocumentMut::new()
+        };
+        if touch_codex && codex_managed {
             if codex_official && provider.as_ref().is_some_and(|p| p.id == "client-codex") {
                 let p = provider.as_ref().unwrap();
                 set_codex_provider_field(
@@ -1915,18 +2673,15 @@ impl Pilot {
                 } else {
                     managed.remove("model_context_window");
                 }
-                if p.subscription_account_id.is_empty() {
-                    if extension::disable_response_builtins(
-                        p,
-                        &resolve_wire(&self.root, p, Some(&p.codex_model), "responses"),
-                    ) || (managed.get("web_search").is_none()
-                        && !["responses", "openai-responses"].contains(
-                            &resolve_wire(&self.root, p, Some(&p.codex_model), "responses")
-                                .as_str(),
-                        ))
-                    {
-                        set_codex_field(&mut managed, "web_search", value("disabled"));
-                    }
+                let codex_wire = resolve_wire(&self.root, p, Some(&p.codex_model), "responses");
+                if disable_response_builtins(p, &codex_wire)
+                    || (managed.get("web_search").is_none()
+                        && p.subscription_account_id.is_empty()
+                        && !["responses", "openai-responses"].contains(&codex_wire.as_str()))
+                {
+                    set_codex_field(&mut managed, "web_search", value("disabled"));
+                }
+                if publishes_codex_catalog(p) {
                     let catalog_path = self.codex_home().join(crate::edition::config::CATALOG_FILE);
 
                     self.publish_codex_catalog(
@@ -1942,6 +2697,9 @@ impl Pilot {
                         "model_catalog_json",
                         value(catalog_path.to_string_lossy().to_string()),
                     );
+                } else {
+                    managed.remove("model_catalog_json");
+                    self.remove_codex_catalog()?;
                 }
                 if self.owns_codex_resume_alias(&doc(&before)?)? {
                     set_codex_provider_field(
@@ -1958,15 +2716,11 @@ impl Pilot {
                     // when the generated model catalog declares no search.
                     // Restricted conversion routes also suppress an inherited
                     // explicit setting: upstream built-ins are disabled here.
-                    if extension::disable_response_builtins(
-                        p,
-                        &resolve_wire(&self.root, p, Some(&p.codex_model), "responses"),
-                    ) || (managed.get("web_search").is_none()
-                        && p.subscription_account_id.is_empty()
-                        && !["responses", "openai-responses"].contains(
-                            &resolve_wire(&self.root, p, Some(&p.codex_model), "responses")
-                                .as_str(),
-                        ))
+                    let codex_wire = resolve_wire(&self.root, p, Some(&p.codex_model), "responses");
+                    if disable_response_builtins(p, &codex_wire)
+                        || (managed.get("web_search").is_none()
+                            && p.subscription_account_id.is_empty()
+                            && !["responses", "openai-responses"].contains(&codex_wire.as_str()))
                     {
                         set_codex_field(&mut managed, "web_search", value("disabled"));
                     }
@@ -2008,6 +2762,21 @@ impl Pilot {
                         "supports_websockets",
                         value(false),
                     );
+                    set_codex_provider_field(
+                        &mut managed,
+                        gateway_provider,
+                        "requires_openai_auth",
+                        value(false),
+                    );
+                    if let Some(table) = managed
+                        .get_mut("model_providers")
+                        .and_then(|t| t.get_mut(gateway_provider))
+                        .and_then(Item::as_table_like_mut)
+                    {
+                        for key in ["env_key", "env_key_instructions"] {
+                            table.remove(key);
+                        }
+                    }
                     if !p.codex_model.is_empty() {
                         set_codex_field(&mut managed, "model", value(&p.codex_model));
                     }
@@ -2027,7 +2796,8 @@ impl Pilot {
                             "experimental_bearer_token",
                             value(&p.bearer_token),
                         );
-
+                    }
+                    if publishes_codex_catalog(p) {
                         self.publish_codex_catalog(
                             p,
                             self.local_catalog(p)?
@@ -2046,6 +2816,9 @@ impl Pilot {
                                     .to_string(),
                             ),
                         );
+                    } else {
+                        managed.remove("model_catalog_json");
+                        self.remove_codex_catalog()?;
                     }
                 }
                 if let Some(p) = provider
@@ -2096,17 +2869,20 @@ impl Pilot {
                 }
             }
         }
-        let managed = managed.to_string();
+        let managed = match retained {
+            Some((g, _)) if !touch_codex => g.managed.clone(),
+            _ => managed.to_string(),
+        };
         let claude = match retained {
-            Some(g) => g.claude.clone(),
-            None => self.claude_managed(port, &claude_path)?,
+            Some((g, _)) if !touch_claude => g.claude.clone(),
+            _ => self.claude_managed(port, &claude_path)?,
         };
         if let Some(pending) = read(&self.root.join("gateway-recovery.json"))? {
             self.backup_client_repair("pending-gateway-recovery", &pending)?;
         }
         let result=write(&self.root.join("gateway-recovery.json"),&json!({"before":before,"managed":managed,"port":port,"codexManaged":codex_managed,"codexOfficial":codex_official,"claude":claude,"claudeConfigPath":claude_path}).to_string()).and_then(|_| {
-            if codex_managed {write_checked(&self.config_path(),&before,&managed)?;}
-            if let Some((ref before,ref managed))=claude.as_ref().filter(|_|retained.is_none()) {
+            if touch_codex && codex_managed {write_checked(&self.config_path(),&before,&managed)?;}
+            if let Some((ref before,ref managed))=claude.as_ref().filter(|_|touch_claude) {
                 let parent = claude_path.parent().ok_or("Claude 配置目录无效")?;
                 Self::directory(&self.root, &parent.to_string_lossy(), "claude")?;
                 write_checked(&claude_path,before,managed)?;
@@ -2114,11 +2890,10 @@ impl Pilot {
             Ok(())
         });
         if let Err(e) = result {
-            if codex_managed {
+            if touch_codex && codex_managed {
                 let _ = write_checked(&self.config_path(), &managed, &before);
             }
-            if let Some((ref before, ref managed)) = claude.as_ref().filter(|_| retained.is_none())
-            {
+            if let Some((ref before, ref managed)) = claude.as_ref().filter(|_| touch_claude) {
                 let _ = write_checked(&claude_path, managed, before);
             }
             return Err(e);
@@ -2133,14 +2908,14 @@ impl Pilot {
         })
     }
     fn restore_gateway_config(&self, g: &Gateway) -> Result<()> {
-        self.restore_gateway_config_for(g, false)
+        self.restore_gateway_config_for(g, RouteScope::All)
     }
-    fn restore_gateway_config_for(&self, g: &Gateway, codex_only: bool) -> Result<()> {
-        file_write::retry_external_edit(|| self.restore_gateway_config_once(g, codex_only))
+    fn restore_gateway_config_for(&self, g: &Gateway, scope: RouteScope) -> Result<()> {
+        file_write::retry_external_edit(|| self.restore_gateway_config_once(g, scope))
     }
-    fn restore_gateway_config_once(&self, g: &Gateway, codex_only: bool) -> Result<()> {
+    fn restore_gateway_config_once(&self, g: &Gateway, scope: RouteScope) -> Result<()> {
         let codex = (|| {
-            if g.codex_managed {
+            if scope.touches_codex() && g.codex_managed {
                 let source = read(&self.config_path())?.unwrap_or_default();
                 self.backup_client_repair("codex-restore", &source)?;
                 let restored =
@@ -2152,7 +2927,7 @@ impl Pilot {
         let claude = g
             .claude
             .as_ref()
-            .filter(|_| !codex_only)
+            .filter(|_| scope.touches_claude())
             .map(|(before, managed)| -> Result<(String, String)> {
                 let source = read(&g.claude_path)?.unwrap_or_default();
                 self.backup_client_repair("claude-restore", &source)?;
@@ -2170,10 +2945,10 @@ impl Pilot {
         // The Gateway menu may include bridged models. Restore the direct
         // menu together with the direct endpoint, including after live edits.
         let catalog = (|| {
-            if g.codex_managed {
+            if scope.touches_codex() && g.codex_managed {
                 if let Some(p) = self
                     .selected()
-                    .filter(|p| p.subscription_account_id.is_empty())
+                    .filter(|p| publishes_codex_catalog(p) && !self.needs_gateway(p, "codex"))
                 {
                     let entries = self.local_catalog(p)?;
                     self.publish_codex_catalog(
@@ -2185,10 +2960,10 @@ impl Pilot {
             }
             Ok(())
         })();
-        let desktop = if codex_only {
-            Ok(())
-        } else {
+        let desktop = if scope.touches_claude() {
             self.desktop_restore()
+        } else {
+            Ok(())
         };
         complete_independent([codex, claude, catalog, desktop])
     }
@@ -2206,27 +2981,36 @@ impl Pilot {
         }
     }
 
-    async fn publish_routes_for(&mut self, g: &mut Gateway, codex_only: bool) -> Result<()> {
+    async fn publish_routes_for(&mut self, g: &mut Gateway, scope: RouteScope) -> Result<()> {
         let forwarding = gateway_forwarding::Bindings::capture(self);
-        let (provider, claude) = self.prepare_routes_for(false, codex_only).await?;
-        let config =
-            self.manage_routes_for(g.port, &provider, if codex_only { Some(g) } else { None })?;
-        let applied;
+        let (provider, claude) = self.prepare_routes_for(false, scope).await?;
+        let config = self.manage_routes_for(
+            g.port,
+            &provider,
+            if scope == RouteScope::All {
+                None
+            } else {
+                Some((g, scope))
+            },
+        )?;
         {
             let mut routes = g.routes.write().map_err(err)?;
-            applied = file_write::publish_live_configs(|client, current| {
-                self.backup_client_repair(&format!("{client}-live-switch"), current)
-            });
             routes.forwarding.extend(forwarding);
             routes.switching.configure(&self.settings);
             routes.clients = self.generic_routes();
             routes.disabled_clients = self.disabled_clients();
-            self.remember_route_keys(&mut routes.third_party_tokens, provider.as_ref());
-            routes.provider = provider;
-            if !codex_only {
+            if scope.touches_codex() {
+                self.remember_route_keys(&mut routes.third_party_tokens, provider.as_ref());
+                routes.provider = provider;
+            }
+            if scope.touches_claude() {
                 routes.claude = claude;
             }
         }
+        g.bump_routes();
+        let applied = file_write::publish_live_configs(|client, current| {
+            self.backup_client_repair(&format!("{client}-live-switch"), current)
+        });
         g.before = config.before;
         g.managed = config.managed;
         g.claude = config.claude;
@@ -2234,16 +3018,19 @@ impl Pilot {
         g.codex_official = config.codex_official;
         g.claude_path = config.claude_path;
         let desktop = (|| {
-            if !codex_only {
+            if scope.touches_claude() {
                 let partition = g.routes.read().map_err(err)?.desktop_partition.clone();
-                self.desktop_apply_for(Some(g.port), partition.as_ref())?;
+                self.desktop_apply_for(
+                    self.client_enabled("claude").then_some(g.port),
+                    partition.as_ref(),
+                )?;
                 g.routes.write().map_err(err)?.desktop_partition = self.desktop_partition()?;
             }
             Ok(())
         })();
         complete_independent([applied, desktop])
     }
-    async fn start(&mut self) -> Result<()> {
+    pub(crate) async fn start(&mut self) -> Result<()> {
         if self.gateway.is_some() {
             return Ok(());
         }
@@ -2289,7 +3076,10 @@ impl Pilot {
         .await?;
         let port = listener.local_addr().map_err(err)?.port();
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
-        let activity = Arc::new(request_activity::Activity::default());
+        let (route_version, route_version_rx) = tokio::sync::watch::channel(0u64);
+        let activity = Arc::new(request_activity::Activity::with_sequence(
+            self.activity_sequence.clone(),
+        ));
         let mut third_party_tokens = vec![];
         self.remember_route_keys(&mut third_party_tokens, provider.as_ref());
         let route = Route {
@@ -2316,6 +3106,7 @@ impl Pilot {
             store: self.store.clone(),
             root: self.root.clone(),
             cancel: cancelled,
+            route_version: route_version_rx,
             codex_home: self.codex_home(),
         };
         let routes = Arc::new(std::sync::RwLock::new(route));
@@ -2371,10 +3162,11 @@ impl Pilot {
             codex_managed,
             codex_official,
             cancel,
+            route_version,
         });
         let applied = complete_independent([
             self.apply_client_wiring(port),
-            self.desktop_apply(Some(port)),
+            self.desktop_apply(self.client_enabled("claude").then_some(port)),
         ])
         .map_err(|error| format!("Trace 已开启，部分客户端配置写入失败：{error}"));
         let partition = self.desktop_partition()?;
@@ -2387,16 +3179,12 @@ impl Pilot {
         applied
     }
     pub async fn stop(&mut self) -> Result<()> {
-        self.stop_checked(true).await
-    }
-    async fn stop_checked(&mut self, force: bool) -> Result<()> {
         let Some(g) = self.gateway.as_ref() else {
             let result = self.recover_runtime();
             self.recovery_problem = result.as_ref().err().cloned();
             return result;
         };
-        let _ = force;
-        let admission = g.activity.begin_stop(true);
+        let admission = g.activity.begin_stop();
         let _ = g.cancel.send(true);
         // Deliver cancellation before synchronous backups and configuration I/O.
         tokio::task::yield_now().await;
@@ -2414,7 +3202,7 @@ impl Pilot {
         })();
         let _ = g.shutdown.send(());
         let mut task = g.task;
-        if tokio::time::timeout(Duration::from_secs(15), &mut task)
+        if tokio::time::timeout(Duration::from_millis(500), &mut task)
             .await
             .is_err()
         {
@@ -2438,7 +3226,7 @@ impl Pilot {
                 Ok(())
             },
             if g.codex_managed {
-                self.repair_direct_threads()
+                self.repair_direct_threads_now()
             } else {
                 Ok(())
             },
@@ -2450,6 +3238,13 @@ impl Pilot {
         self.recovery_problem = result.as_ref().err().map(|error| format!(
             "Trace 已停止，部分直连恢复未完成：{error}。修复文件权限或配置后可重试；恢复记录已保留。"));
         result
+    }
+    pub async fn stop_for_install(&mut self, path: &Path) -> Result<Value> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.stop().await?;
+        let mut update = self.updates.state();
+        update["path"] = json!(path);
+        Ok(update)
     }
     pub async fn dashboard_url(&mut self) -> Result<String> {
         if let Some(ref dashboard) = self.dashboard {
@@ -2511,11 +3306,22 @@ impl Pilot {
         self.settings.trace_appearance["customImageFile"] = json!(filename);
         self.settings.trace_appearance["skin"] = json!("custom");
         self.persist()?;
-        let mut state = self.state();
-        state["traceAppearance"]["customImageUrl"] = json!(format!(
+        let data_url = format!(
             "data:{kind};base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        ));
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        );
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if let Ok(mut cache) = self.background_cache.lock() {
+                *cache = Some(CachedBackground {
+                    name: filename,
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    url: data_url.clone(),
+                });
+            }
+        }
+        let mut state = self.state();
+        state["traceAppearance"]["customImageUrl"] = json!(data_url);
         Ok(state)
     }
     fn trace_appearance(&self) -> Value {
@@ -2526,21 +3332,41 @@ impl Pilot {
             .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
         {
             let path = self.root.join("appearance").join(name);
-            if fs::symlink_metadata(&path).is_ok_and(|m| {
-                m.is_file() && !m.file_type().is_symlink() && m.len() <= 8 * 1024 * 1024
-            }) {
-                if let Ok(bytes) = fs::read(path) {
-                    let kind = if bytes.starts_with(b"\x89PNG") {
-                        "image/png"
-                    } else if bytes.starts_with(b"\xff\xd8") {
-                        "image/jpeg"
-                    } else {
-                        "image/webp"
-                    };
-                    appearance["customImageUrl"] = json!(format!(
-                        "data:{kind};base64,{}",
-                        base64::engine::general_purpose::STANDARD.encode(bytes)
-                    ));
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= 8 * 1024 * 1024
+                {
+                    let len = meta.len();
+                    let modified = meta.modified().ok();
+                    let cached = self.background_cache.lock().ok().and_then(|cache| {
+                        cache.as_ref().and_then(|entry| {
+                            (entry.name == name && entry.len == len && entry.modified == modified)
+                                .then(|| entry.url.clone())
+                        })
+                    });
+                    if let Some(url) = cached {
+                        appearance["customImageUrl"] = json!(url);
+                    } else if let Ok(bytes) = fs::read(&path) {
+                        let kind = if bytes.starts_with(b"\x89PNG") {
+                            "image/png"
+                        } else if bytes.starts_with(b"\xff\xd8") {
+                            "image/jpeg"
+                        } else {
+                            "image/webp"
+                        };
+                        let url = format!(
+                            "data:{kind};base64,{}",
+                            base64::engine::general_purpose::STANDARD.encode(bytes)
+                        );
+                        if let Ok(mut cache) = self.background_cache.lock() {
+                            *cache = Some(CachedBackground {
+                                name: name.to_owned(),
+                                len,
+                                modified,
+                                url: url.clone(),
+                            });
+                        }
+                        appearance["customImageUrl"] = json!(url);
+                    }
                 }
             }
         }
@@ -2560,8 +3386,12 @@ impl Pilot {
         let mut result = self.call_inner(method, args).await;
         if method == "updateCodexEnhancements" {
             if let (Ok(snapshot), Some(input)) = (&mut result, args.first()) {
-                let migrate =
-                    input["unifySessionHistory"] == true && input["migrateExisting"] == true;
+                let migrate = input["unifySessionHistory"] == true
+                    && input["migrateExisting"] == true
+                    || (input.get("preserveOfficialLogin").is_some()
+                        && input["unifySessionHistory"] != false
+                        && self.settings.codex_enhancements["unifySessionHistory"] == true
+                        && self.config_path().exists());
                 let restore =
                     input["unifySessionHistory"] == false && input["restoreExisting"] == true;
                 if migrate || restore {
@@ -2619,19 +3449,25 @@ impl Pilot {
             state["migrationProgress"] = json!(progress);
             return Ok(state);
         }
+        let live_toggle = method == "toggleClient"
+            && args
+                .first()
+                .and_then(Value::as_str)
+                .is_some_and(|id| matches!(id, "claude-cli" | "codex-cli"));
         if self.active()
-            && [
-                "saveProvider",
-                "switchClientProvider",
-                "updateCodexConfig",
-                "updateClaudeModels",
-                "updateProviderClientModel",
-                "setModelService",
-                "updateCompatibleServiceConfig",
-                "updateCodexEnhancements",
-                "repairInvalidCodexConfiguration",
-            ]
-            .contains(&method)
+            && (live_toggle
+                || [
+                    "saveProvider",
+                    "switchClientProvider",
+                    "updateCodexConfig",
+                    "updateClaudeModels",
+                    "updateProviderClientModel",
+                    "setModelService",
+                    "updateCompatibleServiceConfig",
+                    "updateCodexEnhancements",
+                    "repairInvalidCodexConfiguration",
+                ]
+                .contains(&method))
         {
             return file_write::with_live_configs(
                 self.config_path(),
@@ -2646,14 +3482,53 @@ impl Pilot {
         let input = args.first().cloned().unwrap_or(Value::Null);
         // A client-specific edit must not restore or republish another
         // client's files. Shared provider edits retain the full preflight.
-        let codex_only = matches!(method, "updateCodexConfig" | "updateCodexEnhancements")
+        let scope = if matches!(method, "updateCodexConfig" | "updateCodexEnhancements")
             || (matches!(method, "switchClientProvider" | "updateProviderClientModel")
-                && input["client"] == "codex");
+                && input["client"] == "codex")
+            || (method == "toggleClient" && input == "codex-cli")
+        {
+            RouteScope::CodexOnly
+        } else if method == "updateClaudeModels"
+            || (matches!(method, "switchClientProvider" | "updateProviderClientModel")
+                && input["client"] == "claude")
+            || (method == "toggleClient" && input == "claude-cli")
+        {
+            RouteScope::ClaudeOnly
+        } else {
+            RouteScope::All
+        };
         let mut gateway = self.gateway.take().unwrap();
-        let restored = self.restore_gateway_config_for(&gateway, codex_only);
+        let restored = self.restore_gateway_config_for(&gateway, scope);
         let result = self.dispatch_call(method, args).await;
-        let resumed = self.publish_routes_for(&mut gateway, codex_only).await;
+        let direct_restored = if result.is_ok() && method == "toggleClient" {
+            match scope {
+                RouteScope::CodexOnly if !self.client_enabled("codex") && gateway.codex_managed => {
+                    complete_independent([
+                        if self.selected().is_some() {
+                            self.write_direct(false)
+                        } else {
+                            Ok(())
+                        },
+                        self.repair_direct_threads_now(),
+                    ])
+                }
+                RouteScope::ClaudeOnly
+                    if !self.client_enabled("claude") && gateway.claude.is_some() =>
+                {
+                    if self.selected_for("claude").is_some() {
+                        self.write_claude_direct(false)
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => Ok(()),
+            }
+        } else {
+            Ok(())
+        };
+        let resumed = self.publish_routes_for(&mut gateway, scope).await;
         self.gateway = Some(gateway);
+        let restored = complete_independent([restored, direct_restored]);
         if let Err(error) = restored {
             self.recovery_problem = Some(error);
         }
@@ -2731,7 +3606,16 @@ impl Pilot {
                     else if id=="vscode" { self.write_vscode_direct(true) } else { Ok(()) };
                 let result = complete_independent([saved, restored, vscode, applied]);
                 self.recovery_problem = result.as_ref().err().cloned();
-                if let Some(g)=self.gateway.as_ref(){let clients=self.generic_routes();let mut routes=g.routes.write().map_err(err)?;routes.forwarding.add_clients(&clients);routes.clients=clients;routes.disabled_clients=self.disabled_clients();}
+                if let Some(g) = self.gateway.as_ref() {
+                    let clients = self.generic_routes();
+                    {
+                        let mut routes = g.routes.write().map_err(err)?;
+                        routes.forwarding.add_clients(&clients);
+                        routes.clients = clients;
+                        routes.disabled_clients = self.disabled_clients();
+                    }
+                    g.bump_routes();
+                }
                 result?;
                 self.client_route_snapshot(id)
             }
@@ -2756,9 +3640,30 @@ impl Pilot {
                 Ok(self.subscriptions.snapshot().await)
             }
             "refreshSubscriptionUsage" => {self.subscriptions.refresh_usage(text(&input,"platform")).await?;Ok(self.subscriptions.snapshot().await)} ,
-            "beginSubscriptionSignIn" => self.subscriptions.begin_for(text(&input,"platform"), text(&input,"accountId")).await,
+            "beginSubscriptionSignIn" => self.subscriptions.begin_input(&input).await,
             "cancelSubscriptionSignIn" => Ok(self.subscriptions.cancel().await),
             "subscriptionTestAuthorizationUrl" => Ok(json!(self.subscriptions.test_url().await?)),
+            "getDiagnosticPreview" => Ok(self.diagnostic_bundle(input)),
+            "recordFrontendDiagnostic" => {
+                let category = text(&input, "category");
+                let event = text(&input, "event");
+                let level = text(&input, "level");
+                let summary = text(&input, "summary");
+                let id = self.app_diagnostics.record(
+                    if category.is_empty() { "frontend" } else { category },
+                    if event.is_empty() { "ui_error" } else { event },
+                    if matches!(level, "info" | "warning" | "error") { level } else { "error" },
+                    if summary.is_empty() { "前端异常" } else { summary },
+                    input.get("detail").cloned().unwrap_or(Value::Null),
+                );
+                Ok(json!({ "eventId": id }))
+            }
+            "setOfficialCodexLocation" => {
+                let loc = input.get("location").and_then(Value::as_str);
+                let mut result = self.set_official_codex_location(loc)?;
+                result["snapshot"] = self.subscriptions.snapshot().await;
+                Ok(result)
+            }
             "connectSubscriptionAccount" => {
                 let id = input.as_str().ok_or("无效订阅账号")?;
                 if self.settings.other.get("removedSubscriptionAccounts").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(|row| row["id"] == id)) {
@@ -2826,7 +3731,7 @@ impl Pilot {
                 }
                 else if !clients.iter().any(|client|client==id) {
                     if !catalog.as_array().is_some_and(|rows|rows.iter().any(|row|row["id"]==id && row["modelManagement"]==true)) { return Err("暂不支持此客户端的模型配置".into()); }
-                    if location.is_none() && !self.client_discovery().installed(id) { return Err("未检测到客户端安装，请先安装、手动选择安装位置或重新检测".into()); }
+                    if location.is_none() && !self.client_discovery().installed(id) { return Err("未检测到客户端安装，请先安装、定位已装目录或重新检测".into()); }
                     if location.is_none() && !self.client_discovery().management_supported(id) { return Err("当前客户端版本不支持模型配置，请更新后重试".into()); }
                     clients.push(id.to_owned());
                 }
@@ -2857,7 +3762,24 @@ impl Pilot {
             "previewConfigurationImport" => self.preview_import(&input).await,
             "importConfigurations" => self.apply_import(&input).await,
             "getBackupHistory" => self.backup_history(),
-            "restoreBackup" => self.restore_backup(&input),
+            "restoreBackup" => {
+                let resume = self.active();
+                if resume {
+                    if let Err(error) = self.stop().await {
+                        eprintln!("恢复备份前暂停 Trace 提示：{error}");
+                    }
+                }
+                let restored = self.restore_backup(&input);
+                let resumed = if resume { self.start().await } else { Ok(()) };
+                match (restored, resumed) {
+                    (Err(error), _) => Err(error),
+                    (Ok(mut value), Err(error)) => {
+                        value["warning"] = json!(format!("备份已恢复，Trace 未能恢复运行：{error}"));
+                        Ok(value)
+                    }
+                    (Ok(value), Ok(())) => Ok(value),
+                }
+            }
             "repairUnreadableSettings" => {
                 let source = read(&self.root.join("settings.json"))?.ok_or("设置文件不存在")?;
                 let backup = self.save_backup("settings-backup", "json", &source)?;
@@ -2872,7 +3794,9 @@ impl Pilot {
             "repairInvalidCodexConfiguration" => {
                 let source = read(&self.config_path())?.unwrap_or_default();
                 let backup = self.save_backup("config-backup", "toml", &source)?;
-                self.write_direct(false)?;
+                let auth_sync = self.sync_official_codex_auth(true).await.map(|_| ());
+                let written = self.write_direct(false);
+                complete_independent([auth_sync, written])?;
                 Ok(
                     json!({"backupPath":backup,"mode":if self.selected().is_some(){"compatible"}else{"official"},"conflicts":[]}),
                 )
@@ -2918,14 +3842,14 @@ impl Pilot {
             "getTraceStats" => Ok(self.store.lock().map_err(err)?.stats()),
             "inspectTraceIndexRepair" => self.store.lock().map_err(err)?.inspect_repair(),
             "applyTraceIndexRepair" => {
-                if self.active() {
-                    return Err("请先关闭 Trace 再手动修复索引".into());
+                if self.request_busy() {
+                    return Err("当前有请求正在进行，请等待完成后再修复索引".into());
                 }
                 self.store.lock().map_err(err)?.apply_repair(input.as_str())
             }
             "clearHistory" => {
-                if self.active() {
-                    return Err("请先停止 Trace 再手动删除记录".into());
+                if self.request_busy() {
+                    return Err("当前有请求正在进行，请等待完成后再删除记录".into());
                 }
                 self.store.lock().map_err(err)?.clear()?;
                 Ok(self.state())
@@ -2945,7 +3869,7 @@ impl Pilot {
             },
             "downloadAutomaticUpdate"=>{
                 let state = self.updates.state();
-                if !self.nightly_eligible() || state["status"] != "available" { Ok(state) }
+                if !self.automatic_update_eligible() || state["status"] != "available" { Ok(state) }
                 else { self.updates.download_with(true) }
             },
             "downloadUpdate"=>self.updates.download_with(false),
@@ -2953,11 +3877,7 @@ impl Pilot {
             "restartAndInstall" => {
                 // Validate the immutable release before changing a working route.
                 let path = self.updates.installer().await?;
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                self.stop_checked(false).await?;
-                let mut update = self.updates.state();
-                update["path"] = json!(path);
-                Ok(update)
+                self.stop_for_install(&path).await
             },
             "repairApplication"=>Err("快速修复必须由共享修复流程发起".into()),
             "resetApplication"=>{
@@ -3023,7 +3943,7 @@ impl Pilot {
             "updateClaudeDesktopSync"=>{
                 let enabled=input.as_bool().ok_or("无效开关")?;
                 self.settings.claude_desktop["syncEnabled"]=json!(enabled);self.persist()?;
-                let outcome=if enabled{self.desktop_apply(self.gateway.as_ref().map(|g|g.port))}else{self.desktop_restore()};
+                let outcome=if enabled{self.desktop_apply(self.desktop_gateway_port())}else{self.desktop_restore()};
                 if let Err(ref error)=outcome {self.settings.claude_desktop["syncWarning"]=json!(error);}
                 else if let Some(options)=self.settings.claude_desktop.as_object_mut(){options.remove("syncWarning");}
                 self.persist()?;
@@ -3048,9 +3968,22 @@ impl Pilot {
                         d.get("model_provider").and_then(Item::as_str) == Some("xwx_deck")
                         && provider_field(&d, "xwx_deck", "base_url").and_then(Item::as_str).is_some()
                         && !uses_official_codex_route(&d, "xwx_deck"));
-                    if !custom_alias { self.write_direct(false)?; }
+                    if !custom_alias {
+                        let auth_sync = self.sync_official_codex_auth(false).await.map(|_| ());
+                        let written = self.write_direct(false);
+                        complete_independent([auth_sync, written])?;
+                    }
                 }
                 Box::pin(self.call("getCodexEnhancements", &[])).await
+            }
+            "dismissOfficialQuotaReminder" => {
+                let account_key = text(&input, "accountKey");
+                if account_key.is_empty() {
+                    return Err("缺少官方账号标识".into());
+                }
+                let reset_at = input["resetAt"].as_u64();
+                self.mark_official_quota_reminded(account_key, reset_at, true);
+                Ok(json!({"ok":true}))
             }
             "getCompatibleServiceConfig" => Ok(
                 self.selected().map(|p|json!({"displayName":p.display_name,"providerPreset":p.provider_preset,"baseUrl":p.base_url,"bearerToken":p.bearer_token,"codexApiFormat":p.codex_api_format})).unwrap_or_else(||json!({"displayName":"自定义连接","providerPreset":"custom","baseUrl":"","bearerToken":"","codexApiFormat":"responses"})),
@@ -3110,19 +4043,26 @@ impl Pilot {
                     let applied=if enabled { if let Some(port)=port {self.apply_client_wiring_for(port,Some(id))}else if id=="vscode"{self.write_vscode_direct(true)}else{Ok(())} }else{Ok(())};
                     let result=complete_independent([saved,restored,vscode,applied]);
                     self.recovery_problem=result.as_ref().err().cloned();
-                    if let Some(g)=self.gateway.as_ref(){let clients=self.generic_routes();let mut routes=g.routes.write().map_err(err)?;routes.forwarding.add_clients(&clients);routes.clients=clients;routes.disabled_clients=self.disabled_clients();}result?;return Ok(self.state());
+                    if let Some(g) = self.gateway.as_ref() {
+                        let clients = self.generic_routes();
+                        {
+                            let mut routes = g.routes.write().map_err(err)?;
+                            routes.forwarding.add_clients(&clients);
+                            routes.clients = clients;
+                            routes.disabled_clients = self.disabled_clients();
+                        }
+                        g.bump_routes();
+                    }
+                    result?;
+                    return Ok(self.state());
                 }
                 let client = match input.as_str() {
                     Some("claude-cli") => "claude",
                     Some("codex-cli") => "codex",
                     _ => return Err("无效客户端".into()),
                 };
-                let was_active = self.active();
                 self.settings.client_enabled[client] = json!(!self.client_enabled(client));
-                let saved = self.persist();
-                let stopped = if was_active { self.stop().await } else { Ok(()) };
-                let started = if was_active { self.start().await } else { Ok(()) };
-                complete_independent([saved, stopped, started])?;
+                self.persist()?;
                 Ok(self.state())
             }
             "disableBreaksCodex" => Ok(json!(self.client_enabled("codex") && self.selected().is_some_and(|p|self.needs_gateway(p,"codex")))),
@@ -3200,6 +4140,13 @@ impl Pilot {
                     self.settings.connections.push(provider);
                 }
                 self.persist()?;
+                if self.settings.selected["codex"] == id
+                    && (self.codex_home().exists()
+                        || self.config_path().exists()
+                        || self.root.join("codex-direct.json").exists())
+                {
+                    self.write_direct(false)?;
+                }
                 if self.settings.selected["claude"]==id {self.write_claude_direct(false)?;self.refresh_desktop_selection()?;}
                 if !self.active() && self.settings.other.get("clientRoutes").and_then(|routes| routes.get("vscode")).is_some_and(|route| route["providerId"]==id) {
                     self.write_vscode_direct(false)?;
@@ -3230,14 +4177,16 @@ impl Pilot {
                 if self.settings.selected[client].is_string() && matches!(client, "codex" | "claude") {
                     self.prepare_first_client_home(client)?;
                 }
-                if client=="codex" {self.prepare_native_auth().await?;}
                 let takeover = input["takeOverExternalConfig"].as_bool().unwrap_or(false);
                 let old_alias = if client == "codex" {
                     self.config().ok().as_ref().and_then(|config| provider_field(config, "xwx_deck", "base_url")).and_then(Item::as_str).map(str::to_string)
                 } else { None };
                 let old_auth = if client == "codex" {self.config().ok().as_ref().and_then(|config| provider_field(config, "xwx_deck", "auth")).map(ToString::to_string)} else {None};
                 if client == "codex" {
-                    self.write_direct(takeover)?;
+                    let auth_sync = self.sync_official_codex_auth(true).await.map(|_| ());
+                    let native_prepared = self.prepare_native_auth().await;
+                    let direct_written = self.write_direct(takeover);
+                    complete_independent([auth_sync, native_prepared, direct_written])?;
                 } else if client == "claude" {
                     if takeover { self.desktop_reauthorize()?; }
                     self.write_claude_direct(takeover)?;
@@ -3287,8 +4236,10 @@ impl Pilot {
                         p.codex_context_window = if window.is_null() { 0 } else { window.as_u64().ok_or("无效上下文长度")? };
                     }
                     self.persist()?;
-                    self.prepare_native_auth().await?;
-                    self.write_direct(false)?;
+                    let auth_sync = self.sync_official_codex_auth(false).await.map(|_| ());
+                    let native_prepared = self.prepare_native_auth().await;
+                    let direct_written = self.write_direct(false);
+                    complete_independent([auth_sync, native_prepared, direct_written])?;
                 } else {
                     if let Some(model)=input["officialModel"].as_str(){self.settings.codex_models["official"]=json!(model);}
                     if let Some(window)=input.get("modelContextWindow"){let window=if window.is_null(){0}else{window.as_u64().ok_or("无效上下文长度")?};self.settings.codex_models["officialContextWindow"]=json!(window);}
@@ -3325,7 +4276,17 @@ impl Pilot {
                 };
                 if method == "fetchModels" && input.get("expectedProviderId").is_some() && input["expectedProviderId"] != self.settings.selected["codex"] { return Err("连接已切换，请重新加载模型目录".into()); }
                 let Some(provider) = provider else {return self.official_catalog(input["refresh"]==true).await;};
-                if provider.subscription_account_id.is_empty() {self.connection_catalog(provider,input["refresh"]==true).await} else {self.catalog(provider).await}
+                if provider.subscription_account_id.is_empty() {
+                    self.connection_catalog(provider, input["refresh"] == true).await
+                } else {
+                    let entries = self.catalog(provider).await?;
+                    let enriched = self.catalog_context().enrich_subscription(provider, entries)?;
+                    if publishes_codex_catalog(provider) {
+                        let rows = enriched.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                        self.catalog_context().publish_catalog(provider, rows)?;
+                    }
+                    Ok(enriched)
+                }
             }
             "setAutomaticUpdates" => {
                 let enabled = input.as_bool().ok_or("无效更新设置")?;
@@ -3968,7 +4929,7 @@ async fn forward_once_impl(
     } else {
         None
     };
-    if convert && !is_claude && extension::disable_response_builtins(provider, wire) {
+    if convert && !is_claude && disable_response_builtins(provider, wire) {
         if let Some(body) = payload.as_mut() {
             if let Err(error) = protocol::disable_upstream_builtins(body) {
                 return protocol_error(400, incoming, &error);
@@ -4044,6 +5005,38 @@ async fn forward_once_impl(
                 "anthropic-messages" => {
                     let (mut body, tools) = protocol::responses_messages(&responses, output_limit)?;
                     reasoning::messages(&mut body, &responses);
+                    if provider.subscription_account_id.starts_with("kiro-") {
+                        // Kiro converts output_config.format into a structured-output prompt rule
+                        // and validates output_config.effort against each model's live schema.
+                        if responses["text"]["format"]["type"] == "json_schema"
+                            && responses["text"]["format"]["schema"].is_object()
+                        {
+                            if !body["output_config"].is_object() {
+                                body["output_config"] = json!({});
+                            }
+                            body["output_config"]["format"] = json!({
+                                "type": "json_schema",
+                                "schema": responses["text"]["format"]["schema"]
+                            });
+                        }
+                        let effort = text(&responses["reasoning"], "effort");
+                        if !effort.is_empty() {
+                            if ["none", "off", "disabled"].contains(&effort) {
+                                body["thinking"] = json!({"type": "disabled"});
+                            } else {
+                                if body["output_config"]["effort"].is_null() {
+                                    if !body["output_config"].is_object() {
+                                        body["output_config"] = json!({});
+                                    }
+                                    body["output_config"]["effort"] =
+                                        json!(if effort == "minimal" { "low" } else { effort });
+                                }
+                                if body["thinking"].is_null() {
+                                    body["thinking"] = json!({"type": "adaptive"});
+                                }
+                            }
+                        }
+                    }
                     context = tools;
                     Ok(body)
                 }
@@ -4441,6 +5434,24 @@ async fn forward_once_impl(
             .subscriptions
             .cursor_model_response(&provider.subscription_account_id)
             .await
+    } else if provider.subscription_account_id.starts_with("kiro-") && !metadata {
+        route
+            .subscriptions
+            .kiro_response(
+                &provider.subscription_account_id,
+                payload.as_ref().unwrap_or(&Value::Null),
+                session,
+                route.cancel.clone(),
+            )
+            .await
+    } else if provider.subscription_account_id.starts_with("kiro-")
+        && metadata
+        && path.ends_with("/models")
+    {
+        route
+            .subscriptions
+            .kiro_model_response(&provider.subscription_account_id)
+            .await
     } else {
         let mut cancel = route.cancel.clone();
         match upstream_wait::send(request, &mut cancel).await {
@@ -4488,7 +5499,9 @@ async fn forward_once_impl(
             if let Some(capture) = pending_capture.take() {
                 capture.fail(502, incoming, &error, "upstream_connection_error");
             }
-            if provider.subscription_account_id.starts_with("cursor-") {
+            if provider.subscription_account_id.starts_with("cursor-")
+                || provider.subscription_account_id.starts_with("kiro-")
+            {
                 return protocol_error(502, incoming, &error);
             }
             return upstream_diagnostics::response(incoming, &error);
@@ -4580,6 +5593,12 @@ async fn forward_once_impl(
         capture.record["upstream"]["baseUrl"] = json!(adapter.base);
         capture.record["upstream"]["url"] = json!(adapter.url);
         capture.record["upstream"]["transport"] = json!("cursor-connect-protobuf");
+        capture.record["upstream"]["transportRequest"] = adapter.request.clone();
+    }
+    if let Some(adapter) = response.extensions().get::<kiro_protocol::KiroWire>() {
+        capture.record["upstream"]["baseUrl"] = json!(adapter.base);
+        capture.record["upstream"]["url"] = json!(adapter.url);
+        capture.record["upstream"]["transport"] = json!(adapter.transport);
         capture.record["upstream"]["transportRequest"] = adapter.request.clone();
     }
     if response.status().is_success() && !compact {
@@ -4715,9 +5734,13 @@ async fn forward_once_impl(
         };
         let mut value = match parsed {
             Ok(v) => v,
-            Err(error) => return protocol_error(502, incoming, &error),
+            Err(error) => {
+                capture.fail(502, incoming, &error, "gateway_protocol_error");
+                return protocol_error(502, incoming, &error);
+            }
         };
         if let Err(error) = protocol::validate_response(&value, wire) {
+            capture.fail(502, incoming, &error, "gateway_protocol_error");
             return protocol_error(502, incoming, &error);
         }
         if subscription && wire == "responses" && value["status"] != "completed" {
@@ -5089,6 +6112,18 @@ mod gemini_endpoint_tests {
     }
 }
 
+pub(super) fn publishes_codex_catalog(p: &Provider) -> bool {
+    p.subscription_account_id.is_empty()
+        || !matches!(
+            subscription_routing::group(&p.subscription_account_id),
+            "chatgpt" | "chatgpt-official"
+        )
+}
+
+fn disable_response_builtins(p: &Provider, wire: &str) -> bool {
+    extension::disable_response_builtins(p, wire) || p.subscription_account_id.starts_with("kiro-")
+}
+
 fn resolve_wire(root: &Path, provider: &Provider, model: Option<&str>, incoming: &str) -> String {
     if (provider.adapter == "auto" || extension::automatic_adapter(&provider.adapter))
         && provider.subscription_account_id.is_empty()
@@ -5254,6 +6289,39 @@ mod config_merge_tests {
 mod storage_readout_tests {
     use super::format_bytes;
 
+    #[tokio::test]
+    async fn codex_feedback_reads_saved_trace_without_exposing_content() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        let pilot = Pilot::open_with_isolation(root.path().to_path_buf(), true).unwrap();
+        let mut bundle = {
+            let state = pilot.lock().await;
+            let now = millis();
+            let row = json!({
+                "id":"trace-test","source":"codex-cli","startedAt":storage::iso(now),
+                "startedAtMs":now as u64,"completedAt":storage::iso(now),
+                "request":{"clientModel":"opus-5.5","model":"fixture","body":{"input":"private-prompt"}},
+                "upstream":{"model":"fixture","statusCode":429,"body":{"error":{"code":"usage_limit_reached"}}},
+                "response":{"statusCode":429},"usage":{"totalTokens":0}
+            });
+            {
+                let mut store = state.store.lock().unwrap();
+                store.usage_only = false;
+                store.limit = u64::MAX;
+                store.append(row, "private-thread").unwrap();
+            }
+            state.diagnostic_bundle(json!({"includeCodexDiagnostics":true}))
+        };
+        crate::edition::enrich_diagnostic_bundle(&pilot, None, &mut bundle, false).await;
+        let evidence = &bundle["codexDiagnostics"]["requests"];
+        assert_eq!(evidence["rows"][0]["errorCode"], "usage_limit_reached");
+        assert_eq!(evidence["rows"][0]["clientModel"], "opus-5.5");
+        assert!(!evidence.to_string().contains("private"));
+        let state = pilot.lock().await;
+        state.store.lock().unwrap().usage_only = true;
+        assert!(state.codex_feedback_files().is_none());
+    }
+
     #[test]
     fn storage_uses_readable_units_across_refreshes_and_thresholds() {
         let cases: Vec<(u64, String)> =
@@ -5261,5 +6329,129 @@ mod storage_readout_tests {
         for (bytes, expected) in cases {
             assert_eq!(format_bytes(bytes), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod disabled_client_snapshot_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disabled_codex_client_during_active_trace_reads_back_saved_provider_model_and_enables_live(
+    ) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "xwx-disabled-codex-snapshot-{}-{stamp}",
+            std::process::id()
+        ));
+        let pilot = Pilot::open_with_isolation(root.clone(), true).unwrap();
+        {
+            let mut guard = pilot.lock().await;
+            let codex_config = root.join("codex").join("config.toml");
+            fs::write(
+                &codex_config,
+                "model = \"gpt-5.4\"\nmodel_provider = \"openai\"\n",
+            )
+            .unwrap();
+            let saved = guard
+                .call(
+                    "saveProvider",
+                    &[json!({
+                        "displayName": "Relay Responses",
+                        "baseUrl": "https://relay.example.test/v1",
+                        "bearerToken": "sk-test-relay",
+                        "adapter": "responses"
+                    })],
+                )
+                .await
+                .unwrap();
+            let provider_id = saved["connections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["displayName"] == "Relay Responses")
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // Start with ChatGPT enabled, then turn it OFF on the Trace page before starting Trace.
+            if !guard.client_enabled("codex") {
+                guard
+                    .call("toggleClient", &[json!("codex-cli")])
+                    .await
+                    .unwrap();
+            }
+            let state = guard
+                .call("toggleClient", &[json!("codex-cli")])
+                .await
+                .unwrap();
+            assert_eq!(
+                state["clients"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["id"] == "codex-cli")
+                    .unwrap()["enabled"],
+                json!(false)
+            );
+            let started = guard.call("toggleTracing", &[json!(true)]).await.unwrap();
+            assert_eq!(started["tracingEnabled"], json!(true));
+            assert_eq!(started["readiness"]["codexConfigReady"], json!(false));
+
+            // Select Relay and pick a model while Trace is active but ChatGPT is disabled.
+            let switched = guard
+                .call(
+                    "switchClientProvider",
+                    &[json!({ "client": "codex", "providerId": provider_id })],
+                )
+                .await
+                .unwrap();
+            assert_eq!(switched["traceRequired"], json!(true));
+            assert_eq!(
+                switched["traceRequirementReason"],
+                json!("preserve-official-login")
+            );
+
+            let updated = guard
+                .call(
+                    "updateCodexConfig",
+                    &[json!({
+                        "expectedProviderId": provider_id,
+                        "mode": "compatible",
+                        "officialModel": "gpt-5.4",
+                        "compatibleModel": "gpt-5.6-sol",
+                        "compatibleBaseUrl": "https://relay.example.test/v1",
+                        "compatibleBearerToken": "sk-test-relay"
+                    })],
+                )
+                .await
+                .unwrap();
+            assert_eq!(updated["compatible"]["model"], json!("gpt-5.6-sol"));
+            assert_eq!(updated["traceRequired"], json!(true));
+            assert_eq!(
+                updated["traceRequirementReason"],
+                json!("preserve-official-login")
+            );
+            let on_disk_disabled = fs::read_to_string(&codex_config).unwrap();
+            assert!(!on_disk_disabled.contains("127.0.0.1"));
+
+            // Enabling ChatGPT live mounts Codex onto the running Gateway with the saved model.
+            let enabled = guard
+                .call("toggleClient", &[json!("codex-cli")])
+                .await
+                .unwrap();
+            assert_eq!(enabled["readiness"]["codexConfigReady"], json!(true));
+            let on_disk_enabled = fs::read_to_string(&codex_config).unwrap();
+            assert!(on_disk_enabled.contains("127.0.0.1"));
+            assert!(on_disk_enabled.contains("gpt-5.6-sol"));
+
+            let stopped = guard.call("toggleTracing", &[json!(false)]).await.unwrap();
+            assert_eq!(stopped["tracingEnabled"], json!(false));
+        }
+        drop(pilot);
+        let _ = fs::remove_dir_all(&root);
     }
 }

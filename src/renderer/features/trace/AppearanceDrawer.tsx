@@ -1,4 +1,5 @@
 import { Button } from '@/components/ui/button';
+import { HoverTip } from '@/components/ui/help-label';
 import { SegmentedControl } from '@/components/ui/segmented-control';
 import { t, useLanguage } from '@/lib/i18n';
 import * as React from 'react';
@@ -27,17 +28,18 @@ const SKINS: ReadonlyArray<{
 export function AppearanceButton({ id, onClick }: { readonly id: string; readonly onClick: () => void }): React.ReactElement {
   useLanguage();
   return (
-    <button
-      type="button"
-      className="appearance-trigger"
-      id={id}
-      data-appearance-trigger
-      aria-label={t("打开 Trace 外观")}
-      title={t("Trace 外观")}
-      onClick={onClick}
-    >
-      <Shirt aria-hidden="true" />
-    </button>
+    <HoverTip content={t("Trace 外观")}>
+      <button
+        type="button"
+        className="appearance-trigger"
+        id={id}
+        data-appearance-trigger
+        aria-label={t("打开 Trace 外观")}
+        onClick={onClick}
+      >
+        <Shirt aria-hidden="true" />
+      </button>
+    </HoverTip>
   );
 }
 
@@ -127,7 +129,7 @@ export function AppearanceDrawer({ open, onOpenChange }: Props): React.ReactElem
                       ) : skin.id === 'custom' ? <ImagePlus /> : null}
                     </span>
                     <span className="skin-copy">
-                      <strong>{skin.name}</strong>
+                      <strong>{t(skin.name)}</strong>
                     </span>
                     <span className="skin-radio" aria-hidden="true">{selected ? <Check /> : null}</span>
                   </button>
@@ -142,9 +144,9 @@ export function AppearanceDrawer({ open, onOpenChange }: Props): React.ReactElem
                 <span>{t("背景图片")}</span>
                 <span className="appearance-actions">
                   <Button variant="ghost" size="sm" type="button" disabled={busy} onClick={() => void chooseImage()}>{t("更换")}</Button>
-                  <button type="button" className="appearance-remove" disabled={busy} aria-label={t("移除自定义背景")} title={t("移除图片")} onClick={() => void removeImage()}>
+                  <Button variant="danger-ghost" size="icon" type="button" className="appearance-remove" disabled={busy} aria-label={t("移除自定义背景")} title={t("移除图片")} onClick={() => void removeImage()}>
                     <Trash2 aria-hidden="true" />
-                  </button>
+                  </Button>
                 </span>
               </div>
               <div className="appearance-row fit-row">

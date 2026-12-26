@@ -151,17 +151,19 @@ export function traceStoppedNotice(
   forwarding = false,
   claudeDesktopRestart?: ClaudeDesktopRestartHint,
   connectionNotice?: LifecycleNotice,
-  codexCatalogChanged = false
+  codexCatalogChanged = false,
+  restoredMessage?: string
 ): LifecycleNotice {
   const restart = !forwarding && claudeDesktopRestart === 'direct';
   const requiresTrace = !forwarding && connectionNotice?.action === 'start-trace';
   const description = [
-    requiresTrace ? '模型选择和登录设置已保留。重新开启 Trace 后可继续使用。' : '',
+    requiresTrace ? '当前第三方模型暂不可用。模型选择和登录设置已保留，重新开启 Trace 后可继续使用。' : '',
     !forwarding && codexCatalogChanged ? CODEX_CATALOG_RESTART_NOTE : '',
     restart ? claudeDesktopRestartNote('direct') : ''
   ].filter(Boolean).join('\n');
   return {
-    message: forwarding ? 'Trace 关闭未完成' : requiresTrace ? 'Trace 已关闭，当前第三方模型暂不可用' : 'Trace 已关闭',
+    message: forwarding ? 'Trace 关闭未完成'
+      : restoredMessage ?? (requiresTrace ? 'Trace 已关闭，当前第三方模型暂不可用' : 'Trace 已关闭'),
     description: forwarding
       ? '后台仍在运行。请检查恢复结果后重试关闭。'
       : description || undefined,

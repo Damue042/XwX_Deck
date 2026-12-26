@@ -76,6 +76,9 @@ impl Session {
         // An unbound session follows the foreground app, so observing after Home or a link still works.
         let usage = crate::helper_usage::active(device).await?;
         crate::ios_control::ensure(device).await?;
+        if crate::ios_control::phone_home(device, json!({"open": true})).await == Some(true) {
+            return Err(crate::ios_control::PHONE_STOPPED.into());
+        }
         let wired_id = crate::ios_control::wired_id(device).await?;
         let id = crate::ios_control::session(device, None).await?;
         let session = Session {
@@ -590,7 +593,6 @@ impl Session {
 }
 
 async fn installed_apps(device: &str) -> Result<Vec<(String, String)>> {
-    let runner = crate::ios_control::bundle_id(device).map_err(|e| e.to_string())?;
     let out = tokio::process::Command::new("/usr/bin/xcrun")
         .args([
             "devicectl",
@@ -619,7 +621,12 @@ async fn installed_apps(device: &str) -> Result<Vec<(String, String)>> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|a| a["hidden"] != true && a["bundleIdentifier"] != runner)
+        .filter(|a| {
+            a["hidden"] != true
+                && !a["bundleIdentifier"]
+                    .as_str()
+                    .is_some_and(crate::ios_control::is_helper_bundle)
+        })
         .filter_map(|a| {
             Some((
                 a["name"].as_str()?.to_owned(),

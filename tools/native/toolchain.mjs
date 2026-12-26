@@ -1,6 +1,23 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { homedir } from 'node:os';
+
+const sysrootCache = new Map();
+
+function resolveWindowsRustLld(rustc, env) {
+  if (process.platform !== 'win32' || env.XWX_NATIVE_LINKER === 'msvc') return null;
+  let sysroot = sysrootCache.get(rustc);
+  if (sysroot === undefined) {
+    const probe = spawnSync(rustc, ['--print', 'sysroot'], { env, encoding: 'utf8', windowsHide: true });
+    sysroot = probe.status === 0 ? probe.stdout.trim() : '';
+    sysrootCache.set(rustc, sysroot);
+  }
+  if (!sysroot) return null;
+  const targetTriple = process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
+  const candidate = resolve(sysroot, 'lib/rustlib', targetTriple, 'bin/rust-lld.exe');
+  return existsSync(candidate) ? candidate : null;
+}
 
 /** Use an explicitly configured/bundled toolchain, otherwise the caller's PATH. */
 export function rustToolchain(root, overrides = {}) {
@@ -22,6 +39,18 @@ export function rustToolchain(root, overrides = {}) {
     // a restricted or occupied user TEMP does not break native verification.
     env.TEMP = env.TMP = resolve(env.CARGO_TARGET_DIR, 'tmp');
     mkdirSync(env.TEMP, { recursive: true });
+    // Omit unused bundled SQLite extensions (FTS3/FTS5/RTREE/DBSTAT/STAT4/JSON/SOUNDEX/EXPLAIN/loadable extensions).
+    env.LIBSQLITE3_FLAGS ||= '-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_ENABLE_JSON1 -USQLITE_SOUNDEX -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_JSON -DSQLITE_OMIT_EXPLAIN -DSQLITE_OMIT_TCL_VARIABLE';
+  }
+  if (env.RUSTC_WRAPPER?.toLowerCase().includes('sccache')) {
+    env.SCCACHE_BASEDIRS ||= resolve(root);
+  }
+  const linkerEnvKey = process.arch === 'arm64'
+    ? 'CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER'
+    : 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER';
+  if (process.platform === 'win32' && !env[linkerEnvKey]) {
+    const rustLld = resolveWindowsRustLld(rustc, env);
+    if (rustLld) env[linkerEnvKey] = rustLld;
   }
   const flags = env.CARGO_ENCODED_RUSTFLAGS !== undefined
     ? env.CARGO_ENCODED_RUSTFLAGS.split('\u001f').filter(Boolean)

@@ -62,7 +62,10 @@ impl Binding {
     }
 }
 fn eligible(id: &str) -> bool {
-    !id.is_empty() && !id.starts_with("cursor-") && !id.starts_with("claude-subscription-")
+    !id.is_empty()
+        && !id.starts_with("cursor-")
+        && !id.starts_with("kiro-")
+        && !id.starts_with("claude-subscription-")
 }
 async fn descriptor(accounts: &subscriptions::Accounts, provider: &Provider) -> Result<Binding> {
     let id = &provider.subscription_account_id;
@@ -268,6 +271,21 @@ pub struct Service {
     pub activation_requests: tokio::sync::watch::Receiver<u64>,
     #[cfg(unix)]
     socket: PathBuf,
+}
+impl Service {
+    /// Stops the listener without deleting `native-auth-session.json`, leaving
+    /// the file intact for an application-reset worker that already stamped it.
+    pub fn detach_for_reset(self) {
+        self.task.abort();
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&self.socket);
+            if let Some(parent) = self.socket.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        std::mem::forget(self);
+    }
 }
 impl Drop for Service {
     fn drop(&mut self) {
@@ -576,7 +594,11 @@ pub async fn print_token(root: PathBuf, raw: &str, isolated: bool) -> Result<()>
             return Err("数据重置尚未完成，请先打开 Deck".into());
         }
         credentials::register(&root, isolated)?;
-        let accounts = subscriptions::Accounts::open(&root, isolated)?;
+        let accounts = subscriptions::Accounts::open(
+            &root,
+            isolated,
+            app_diagnostics::Log::new(root.join("logs")),
+        )?;
         break token(&root, &accounts, &binding).await?;
     };
     if token.is_empty()

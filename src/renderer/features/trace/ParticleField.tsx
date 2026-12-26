@@ -87,10 +87,11 @@ function animate(
 ): () => void {
   let frame = 0;
   let lastPaint = -Infinity;
+  let isActive = false;
 
   function tick(time: number): void {
     frame = 0;
-    if (!pageIsActive(canvas)) return;
+    if (!isActive || document.hidden || canvas.dataset.motion === 'paused') return;
     // Small tolerance so a 30fps target is not rounded down to 20fps by
     // 60Hz frame timing jitter.
     if (time - lastPaint >= 1000 / fps() - 4) {
@@ -102,6 +103,7 @@ function animate(
 
   function sync(): void {
     const active = pageIsActive(canvas);
+    isActive = active;
     canvas.dataset.rendering = active ? 'active' : 'paused';
     // A visible, unfocused window keeps its still frame. Hidden surfaces can
     // release their bitmap; the next render restores its measured dimensions.
@@ -233,11 +235,14 @@ function initGL(canvas: HTMLCanvasElement, gl: WebGLRenderingContext, scale: num
   const ripData = new Float32Array(MAX_RIPPLES * 4);
 
   let live = 0, simTime = 0, lastT: number | null = null, needsResize = true;
+  let rectW = 1, rectH = 1;
   const motionFactor = reduce ? 0.35 : 1;
 
   function resize(): void {
     if (!needsResize) return;
     const r = canvas.getBoundingClientRect();
+    rectW = Math.max(1, r.width);
+    rectH = Math.max(1, r.height);
     const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
     const w = Math.max(1, Math.round(r.width * dpr));
     const h = Math.max(1, Math.round(r.height * dpr));
@@ -263,14 +268,16 @@ function initGL(canvas: HTMLCanvasElement, gl: WebGLRenderingContext, scale: num
     gl.uniform1f(uFlow, flow);
     // Ripple centres in device pixels (GL origin is bottom-left); age in
     // seconds, travel speed scales with the canvas diagonal.
-    const rect = canvas.getBoundingClientRect();
-    const sx = canvas.width / Math.max(1, rect.width), sy = canvas.height / Math.max(1, rect.height);
+    const activeRipples = ripples.list();
     ripData.fill(0);
-    const now = performance.now();
-    ripples.list().forEach((rp, i) => {
-      const { age, amp } = rippleState(rp, now, reduce);
-      ripData.set([rp.x * sx, canvas.height - rp.y * sy, age, amp], i * 4);
-    });
+    if (activeRipples.length > 0) {
+      const sx = canvas.width / rectW, sy = canvas.height / rectH;
+      const now = performance.now();
+      activeRipples.forEach((rp, i) => {
+        const { age, amp } = rippleState(rp, now, reduce);
+        ripData.set([rp.x * sx, canvas.height - rp.y * sy, age, amp], i * 4);
+      });
+    }
     gl.uniform4fv(uRip, ripData);
     gl.uniform1f(uRipScale, Math.hypot(canvas.width, canvas.height));
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -359,6 +366,9 @@ function init2D(canvas: HTMLCanvasElement, density: number, flow: number, dotSiz
       const { age, amp } = rippleState(rp, now, reduce);
       return { x: rp.x, y: rp.y, front: age * diag * 0.55, width: diag * (rp.soft ? 0.07 : 0.045), amp };
     });
+    ctx.globalAlpha = strength;
+    ctx.beginPath();
+    const TAU = Math.PI * 2;
     for (let y = -step; y < h + step; y += step) {
       for (let x = -step; x < w + step; x += step) {
         const gx = x / step + driftX, gy = y / step + driftY;
@@ -382,10 +392,11 @@ function init2D(canvas: HTMLCanvasElement, density: number, flow: number, dotSiz
         }
         const radius = dotSize * step * ((0.028 + growth * 0.338) * (1 + live * 0.10) * (1 + Math.max(ripple, -0.7) * 0.6) + Math.max(ripple, 0) * 0.07);
         if (radius <= 0.05) continue;
-        ctx.globalAlpha = strength;
-        ctx.beginPath(); ctx.arc(px, py, radius, 0, Math.PI * 2); ctx.fill();
+        ctx.moveTo(px + radius, py);
+        ctx.arc(px, py, radius, 0, TAU);
       }
     }
+    ctx.fill();
     ctx.globalAlpha = 1;
   }
   const ripples = trackRipples(canvas);

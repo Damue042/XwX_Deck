@@ -4,7 +4,7 @@ import { RefreshButton } from '@/components/ui/refresh-button';
 import * as React from 'react';
 import { useBridge } from '@/bridge/store';
 import { t, useLanguage } from '@/lib/i18n';
-import { RESTORE_CLIENT_CONFIG_EVENT } from '@/lib/toast';
+import { openConfiguration, RESTORE_CLIENT_CONFIG_EVENT } from '@/lib/toast';
 import { ChatgptQuota } from './ChatgptQuota';
 import type { SubscriptionAccount } from '../../../shared/subscriptionAccounts';
 
@@ -22,6 +22,7 @@ export function OfficialChatgptAccount({ active, manage = false, accountId }: { 
   const [loadedAccount, setAccount] = React.useState<SubscriptionAccount | null>(() => cachedAccounts.get(bridge.api)?.get(targetId) ?? null);
   const account = loadedAccount?.id === targetId ? loadedAccount : null;
   const [error, setError] = React.useState('');
+  const [signedOut, setSignedOut] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [switching, setSwitching] = React.useState(false);
   const sequence = React.useRef(0);
@@ -30,7 +31,7 @@ export function OfficialChatgptAccount({ active, manage = false, accountId }: { 
     if (!active || pending.current) return;
     const ticket = ++sequence.current;
     let identityChecked = false;
-    pending.current = true; setBusy(true); setError('');
+    pending.current = true; setBusy(true); setError(''); setSignedOut(false);
     const readLocal = async () => accountId && bridge.api.getSubscriptionAccounts
       ? (await bridge.api.getSubscriptionAccounts()).accounts.find(row => row.id === accountId)
       : await bridge.api.getOfficialChatgptAccount?.({ refresh: false });
@@ -42,11 +43,11 @@ export function OfficialChatgptAccount({ active, manage = false, accountId }: { 
       identityChecked = true;
       remember(bridge.api, targetId, cached ?? null);
       setAccount(cached ?? null);
-      if (!cached || cached.status !== 'connected') throw new Error(t('此账号已退出，请打开订阅账号重新登录'));
+      if (!cached || cached.status !== 'connected') { setSignedOut(true); throw new Error(t('此账号已退出，请打开订阅账号重新登录')); }
       const next = accountId && bridge.api.refreshSubscriptionUsage
         ? (await bridge.api.refreshSubscriptionUsage({ platform: 'chatgpt-official' })).accounts.find(account => account.id === accountId)
         : await bridge.api.getOfficialChatgptAccount();
-      if (!next) throw new Error(t('此账号已退出，请打开订阅账号重新登录'));
+      if (!next) { setSignedOut(true); throw new Error(t('此账号已退出，请打开订阅账号重新登录')); }
       if (sequence.current === ticket) {
         remember(bridge.api, targetId, next);
         setAccount(next);
@@ -81,13 +82,33 @@ export function OfficialChatgptAccount({ active, manage = false, accountId }: { 
       detail: { client: 'codex', onComplete: () => setSwitching(false) }
     }));
   };
+  const effectiveError = error || account?.quotaError || '';
+  const isSignedOut = signedOut || account?.status === 'signed-out';
+  const authExpired = isSignedOut
+    || account?.routingStatus === '需重新登录'
+    || account?.quotaDetails?.httpStatus === 401
+    || /HTTP 401|登录已失效|需要重新登录/.test(effectiveError);
+  const reloginAction = authExpired ? (
+    <Button
+      variant="ghost"
+      size="sm"
+      type="button"
+      className="provider-text-action"
+      onClick={event => openConfiguration(event.currentTarget, 'accounts', 'chatgpt')}
+    >
+      {t(account ? '重新登录' : '前往登录')}
+    </Button>
+  ) : null;
   return <section className="official-chatgpt-account" aria-label={t('ChatGPT 官方账号')}>
     <div className="official-chatgpt-heading">
       <AccountIdentity label={account?.label || account?.email || 'ChatGPT'} email={account?.email} />
       <RefreshButton className="provider-menu-trigger" label={t('刷新额度')} busy={busy} onClick={() => void refresh()} />
     </div>
-    {account && <ChatgptQuota account={{ ...account, quotaError: error || account.quotaError }} loading={busy} />}
-    {!account && error && <p className="provider-field-error" role="status">{error}</p>}
+    {account && !isSignedOut && <ChatgptQuota account={{ ...account, quotaError: effectiveError }} errorAction={reloginAction} loading={busy} active={active} />}
+    {(!account || isSignedOut) && effectiveError && <div className="official-chatgpt-error-row">
+      <p className="provider-field-error" role="status">{effectiveError}</p>
+      {reloginAction}
+    </div>}
     {manage && <Button variant="outline" type="button" disabled={switching || !bridge.providers || bridge.providers.active.codex === null} onClick={() => void useOfficial()}>{t(switching ? '正在切换…' : bridge.providers?.active.codex === null ? '已选择官方服务' : '使用此账号')}</Button>}
   </section>;
 }
