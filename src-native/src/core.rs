@@ -1725,6 +1725,7 @@ impl Pilot {
     pub fn request_busy(&self) -> bool {
         self.gateway.as_ref().is_some_and(|g| g.activity.busy())
     }
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub fn activity_sequence(&self) -> u64 {
         self.activity_sequence.load(Ordering::Relaxed)
     }

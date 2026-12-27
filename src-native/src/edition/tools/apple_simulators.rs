@@ -95,6 +95,7 @@ async fn selected(id: &str) -> Result<Simulator, String> {
         .ok_or_else(|| "所选 iOS 模拟器不可用。请刷新列表后重试。".into())
 }
 
+#[allow(dead_code)]
 pub(super) async fn require(id: &str) -> Result<(), String> {
     selected(id).await.map(|_| ())
 }

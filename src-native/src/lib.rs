@@ -39,7 +39,9 @@ use tauri_plugin_opener::OpenerExt;
 mod desktop_notifications {
     use serde_json::Value;
     use std::path::Path;
-    use std::sync::{Arc, Mutex, OnceLock};
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    use std::sync::OnceLock;
+    use std::sync::{Arc, Mutex};
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     type ActionCallback = Arc<dyn Fn(&str) + Send + Sync>;
@@ -168,16 +170,15 @@ mod desktop_notifications {
         let _ = ACTION_HANDLER.set(on_action);
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let _ = on_action;
-        if isolated {
-            let _ = data_root;
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        register_aumid(data_root);
-        #[cfg(target_os = "macos")]
-        unsafe {
-            let _ = data_root;
-            deck_macos_init_notifications(macos_notification_callback);
+        #[cfg(not(target_os = "windows"))]
+        let _ = data_root;
+        if !isolated {
+            #[cfg(target_os = "windows")]
+            register_aumid(data_root);
+            #[cfg(target_os = "macos")]
+            unsafe {
+                deck_macos_init_notifications(macos_notification_callback);
+            }
         }
     }
 
@@ -301,28 +302,27 @@ mod desktop_notifications {
         if let Ok(mut slot) = LAST_REMINDER.lock() {
             *slot = None;
         }
-        if isolated {
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use windows::core::HSTRING;
-            use windows::UI::Notifications::ToastNotificationManager;
-            ensure_winrt();
-            if let Ok(history) = ToastNotificationManager::History() {
-                let _ = history.RemoveGroupedTagWithId(
-                    &HSTRING::from(TOAST_TAG),
-                    &HSTRING::from(TOAST_GROUP),
-                    &HSTRING::from(AUMID),
-                );
+        if !isolated {
+            #[cfg(target_os = "windows")]
+            {
+                use windows::core::HSTRING;
+                use windows::UI::Notifications::ToastNotificationManager;
+                ensure_winrt();
+                if let Ok(history) = ToastNotificationManager::History() {
+                    let _ = history.RemoveGroupedTagWithId(
+                        &HSTRING::from(TOAST_TAG),
+                        &HSTRING::from(TOAST_GROUP),
+                        &HSTRING::from(AUMID),
+                    );
+                }
+                if let Ok(mut slot) = ACTIVE_WIN_TOAST.lock() {
+                    *slot = None;
+                }
             }
-            if let Ok(mut slot) = ACTIVE_WIN_TOAST.lock() {
-                *slot = None;
+            #[cfg(target_os = "macos")]
+            unsafe {
+                deck_macos_clear_official_quota_notification();
             }
-        }
-        #[cfg(target_os = "macos")]
-        unsafe {
-            deck_macos_clear_official_quota_notification();
         }
     }
 }

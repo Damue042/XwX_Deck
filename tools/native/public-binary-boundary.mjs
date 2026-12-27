@@ -11,7 +11,9 @@ export function inspectPublicBinary(bytes, root, matcher = containsPrivateIdenti
 }
 
 export async function assertPublicBinary(path, root) {
-  if (inspectPublicBinary(await readFile(path), root).length) {
-    throw Error('Public binary contains an internal name or private build path; publication is blocked.');
+  const hits = inspectPublicBinary(await readFile(path), root);
+  if (hits.length) {
+    const categories = [...new Set(hits.map(hit => hit === 'private-identifier-fingerprint' ? hit : 'private-build-path'))];
+    throw Error(`Public binary contains an internal name or private build path (${categories.join(', ')}); publication is blocked.`);
   }
 }

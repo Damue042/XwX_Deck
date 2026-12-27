@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -52,14 +53,64 @@ export function rustToolchain(root, overrides = {}) {
     const rustLld = resolveWindowsRustLld(rustc, env);
     if (rustLld) env[linkerEnvKey] = rustLld;
   }
+  const prefixMaps = [
+    [homedir(), '/user'],
+    [resolve(root), '/src'],
+    [env.CARGO_HOME || resolve(homedir(), '.cargo'), '/cargo'],
+    [env.RUSTUP_HOME || resolve(homedir(), '.rustup'), '/rustup'],
+  ];
   const flags = env.CARGO_ENCODED_RUSTFLAGS !== undefined
     ? env.CARGO_ENCODED_RUSTFLAGS.split('\u001f').filter(Boolean)
     : (env.RUSTFLAGS ?? '').split(/\s+/u).filter(Boolean);
-  for (const [from, to] of [[homedir(), '/user'], [resolve(root), '/src'],
-    [env.CARGO_HOME || resolve(homedir(), '.cargo'), '/cargo'],
-    [env.RUSTUP_HOME || resolve(homedir(), '.rustup'), '/rustup']]) {
+  for (const [from, to] of prefixMaps) {
     flags.push(`--remap-path-prefix=${from}=${to}`);
   }
   env.CARGO_ENCODED_RUSTFLAGS = flags.join('\u001f');
+  if (process.platform === 'darwin' && !env.CC) {
+    // Wrap clang outside the workspace and home directory so vendored C crates
+    // (such as openssl-src, zstd-sys, ring) and Objective-C files never embed
+    // host paths via __FILE__, DWARF metadata, or OpenSSL prefix macros.
+    const wrapperKey = createHash('sha256').update(JSON.stringify(prefixMaps)).digest('hex').slice(0, 16);
+    const headerPath = `/tmp/xwx-sanitize-${wrapperKey}.h`;
+    const wrapperPath = `/tmp/xwx-cc-${wrapperKey}.sh`;
+    const headerContent = [
+      '#ifdef ENGINESDIR',
+      '#undef ENGINESDIR',
+      '#define ENGINESDIR "/usr/local/lib/engines-3"',
+      '#endif',
+      '#ifdef MODULESDIR',
+      '#undef MODULESDIR',
+      '#define MODULESDIR "/usr/local/lib/ossl-modules"',
+      '#endif',
+      '#ifdef OPENSSLDIR',
+      '#undef OPENSSLDIR',
+      '#define OPENSSLDIR "/usr/local/ssl"',
+      '#endif',
+      '',
+    ].join('\n');
+    const shQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+    const mapArgs = prefixMaps.map(([from, to]) => `-ffile-prefix-map=${shQuote(`${from}=${to}`)}`).join(' ');
+    const wrapperContent = [
+      '#!/bin/sh',
+      'compiling=0',
+      'assembly=0',
+      'for arg in "$@"; do',
+      '  case "$arg" in',
+      '    -c) compiling=1 ;;',
+      '    *.s|*.S) assembly=1 ;;',
+      '  esac',
+      'done',
+      'if [ "$compiling" = "1" ]; then',
+      `  if [ "$assembly" = "1" ]; then exec /usr/bin/clang ${mapArgs} "$@"; fi`,
+      `  exec /usr/bin/clang ${mapArgs} -include ${shQuote(headerPath)} "$@"`,
+      'fi',
+      'exec /usr/bin/clang "$@"',
+      '',
+    ].join('\n');
+    writeFileSync(headerPath, headerContent, { mode: 0o644 });
+    writeFileSync(wrapperPath, wrapperContent, { mode: 0o755 });
+    chmodSync(wrapperPath, 0o755);
+    env.CC = wrapperPath;
+  }
   return { cargo, rustc, env };
 }
