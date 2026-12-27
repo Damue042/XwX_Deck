@@ -3,11 +3,11 @@
  let report;
  try{
   await wait(()=>document.querySelector('.dash-table tbody tr')&&liveConnected,'live native Trace table');
-  for(const [family,sample] of [['Urbanist','Trace Deck'],['Noto Sans SC','中文配置与模型']]){
+  for(const [family,sample] of [['Katagami Round','Trace Deck'],['Paper Mono','128.5M'],['Noto Sans SC','中文配置与模型']]){
     const loaded=await document.fonts.load(`400 14px "${family}"`,sample);
     check(`native Viewer loads bundled ${family} glyphs offline`,loaded.length>0&&loaded.every(face=>face.status==='loaded'));
   }
-  check('native Viewer uses the confirmed sans fonts while usage values remain monospace',getComputedStyle(document.body).fontFamily.includes('Urbanist')&&getComputedStyle(document.querySelector('.dash-hero-num')).fontFamily.includes('Mono')&&!getComputedStyle(document.querySelector('.dash-hero-num')).fontFamily.includes('Urbanist'));
+  check('native Viewer uses the confirmed sans fonts while usage values remain monospace',getComputedStyle(document.body).fontFamily.includes('Katagami Round')&&getComputedStyle(document.querySelector('.dash-hero-num')).fontFamily.includes('Paper Mono')&&!getComputedStyle(document.querySelector('.dash-hero-num')).fontFamily.includes('Katagami Round'));
   check('existing Viewer renders in native WebKit',document.title==='Trace 模型请求追踪'&&document.querySelector('.dash-table tbody tr').getBoundingClientRect().height>0);
   check('native EventSource remains connected without a toolbar LIVE label',liveConnected&&!document.querySelector('#generatedAt').textContent);
   check('native dashboard replaces error rate with honest cache hit rate',document.querySelector('[data-cache-hit-rate] .dash-hs-label').textContent==='缓存命中率'&&!document.querySelector('.dash-hero-side').textContent.includes('错误率')&&/^(—|\d+\.\d+%)$/.test(document.querySelector('[data-cache-hit-rate] .dash-hs-val').textContent));
@@ -38,7 +38,7 @@
   const blankContext=new MouseEvent('contextmenu',{bubbles:true,cancelable:true});document.querySelector('.dash-hero').dispatchEvent(blankContext);
   check('native Viewer suppresses the system context menu on dashboard surfaces',blankContext.defaultPrevented&&!document.querySelector('.xwx-edit-menu'));
   openSearch();await delay(100);
-  check('Viewer search uses the application modal and typography',document.querySelector('#searchOv.on [role=dialog]')?.getBoundingClientRect().height>0&&getComputedStyle(document.querySelector('#searchOv .modal')).fontFamily.includes('Urbanist'));
+  check('Viewer search uses the application modal and typography',document.querySelector('#searchOv.on [role=dialog]')?.getBoundingClientRect().height>0&&getComputedStyle(document.querySelector('#searchOv .modal')).fontFamily.includes('Katagami Round'));
   const searchInput=document.querySelector('#globalSearch');searchInput.value='synthetic search';searchInput.focus();searchInput.select();const searchRect=searchInput.getBoundingClientRect();
   const searchContext=new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:searchRect.x+10,clientY:searchRect.y+10});searchInput.dispatchEvent(searchContext);
   check('Viewer search input has a designed edit menu inside its modal',searchContext.defaultPrevented&&!!document.querySelector('#searchOv .xwx-edit-menu'));
@@ -48,7 +48,7 @@
   check('Viewer pricing uses its application modal',document.querySelector('#pricingOv.on [role=dialog]')?.getBoundingClientRect().height>0);
   closePricing();
   const deletePrompt = confirmDeleteSession(idleRow.dataset.sid);
-  check('Viewer delete reminder uses its application modal',document.querySelector('#confirmDeleteOv.on [role=dialog]')?.getBoundingClientRect().height>0&&getComputedStyle(document.querySelector('#confirmDeleteOv .modal')).fontFamily.includes('Urbanist'));
+  check('Viewer delete reminder uses its application modal',document.querySelector('#confirmDeleteOv.on [role=dialog]')?.getBoundingClientRect().height>0&&getComputedStyle(document.querySelector('#confirmDeleteOv .modal')).fontFamily.includes('Katagami Round'));
   check('native delete confirmation preserves accounting by default', !document.querySelector('#confirmDeleteUsage').checked && document.querySelector('#confirmDeleteUsageLabel').getBoundingClientRect().height>0);
   document.querySelector('#confirmDeleteUsage').click();
   document.querySelector('#confirmDeleteCancel').click(); await deletePrompt;

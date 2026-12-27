@@ -41,7 +41,7 @@ const requests = [];
 const nativeOfficialFixture=process.env.XWX_NATIVE_TEST_OFFICIAL_DIRECT==='1';
 const currentVersion=JSON.parse(await readFile(new URL('../../package.json',import.meta.url),'utf8')).version;
 const updateParts=currentVersion.split('.').map(Number);
-const fixtureUpdateVersion=`${updateParts[0]}.${updateParts[1]}.${updateParts[2]+1}`;
+const fixtureUpdateVersion='9.9.9';
 const updatePayload=Buffer.from('isolated update download fixture');let updateDownloads=0;
 const upstream = createServer(async (req, res) => {
   if(nativeOfficialFixture&&req.url.startsWith('/backend-api/codex/models')){res.setHeader('content-type','application/json');res.end(JSON.stringify({models:['gpt-6.1-sol','gpt-6-luna'].map(slug=>({slug,visibility:'list',display_name:slug}))}));return;}
@@ -51,9 +51,18 @@ const upstream = createServer(async (req, res) => {
   if(req.method==='GET'){res.writeHead(404,{'content-type':'application/json'});res.end('{}');return;}
   let body = ''; for await (const part of req) body += part;
   requests.push({ path: req.url, authorization: req.headers.authorization, body: JSON.parse(body) });
+  const input = requests.at(-1).body.input;
+  if (Array.isArray(input) && input[0]?.content === 'isolated WebKit tool turn') {
+    const tools = input.length === 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: '+JSON.stringify({type:'response.completed',response:{id:'webview-tool-response',object:'response',status:'completed',model:'pilot-model',output:tools?[{type:'function_call',call_id:'webview-tool-call',name:'lookup',arguments:'{}'}]:[]}})+'\n\n');
+    return;
+  }
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   res.write('event: response.output_text.delta\ndata: {"delta":"native"}\n\n');
-  setTimeout(() => res.end('event: response.completed\ndata: '+JSON.stringify({type:'response.completed',response:{id:'native-public-smoke',object:'response',status:'completed',model:'pilot-model',output:[],usage:{input_tokens:100,output_tokens:5,total_tokens:105,input_tokens_details:{cached_tokens:60,cache_write_tokens:20}}}})+'\n\n'), 150);
+  const completed = {type:'response.completed',response:{id:'native-public-smoke',object:'response',status:'completed',model:'pilot-model',output:[],usage:{input_tokens:100,output_tokens:5,total_tokens:105,input_tokens_details:{cached_tokens:60,cache_write_tokens:20}}}};
+  const timer = setTimeout(() => res.end('event: response.completed\ndata: '+JSON.stringify(completed)+'\n\n'), requests.at(-1).body.input === 'isolated native held smoke' ? 30000 : 150);
+  timer.unref(); res.on('close', () => clearTimeout(timer));
 });
 upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
 const base = `http://127.0.0.1:${upstream.address().port}/v1`;
@@ -114,7 +123,7 @@ try {
   reportsWritten = true;
   assert.ok(report, `Native smoke timed out; sandbox ${root}`);
   assert.equal(report.passed, true, JSON.stringify({ ...report, sandbox: root }));
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 8);
   assert.equal(viewer.passed,true,JSON.stringify(viewer));
   assert.equal(updateDownloads,0,'notification checks must not automatically download an installer');
   for (const [index, request] of requests.entries()) {
@@ -160,5 +169,6 @@ try {
     await writeFile(resolve('test-results',name),JSON.stringify({...report,sandbox:root,passed:report.passed&&!runFailure&&!cleanupError,
       ...(runFailure||cleanupError?{error:[runFailure,cleanupError].filter(Boolean).map(String).join('; ')}:{}),folderWindows:cleanup},null,2)+'\n');
   }
+  if (!runFailure && !cleanupError) await rm(root,{recursive:true,force:true,maxRetries:process.platform==='win32'?20:0,retryDelay:50});
   if (cleanupError) throw new AggregateError([runFailure,cleanupError].filter(Boolean),'Native test failed to clean its folder windows');
 }

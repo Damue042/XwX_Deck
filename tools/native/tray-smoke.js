@@ -18,7 +18,7 @@
     await rpc('smokeManagerWindow','show');
     await open();let view=await inspect();
     check('Windows tray uses exactly two application-rendered menu items',view.items.map(x=>x.label).join('|')==='开启 Trace|退出'&&!view.managerMounted);
-    check('tray menu shares the application font and menu surface',view.font.includes('Urbanist')&&view.background==='rgb(255, 255, 255)');
+    check('tray menu shares the application font and menu surface',view.font.includes('Katagami Round')&&view.background==='rgb(255, 255, 255)');
     check('tray opens focused with no item fill outside actual pointer hover',view.menuFocused&&noExtraFill(view));
     check('tray item boxes fit the native viewport and receive pointer input',view.items.every(x=>x.hit&&x.rect.x>=0&&x.rect.y>=0&&x.rect.right<=view.viewport.width&&x.rect.bottom<=view.viewport.height));
     check('tray receives only runtime state and presentation preferences',view.stateKeys.join('|')==='busy|enabled|language|theme');
@@ -31,7 +31,7 @@
       await open();focusEvidence.push({before:await rpc('smokeTrayWindow')});await rpc('smokeTrayWindow','blur');await new Promise(r=>setTimeout(r,100));focusEvidence.at(-1).after=await rpc('smokeTrayWindow');await wait(async()=>!(await rpc('smokeTrayWindow'))?.visible,'focus loss hides tray');
     }
     check('focus loss dismisses the custom tray window after ten reopen cycles',true);
-    await window.xwxDeck.setTheme('night');await open();view=await inspect();check('tray follows the saved night theme',view.theme==='night'&&view.background==='rgb(26, 28, 31)');
+    await window.xwxDeck.setTheme('night');await open();view=await inspect();check('tray follows the saved night theme',view.theme==='night'&&view.background==='rgb(39, 39, 39)');
     await rpc('smokeTrayWindow','hide');await window.xwxDeck.setTheme('day');await window.xwxDeck.setLanguage('en');await open();view=await inspect();
     check('tray follows the saved language',view.language==='en'&&view.items.map(x=>x.label).join('|')==='Start Trace|Exit');
     await rpc('smokeTrayWindow','hide');await window.xwxDeck.setLanguage('zh-CN');await open();

@@ -423,7 +423,7 @@
       check('four configuration categories use one tab row', document.querySelectorAll('.configuration-header .configuration-tabs [role=tab]').length===4 && document.querySelector('#configuration-services-tab').textContent==='API 服务');
       check('pointer opening focuses the dialog without a heavy outline on the selected tab', document.activeElement.id === 'add-configuration-dialog' && getComputedStyle(document.querySelector('#configuration-services-tab')).outlineStyle === 'none');
       check('one configuration dialog with services selected by default', document.querySelectorAll('[role="dialog"]:not([data-position])').length === 1 && document.querySelector('#configuration-services-tab').getAttribute('aria-selected') === 'true');
-      check('initial service grid contains icon and name for every preset', document.querySelectorAll('.configuration-grid [data-service]').length === 32 && [...document.querySelectorAll('.configuration-grid [data-service]')].every(button => button.querySelector('.provider-brand-icon')));
+      check('initial service grid contains icon and name for every preset', document.querySelectorAll('.configuration-grid [data-service]').length === 31 && [...document.querySelectorAll('.configuration-grid [data-service]')].every(button => button.querySelector('.provider-brand-icon')));
       const configurationBounds = document.querySelector('.configuration-dialog').getBoundingClientRect();
       for (const category of ['accounts', 'saved', 'clients', 'services']) {
         document.querySelector(`#configuration-${category}-tab`).click(); await delay(100);
