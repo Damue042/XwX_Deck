@@ -311,3 +311,5 @@
 | [parity-test.mjs](../tools/shared-core/parity-test.mjs) | test:built 入口 |
 | [cloudflare-update-test.mjs](../tools/tests/cloudflare-update-test.mjs) | test:built 入口 |
 | [public-history-test.mjs](../tools/tests/public-history-test.mjs) | test:built 入口 |
+| [site-stable-release-test.mjs](../tools/tests/site-stable-release-test.mjs) | test:built 入口 |
+| [windows-signing-test.mjs](../tools/tests/windows-signing-test.mjs) | test:built 入口 |
