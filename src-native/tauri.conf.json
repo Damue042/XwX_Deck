@@ -59,6 +59,7 @@
     "targets": [
       "app"
     ],
+    "copyright": "Copyright (c) XwX Deck",
     "icon": [
       "../assets/icon.png",
       "../assets/icon.icns",

@@ -1,7 +1,11 @@
-// S3 Signature V4 using explicitly supplied release credentials. This module
-// never creates, saves, prints or searches for credentials.
+// S3 Signature V4 or authenticated Wrangler R2 store using explicitly supplied
+// release credentials. This module never creates, saves, prints or searches for credentials.
+import { spawnSync } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
 import { createReadStream } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const hmac = (key, value) => createHmac('sha256', key).update(value).digest();
@@ -50,5 +54,59 @@ export function createR2Store() {
       return {bytes: Buffer.concat(chunks), etag: response.headers.get('etag')};
     },
     async put(key, options) { await request('PUT', key, options); }
+  };
+}
+
+export function createWranglerR2Store({ wranglerCli = null, bucket = 'xwx-deck-downloads', publicBase = 'https://download.xwxdeck.com', fetchPublic = fetch } = {}) {
+  const runWrangler = args => {
+    const command = wranglerCli ? process.execPath : (process.platform === 'win32' ? 'npx.cmd' : 'npx');
+    const fullArgs = wranglerCli ? [resolve(wranglerCli), ...args] : ['--yes', 'wrangler@4.155.0', ...args];
+    const run = spawnSync(command, fullArgs, {
+      stdio: 'inherit',
+      timeout: 300000,
+      env: { ...process.env, WRANGLER_SEND_METRICS: 'false' },
+    });
+    if (run.error || run.status !== 0) {
+      throw Error(`Wrangler R2 command failed (${run.error?.message || `exit ${run.status}`})`);
+    }
+  };
+  return {
+    async head(key) {
+      const response = await fetchPublic(`${publicBase}/${key}`, { method: 'HEAD', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(30000) });
+      if (response.status === 404) return null;
+      if (response.status !== 200) throw Error(`Public R2 HEAD failed for ${key} with HTTP ${response.status}`);
+      const full = await fetchPublic(`${publicBase}/${key}`, { redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(180000) });
+      if (full.status !== 200) throw Error(`Public R2 GET failed for ${key} with HTTP ${full.status}`);
+      const digest = createHash('sha256');
+      let size = 0;
+      for await (const chunk of full.body) { digest.update(chunk); size += chunk.length; }
+      return { size, sha256: digest.digest('hex') };
+    },
+    async get(key) {
+      const response = await fetchPublic(`${publicBase}/${key}`, { redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(30000) });
+      if (response.status === 404) return null;
+      if (response.status !== 200) throw Error(`Public R2 GET failed for ${key} with HTTP ${response.status}`);
+      const bytes = Buffer.from(await response.arrayBuffer());
+      if (bytes.length > 1024 ** 2) throw Error('R2 update metadata exceeds limit');
+      return { bytes, etag: response.headers.get('etag') || hash(bytes) };
+    },
+    async put(key, options) {
+      let tempDir = null;
+      let filePath = options.path;
+      try {
+        if (!filePath) {
+          tempDir = await mkdtemp(join(tmpdir(), 'xwx-r2-put-'));
+          filePath = join(tempDir, 'payload');
+          await writeFile(filePath, options.bytes);
+        }
+        const args = ['r2', 'object', 'put', `${bucket}/${key}`, '--file', filePath, '--remote', '--content-type', options.contentType, '--cache-control', options.cacheControl];
+        if (options.downloadName) {
+          args.push('--content-disposition', `attachment; filename="${options.downloadName}"`);
+        }
+        runWrangler(args);
+      } finally {
+        if (tempDir) await rm(tempDir, { recursive: true, force: true });
+      }
+    }
   };
 }

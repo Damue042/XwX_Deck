@@ -425,7 +425,7 @@ try {
   await page.locator('#demo-play[data-state="done"]').waitFor({ timeout: 45000 });
   assert.equal(await page.locator('#tab-dashboard').getAttribute('aria-selected'), 'true');
   await page.getByRole('tab', { name: '切换模型服务', exact: true }).click();
-  await page.frameLocator('#app-demo').locator('#client-panel-codex').getByRole('combobox', { name: '选择模型', exact: true }).waitFor();
+  await page.frameLocator('#app-demo').locator('#client-panel-codex [aria-label="选择模型"]').waitFor();
   assert.match(await page.frameLocator('#app-demo').locator('#client-panel-codex').innerText(), /deepseek-v4-flash/);
   await page.locator('#demo-play').click();
   await page.frameLocator('#app-demo').getByRole('button', { name: '设置', exact: true }).click();

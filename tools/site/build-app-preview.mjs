@@ -11,13 +11,39 @@ import { createHash } from 'node:crypto';
 
 const root = resolve(import.meta.dirname, '../..');
 const args = process.argv.slice(2);
-assert.ok(args.every(arg => arg === '--static-downloads'), 'Unknown website build argument');
+const stableArg = args.find(arg => arg === '--stable-release' || arg.startsWith('--stable-release='));
+assert.ok(args.every(arg => arg === '--static-downloads' || arg === stableArg), 'Unknown website build argument');
 const staticDownloadsMode = args.includes('--static-downloads');
-const output = resolve(process.env.XWX_SITE_OUTPUT_DIR ?? resolve(root, staticDownloadsMode ? 'test-results/site-static-downloads' : 'test-results/site-preview'));
+const stableReleaseMode = Boolean(stableArg);
+assert.ok(!(staticDownloadsMode && stableReleaseMode), 'Choose either --static-downloads or --stable-release');
+const output = resolve(process.env.XWX_SITE_OUTPUT_DIR ?? resolve(root, staticDownloadsMode ? 'test-results/site-static-downloads' : stableReleaseMode ? 'test-results/site-stable-release' : 'test-results/site-preview'));
 assert.ok(output.startsWith(resolve(root, 'test-results') + sep), 'Site output must stay in test-results');
 const staticDownloads = staticDownloadsMode
   ? (await import('../release/static-downloads.mjs')).validateStaticDownloads(JSON.parse(await readFile(resolve(root, 'web/site/static-downloads.json'), 'utf8')))
   : null;
+let stableRelease = null;
+if (stableReleaseMode) {
+  const { verifyEnvelope } = await import('../release/update-signature.mjs');
+  const releasePath = stableArg.includes('=')
+    ? resolve(root, stableArg.slice('--stable-release='.length))
+    : resolve(root, 'web/site/stable-release.json');
+  const [envelope, trust] = await Promise.all([
+    readFile(releasePath, 'utf8').then(JSON.parse),
+    readFile(resolve(root, 'assets/update-trust.json'), 'utf8').then(JSON.parse),
+  ]);
+  const manifest = verifyEnvelope(envelope, trust);
+  const files = manifest.files.map(file => ({
+    ...file,
+    target: file.platform === 'darwin' ? 'mac' : file.kind === 'portable' ? 'portable' : 'windows',
+  }));
+  stableRelease = {
+    version: manifest.version,
+    tag: manifest.tag,
+    files,
+    downloads: Object.fromEntries(files.map(file => [file.target, file.url])),
+    checksumsUrl: `https://download.xwxdeck.com/releases/${manifest.tag}/checksums.txt`,
+  };
+}
 const assetVersion = async name => createHash('sha256').update(await readFile(resolve(output, name))).digest('hex').slice(0, 12);
 const examples = JSON.parse(await readFile(resolve(root, 'web/site/dashboard-examples.json'), 'utf8'));
 validateRealExamples(examples);
@@ -141,18 +167,21 @@ await writeFile(resolve(output, 'view.html'), viewer);
 await writeFile(resolve(output, 'viewer.html'), viewer); // Keep existing preview links working.
 // Keep cached entry documents from combining old demo scripts with a new site.
 let indexHtml = await readFile(resolve(output, 'index.html'), 'utf8');
-if (staticDownloads) {
-  const notice = { 'zh-CN': '提供手动下载，自动更新渠道尚未启用。', en: 'Manual downloads are available. Automatic updates are not enabled.' };
+const activeDownloads = stableRelease ?? staticDownloads;
+if (activeDownloads) {
+  const notice = stableRelease
+    ? { 'zh-CN': `当前稳定版 v${stableRelease.version}，已开启应用内自动更新。`, en: `Current stable release v${stableRelease.version} with automatic updates enabled.` }
+    : { 'zh-CN': '提供手动下载，自动更新渠道尚未启用。', en: 'Manual downloads are available. Automatic updates are not enabled.' };
   const replaceOnce = (from, to) => {
-    assert.equal(indexHtml.split(from).length, 2, `Website static-download entry changed: ${from}`);
+    assert.equal(indexHtml.split(from).length, 2, `Website download entry changed: ${from}`);
     indexHtml = indexHtml.replace(from, to);
   };
-  replaceOnce("const DOWNLOADS = { windows: '', portable: '', mac: '' };", 'const DOWNLOADS = ' + JSON.stringify(staticDownloads.downloads) + ';');
+  replaceOnce("const DOWNLOADS = { windows: '', portable: '', mac: '' };", 'const DOWNLOADS = ' + JSON.stringify(activeDownloads.downloads) + ';');
   replaceOnce('const DOWNLOAD_NOTICE = null;', 'const DOWNLOAD_NOTICE = ' + JSON.stringify(notice) + ';');
-  for (const file of staticDownloads.files) {
+  for (const file of activeDownloads.files) {
     const pattern = new RegExp(`<a\\b[^>]*data-download="${file.target}"[^>]*>[\\s\\S]*?<\\/a>`, 'g');
     const choices = [...indexHtml.matchAll(pattern)];
-    assert.equal(choices.length, 1, 'Expected exactly one static download choice: ' + file.target);
+    assert.equal(choices.length, 1, 'Expected exactly one download choice: ' + file.target);
     const original = choices[0][0];
     const linked = original.replace(/ aria-disabled="true"/, '').replace(/^(<a\b[^>]*)(>)/, `$1 href="${file.url}"$2`)
       .replace(/(<span\b[^>]*data-download-status)[^>]*>[\s\S]*?<\/span>/, `$1>${file.target === 'mac' ? 'DMG' : 'EXE'}</span>`);
@@ -160,7 +189,7 @@ if (staticDownloads) {
   }
   replaceOnce('<span data-download-label data-i18n="releaseStatus">查看发布状态</span>', '<span data-download-label data-i18n="chooseDownload">选择下载版本</span>');
   replaceOnce('<p class="dl-msg" role="status" data-i18n="installersUnavailable">Windows 和 Apple Silicon Mac 安装包尚未发布。</p>', `<p class="dl-msg" role="status">${notice['zh-CN']}</p>`);
-  replaceOnce('<p class="download-context" hidden></p>', `<p class="download-context" hidden></p>\n            <a class="download-context" data-static-checksums href="${staticDownloads.checksumsUrl}">SHA-256</a>`);
+  replaceOnce('<p class="download-context" hidden></p>', `<p class="download-context" hidden></p>\n            <a class="download-context" data-static-checksums href="${activeDownloads.checksumsUrl}">SHA-256</a>`);
 }
 for (const name of ['fonts.css', 'site.css', 'hero-field.js', 'language.js', 'demo-tour.js']) {
   indexHtml = indexHtml.replaceAll('./' + name, './' + name + '?v=' + await assetVersion(name));
@@ -171,4 +200,4 @@ await writeFile(resolve(output, 'index.html'), indexHtml);
 await writeFile(resolve(output, 'CNAME'), 'xwxdeck.com\n');
 await writeFile(resolve(output, '.nojekyll'), '');
 const bytes = (await readFile(resolve(output, 'app-preview.js'))).length + (await readFile(resolve(output, 'app.css'))).length;
-console.log(`[site] ${output} (${Math.round(bytes / 1024)} KB of generated renderer/style assets; ${staticDownloadsMode ? 'static manual downloads, automatic updates inactive; ' : ''}no deployment)`);
+console.log(`[site] ${output} (${Math.round(bytes / 1024)} KB of generated renderer/style assets; ${staticDownloadsMode ? 'static manual downloads, automatic updates inactive; ' : stableReleaseMode ? `stable release v${stableRelease.version}, automatic updates active; ` : ''}no deployment)`);

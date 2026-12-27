@@ -149,7 +149,7 @@
     const control = await waitFor(doc, () => [...doc.querySelectorAll(trigger)].find(visible), signal);
     await click(control, signal);
     await pause(signal, 450);
-    const option = await waitFor(doc, () => [...doc.querySelectorAll('[role="option"]')].find(node => visible(node) && node.textContent.trim() === label), signal);
+    const option = await waitFor(doc, () => [...doc.querySelectorAll('[role="option"]')].find(node => visible(node) && (node.dataset.modelId === label || node.querySelector('.model-option-id')?.textContent.trim() === label || node.textContent.trim() === label)), signal);
     await click(option, signal);
   }
   function say(key) { status = key; update(); }
@@ -162,14 +162,14 @@
     try {
       say('demoModels');
       const doc = await page('models', signal);
-      doc.querySelectorAll('[role="combobox"][aria-expanded="true"]').forEach(control => control.click());
+      doc.querySelectorAll('[role="combobox"][aria-expanded="true"], [aria-haspopup="listbox"][aria-expanded="true"]').forEach(control => control.click());
       const client = await waitFor(doc, () => doc.querySelector('#client-tab-codex'), signal);
       await click(client, signal);
       await pause(signal, 650);
       await choose(doc, '#client-panel-codex .field-row:first-child [role="combobox"]', 'DeepSeek', signal);
       await pause(signal, 1900);
       say('demoModel');
-      await choose(doc, '#client-panel-codex [role="combobox"][aria-label="选择模型"], #client-panel-codex [role="combobox"][aria-label="Choose model"]', 'deepseek-v4-flash', signal);
+      await choose(doc, '#client-panel-codex [aria-haspopup="listbox"][aria-label="选择模型"], #client-panel-codex [aria-haspopup="listbox"][aria-label="Choose model"], #client-panel-codex [role="combobox"][aria-label="选择模型"], #client-panel-codex [role="combobox"][aria-label="Choose model"]', 'deepseek-v4-flash', signal);
       await pause(signal, 1900);
       say('demoDashboard');
       const dashboardButton = await waitFor(doc, () => doc.querySelector('#dashBtn'), signal);

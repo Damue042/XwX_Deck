@@ -176,8 +176,14 @@ node tools/release/static-downloads.mjs --upload-static --directory=../static-do
 
 ### 稳定自动更新
 
-以下标准路径留给后续稳定发布，不用于本次静态对象。
-最终验收及公开读回通过后，才可生成生产 URL 的签名清单并激活 stable。
+以下标准路径用于稳定发布与自动更新通道。
+最终验收、签名清单和 R2 上传通过后，使用 `--stable-release=<签名清单路径>` 构建官网（保留 `_redirects` 和 `_headers` 中的 `/updates/stable/release.json` 302 重定向和 `no-store` 缓存头）：
+
+```sh
+node tools/site/build-app-preview.mjs --stable-release=<release.json 路径>
+```
+
+构建器会用 `assets/update-trust.json` 校验 Ed25519 签名，仅接受可信签名清单，自动注入标准版本下载地址、`checksums.txt` 链接及自动更新已启用提示。
 不得将 `candidates/` 清单或地址直接当作正式更新源。
 
 最终包完成验收并上传后，核对以下不可变地址，再填写 `DOWNLOADS`。

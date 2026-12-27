@@ -154,6 +154,12 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-native-rust-
 
       - name: Build Windows per-user Setup and portable package
+        env:
+          XWX_WIN_AUTO_SIGN: "1"
+          XWX_WIN_SIGN_PFX_BASE64: ${{ secrets.XWX_WIN_SIGN_PFX_BASE64 }}
+          XWX_WIN_SIGN_PFX_PASSWORD: ${{ secrets.XWX_WIN_SIGN_PFX_PASSWORD }}
+          XWX_WIN_SIGN_THUMBPRINT: ${{ secrets.XWX_WIN_SIGN_THUMBPRINT }}
+          XWX_WIN_TIMESTAMP_URL: ${{ secrets.XWX_WIN_TIMESTAMP_URL }}
         run: npm run build:win
 
       - name: Verify Windows Rust unit tests

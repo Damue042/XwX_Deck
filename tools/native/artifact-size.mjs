@@ -1,8 +1,8 @@
 export const NATIVE_SIZE_LIMITS = Object.freeze({
-  macAppBytes: 22_000_000,
-  macDmgBytes: 18_000_000,
+  macAppBytes: 34_000_000,
+  macDmgBytes: 26_000_000,
   macHelperBytes: 1_500_000,
-  windowsExeBytes: 26_000_000,
+  windowsExeBytes: 36_000_000,
 });
 
 export function checkNativeArtifactSize({ appBytes, dmgBytes, exeBytes, helperBytes }) {

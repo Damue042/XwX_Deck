@@ -4,8 +4,9 @@ import { writeFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 const suffix = process.platform === 'win32' ? '.exe' : '';
 const releaseBinary = resolve(import.meta.dirname, '../../test-results/native-target/release/xwx-deck-native' + suffix);
+const releaseFastBinary = resolve(import.meta.dirname, '../../test-results/native-target/release-fast/xwx-deck-native' + suffix);
 const debugBinary = resolve(import.meta.dirname, '../../test-results/native-target/debug/xwx-deck-native' + suffix);
-export const nativeTestBinary = process.env.XWX_NATIVE_TEST_BINARY ?? (existsSync(releaseBinary) ? releaseBinary : debugBinary);
+export const nativeTestBinary = process.env.XWX_NATIVE_TEST_BINARY ?? (existsSync(releaseBinary) ? releaseBinary : existsSync(releaseFastBinary) ? releaseFastBinary : debugBinary);
 // Public fixtures start with an empty registry; no default service is created.
 export async function clearFreshCompatibleFixture(rpc) {
   assertFreshCompatible(await rpc('getProviders'));

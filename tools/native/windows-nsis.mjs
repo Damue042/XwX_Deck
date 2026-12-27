@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { standardWindowsArtifact } from './windows-execution-level.mjs';
+import { inspectWindowsSignature, isWindowsSigningConfigured, signWindowsBinary, uninstFinalizeCommand } from './windows-signing.mjs';
 
 // NSIS distribution used by Tauri 2.11.4; verified against its published digest.
 const TOOL_SHA256 = 'c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1';
@@ -84,14 +85,18 @@ async function resolveSetupSkinDll(root, work) {
 }
 
 /** Package only the existing Rust/Tauri app. NSIS is the Windows installation engine. */
-export async function buildWindowsSetup({ root, binary, output, version, failureFixture = false, includeOptionalWorker = true }) {
+export async function buildWindowsSetup({ root, binary, output, version, failureFixture = false, includeOptionalWorker = true, sign = false }) {
   if (process.platform !== 'win32') throw Error('Windows Setup requires a Windows host.');
   root = resolve(root); binary = resolve(binary); output = resolve(output);
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw Error('Windows Setup requires a numeric version.');
+  const shouldSign = sign === true || (sign === 'auto' && isWindowsSigningConfigured());
   const home = await windowsNsis(root);
   const work = await mkdtemp(join(tmpdir(), 'xwx-setup-build-'));
   await mkdir(work, { recursive: true }); await mkdir(dirname(output), { recursive: true });
   const skin = await resolveSetupSkinDll(root, work);
+  if (shouldSign) {
+    await signWindowsBinary(skin, { description: 'XwX Deck Setup UI', required: true });
+  }
   let template = await readFile(join(root, 'tools/native/windows-setup.nsi'), 'utf8');
   // Local preview installers may carry the pinned optional iPhone worker.
   const worker = join(dirname(binary), 'xwx-device.exe');
@@ -110,20 +115,27 @@ export async function buildWindowsSetup({ root, binary, output, version, failure
     ].join('\n');
   }
   template = template.replace('@@OPTIONAL_WORKER@@', () => optionalWorker);
+  const signingScript = join(import.meta.dirname, 'windows-signing.mjs');
+  template = template.replace('@@UNINST_FINALIZE@@', () => shouldSign ? uninstFinalizeCommand(signingScript) : '');
   const binarySha256 = createHash('sha256').update(await readFile(binary)).digest('hex');
   const requestedCompressor = (process.env.XWX_NSIS_COMPRESSOR || '').trim().toLowerCase();
-  if (requestedCompressor === 'lzma') {
-    template = template.replace('SetCompressor /SOLID zlib', 'SetCompressor /SOLID lzma');
-  } else if (requestedCompressor === 'bzip2') {
-    template = template.replace('SetCompressor /SOLID zlib', 'SetCompressor bzip2');
+  const compressor = requestedCompressor === 'lzma' ? 'lzma' : requestedCompressor === 'bzip2' ? 'bzip2' : 'zlib';
+  if (compressor === 'lzma') {
+    template = template.replace('SetCompressor zlib', 'SetCompressor lzma');
+  } else if (compressor === 'bzip2') {
+    template = template.replace('SetCompressor zlib', 'SetCompressor bzip2');
   }
   for (const [key, value] of Object.entries({ OUTPUT: output, BINARY: binary, SKIN: skin, ICON: join(root, 'assets/icon.ico'), VERSION: version, BINARY_SHA256: binarySha256, FAILURE_FIXTURE: failureFixture === 'uninstall' ? '3' : failureFixture === 'registered' ? '2' : failureFixture ? '1' : '0' })) template = template.replaceAll(`@@${key}@@`, quote(value));
   const source = join(work, 'installer.nsi'); await writeFile(source, template);
   const result = spawnSync(join(home, 'makensis.exe'), ['/INPUTCHARSET', 'UTF8', '/V3', source], { windowsHide: true, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
   await writeFile(join(work, 'build.log'), (result.stdout || '') + (result.stderr || ''));
   if (result.error || result.status) throw Error(result.error?.message || (result.stdout || '') + (result.stderr || ''));
+  if (shouldSign) {
+    await signWindowsBinary(output, { description: 'XwX Deck Setup', required: true });
+  }
   await standardWindowsArtifact(output);
+  const sig = inspectWindowsSignature(output);
   const bytes = await readFile(output), sha256 = createHash('sha256').update(bytes).digest('hex');
   await writeFile(output + '.sha256', sha256 + '  ' + output.split(/[\\/]/).at(-1) + '\n');
-  return { path: output, size: bytes.length, sha256, version, scope: 'per-user', installerType: 'nsis-v1', integrityLabel: 'medium', binarySha256, failureFixture };
+  return { path: output, size: bytes.length, sha256, version, scope: 'per-user', installerType: 'nsis-v1', compressor, signature: sig.status, signerSubject: sig.signerSubject, timestamped: sig.timestamped, integrityLabel: 'medium', binarySha256, failureFixture };
 }

@@ -13,6 +13,7 @@ import { checkNativeArtifactSize } from './artifact-size.mjs';
 import { appleReleaseConfig, appleTool, signMac, notarizeMac, notarizeApp } from './macos-signing.mjs';
 import { buildWindowsSetup } from './windows-nsis.mjs';
 import { standardWindowsArtifact } from './windows-execution-level.mjs';
+import { inspectWindowsSignature, isWindowsSigningConfigured, signWindowsBinary } from './windows-signing.mjs';
 
 const pilot = import.meta.dirname;
 const requiredPlatform = process.argv.find(a => a.startsWith('--require-platform='))?.split('=')[1];
@@ -28,7 +29,7 @@ const updateValidation = process.argv.includes('--update-validation');
 if(productionCandidate && (!['darwin','win32'].includes(process.platform)||(process.platform==='darwin'&&!signed)||isolated||acceptance||updateValidation||skipTests))throw Error('Production candidates require native Windows or signed macOS builds with production features and all build checks.');
 if(updateValidation && !(isolated && signed && process.platform==='darwin'))throw Error('Update validation requires --pilot --signed on macOS');
 const automaticMacUpdate = editionBuild.automaticMacUpdate || updateValidation;
-if (signed && process.platform !== 'darwin') throw Error('--signed requires macOS.');
+if (signed && !['darwin', 'win32'].includes(process.platform)) throw Error('--signed requires macOS or Windows.');
 if (isolated && acceptance) throw Error('隔离验证和正常安装验收是不同的构建模式，不能同时启用。');
 const readiness=JSON.parse(await readFile(resolve(pilot,'../../src-native/migration-status.json'),'utf8'));
 if (!isolated && !acceptance && !productionCandidate && !readiness.productionReady) throw new Error('XwXDeck 原生迁移尚未完整验收。正式构建被阻止；用户人工验收使用 build:native:acceptance，自动化隔离验证使用 build:native:isolated。缺口：'+readiness.blockers.join('；'));
@@ -161,16 +162,23 @@ const [postFrontendSha256, postAssetsSha256] = await Promise.all([
 if (embeddedFrontendSha256 !== postFrontendSha256 || embeddedAssetsSha256 !== postAssetsSha256) throw Error('原生编译期间嵌入资源发生变化，未登记候选；请重新构建。');
 if (process.platform !== 'darwin') {
   if (process.platform === 'win32') {
+    const signWindows = !isolated && (signed || (process.env.XWX_WIN_AUTO_SIGN === '1' && isWindowsSigningConfigured()));
+    if (signed && !isWindowsSigningConfigured()) {
+      throw Error('Windows --signed build requires configured Authenticode signing (Azure Trusted Signing, PFX, Certificate Store thumbprint, or XWX_WIN_SIGN_COMMAND).');
+    }
     const destination = resolve(root, isolated ? 'test-results/native-package' : 'release', 'XwX Deck.exe');
     await mkdir(resolve(destination, '..'), { recursive:true });
     await cp(resolve(env.CARGO_TARGET_DIR, cargoProfileDir+'/'+editionBuild.nativeBinary+'.exe'), destination);
+    if (signWindows) {
+      await signWindowsBinary(destination, { description: 'XwX Deck', required: true });
+    }
     await standardWindowsArtifact(destination);
-    const installer = isolated ? null : await buildWindowsSetup({ root, binary: destination, output: resolve(root,'release/XwX Deck Setup.exe'), version });
-    const [finalSource, bytes, signature] = await Promise.all([
+    const installer = isolated ? null : await buildWindowsSetup({ root, binary: destination, output: resolve(root,'release/XwX Deck Setup.exe'), version, sign: signWindows });
+    const [finalSource, bytes] = await Promise.all([
       sourceFingerprint(root),
       readFile(destination),
-      runAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop; (Get-AuthenticodeSignature -LiteralPath $env:XWX_NATIVE_CANDIDATE).Status.ToString()"], true, { XWX_NATIVE_CANDIDATE: destination }),
     ]);
+    const signatureInfo = inspectWindowsSignature(destination);
     const commit = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' });
     if (commit.status !== 0 || initialSource.sha256 !== finalSource.sha256 || initialGit.stdout.trim() !== commit.stdout.trim()) {
       throw Error('源码在原生构建期间发生变化，未登记 Windows 候选；请重新构建。');
@@ -180,15 +188,14 @@ if (process.platform !== 'darwin') {
     if (branch.status !== 0 || status.status !== 0) throw Error('无法核对 Windows 候选来源。');
     const pe = bytes.readUInt32LE(0x3c);
     if (bytes.toString('ascii', pe, pe + 4) !== 'PE\0\0' || bytes.readUInt16LE(pe + 4) !== 0x8664) throw Error('Windows 候选不是原生 x64 PE。');
-    if (signature.status !== 0) throw Error('无法核对 Windows 候选签名。');
     const report = {
       platform: process.platform, arch: process.arch,
       version, branch: branch.stdout.trim(), commit: commit.stdout.trim(), dirty: Boolean(status.stdout.trim()), worktree: status.stdout.trim(),
       buildTime: new Date().toISOString(), sourceFingerprint: finalSource.sha256, sourceFileCount: finalSource.fileCount,
       embeddedFrontendSha256, embeddedAssetsSha256,
       candidate: { binary: destination, binaryBytes: bytes.length, binarySha256: createHash('sha256').update(bytes).digest('hex'), architecture: 'x86_64', bundleId: appId,
-        signature: signature.stdout.trim(), integrityLabel: 'medium', externalRuntime: 'Microsoft Edge WebView2 (system installed)' },
-      installer, sizeBudget: useFastProfile ? { skippedForIsolatedFastProfile: true, bytes: bytes.length } : checkNativeArtifactSize({exeBytes:bytes.length}), buildMode, cargoProfile: cargoProfileDir, validationOnly:updateValidation, candidateOnly:productionCandidate, cargoRequestedFeatures, cargoDefaultFeatures:true, testsSkipped: skipTests, productionReady: readiness.productionReady, installed: false, published: false, scope
+        signature: signatureInfo.status, signerSubject: signatureInfo.signerSubject, timestamped: signatureInfo.timestamped, integrityLabel: 'medium', externalRuntime: 'Microsoft Edge WebView2 (system installed)' },
+      installer, signed: signatureInfo.status === 'Valid' ? 'authenticode' : 'unsigned', sizeBudget: useFastProfile ? { skippedForIsolatedFastProfile: true, bytes: bytes.length } : checkNativeArtifactSize({exeBytes:bytes.length}), buildMode, cargoProfile: cargoProfileDir, validationOnly:updateValidation, candidateOnly:productionCandidate, cargoRequestedFeatures, cargoDefaultFeatures:true, testsSkipped: skipTests, productionReady: readiness.productionReady, installed: false, published: false, scope
     };
     await writeFile(resolve(destination, '..', 'native-build-report.json'), JSON.stringify(report, null, 2) + '\n');
     await writeFile(destination + '.sha256', report.candidate.binarySha256 + '  XwX Deck.exe\n');

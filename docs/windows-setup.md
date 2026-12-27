@@ -58,7 +58,7 @@ Windows 应用列表登记当前用户安装。
 安装版选择同平台、同架构的 `-setup.exe`。
 便携版继续选择普通 EXE。
 制品清单为两类文件分别记录用途。
-两种更新继续使用原来的 GitHub Releases 渠道。
+当前版本通过 `https://xwxdeck.com/updates/stable/release.json`（302 重定向到 R2）分发 Ed25519 签名清单和安装包。
 
 下载和安装前核对大小、SHA-256 和不可变版本清单。
 Setup 还要匹配产品、版本、文件身份和按用户安装范围。
@@ -68,20 +68,34 @@ Setup 还要匹配产品、版本、文件身份和按用户安装范围。
 失败则保留错误与日志，并尝试恢复启动原程序。
 明确指定的数据目录会传给助手和新版程序。
 
-## 构建和验收
+## 构建、签名和验收
 
 ```powershell
+# 隔离验收构建
 npm run build:win
+# 正式生产构建（默认 Rust features，不含 manual-acceptance）
+npm run build:win:production
+# 带 Authenticode 代码签名的正式生产构建
+npm run build:win:production:signed
 node tools/native/windows-setup-fixture.mjs --output=test-results/setup-old-debug.exe
 node tools/native/windows-setup-test.mjs --old-binary=test-results/setup-old-debug.exe --new-binary="release/XwX Deck.exe" --new-setup="release/XwX Deck Setup.exe"
 ```
 
 构建生成 `XwX Deck Setup.exe` 和便携版 `XwX Deck.exe`。
-NSIS 工具来自 Tauri 官方镜像，使用固定 SHA-256 校验。
+NSIS 工具来自 Tauri 官方镜像，使用固定 SHA-256 校验，并使用非固实压缩（`SetCompressor zlib`）与按需释放的安装检查助手，避免首次启动即向临时目录释放执行文件触发杀毒软件启发式误报。
 安装器呈现层使用小型 Win32 DLL，由 MSVC x86 工具编译。
 它只绘制 NSIS 页面，不进入应用运行架构。
 许可见 [NSIS 声明](licenses/nsis.txt)。
 安装命令定义见 [NSIS 官方参考](https://nsis.sourceforge.io/Docs/Chapter4.html)。
+
+正式公开发布的 Windows 制品支持通过 `tools/native/windows-signing.mjs` 自动对 `XwX Deck.exe`、`XwXSetupSkin.dll`、`uninstall.exe`（经 NSIS `!uninstfinalize`）及最终 `XwX Deck Setup.exe` 全链路签名并加盖 RFC 3161 时间戳。
+支持四种配置方式（按优先级）：
+- 自定义命令：`XWX_WIN_SIGN_COMMAND`（适配 SignPath.io 等外部签名服务）。
+- Azure Trusted Signing：`XWX_WIN_SIGN_AZURE_METADATA` + `XWX_WIN_SIGN_AZURE_DLIB`。
+- PKCS#12 / PFX 证书：`XWX_WIN_SIGN_PFX_PATH` 或 `XWX_WIN_SIGN_PFX_BASE64` + `XWX_WIN_SIGN_PFX_PASSWORD`。
+- Windows 证书存储指纹：`XWX_WIN_SIGN_THUMBPRINT`（支持硬件 EV USB 令牌）。
+
+未签名阶段或新证书初期若出现 Windows Defender 误报，可通过 Microsoft Security Intelligence 的开发者通道提交正式包体做哈希白名单申诉。
 
 验收拒绝替换已有安装。
 测试使用独立程序目录、配置目录和本地更新服务。

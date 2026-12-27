@@ -14,20 +14,23 @@ Caption "XwX Deck 安装程序"
 UninstallCaption "XwX Deck 卸载程序"
 BrandingText " "
 OutFile "@@OUTPUT@@"
+@@UNINST_FINALIZE@@
 InstallDir "$LOCALAPPDATA\Programs\XwX Deck"
 InstallDirRegKey HKCU "Software\XwX Deck\Installation" "Path"
-SetCompressor /SOLID zlib
+SetCompressor zlib
 SetOverwrite on
 ShowInstDetails nevershow
 ShowUninstDetails nevershow
 VIProductVersion "@@VERSION@@.0"
+VIAddVersionKey /LANG=1033 "CompanyName" "XwX Deck"
 VIAddVersionKey /LANG=1033 "ProductName" "XwX Deck Setup"
+VIAddVersionKey /LANG=1033 "InternalName" "XwX-Deck-Setup"
 VIAddVersionKey /LANG=1033 "ProductVersion" "@@VERSION@@"
 VIAddVersionKey /LANG=1033 "FileVersion" "@@VERSION@@"
-VIAddVersionKey /LANG=1033 "FileDescription" "XwX Deck per-user setup"
+VIAddVersionKey /LANG=1033 "FileDescription" "XwX Deck Setup"
 VIAddVersionKey /LANG=1033 "OriginalFilename" "XwX-Deck-windows-x64-setup.exe"
 VIAddVersionKey /LANG=1033 "InstallScope" "per-user"
-VIAddVersionKey /LANG=1033 "LegalCopyright" "XwX Deck"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (c) XwX Deck"
 !define KEY "Software\XwX Deck\Installation"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\XwX Deck"
 !define MUI_ICON "@@ICON@@"
@@ -99,6 +102,7 @@ Var LaunchCheck
 Var PurgeDataCheck
 Var PurgeUserData
 Var PurgeError
+Var HelperReady
 
 !macro Log Message
   FileWrite $LogHandle "${Message}$\r$\n"
@@ -113,7 +117,7 @@ Var PurgeError
 !macro BackupUninstallShortcut CheckFlag LinkPath BackupName Had
   StrCpy ${Had} 0
   ClearErrors
-  ExecWait '"$PLUGINSDIR\guard.exe" ${CheckFlag} "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
+  ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" ${CheckFlag} "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
   ${IfNot} ${Errors}
   ${AndIf} $0 == 0
   ${AndIf} ${FileExists} "${LinkPath}"
@@ -126,7 +130,7 @@ Var PurgeError
 !macro RestoreUninstallShortcut CheckFlag LinkPath BackupName Had
   ${If} ${Had} == 1
     ClearErrors
-    ExecWait '"$PLUGINSDIR\guard.exe" ${CheckFlag} "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
+    ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" ${CheckFlag} "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
     ${IfNot} ${Errors}
     ${AndIf} $0 == 0
       CopyFiles /SILENT "$PLUGINSDIR\${BackupName}" "${LinkPath}"
@@ -137,6 +141,19 @@ Var PurgeError
     ${EndIf}
   ${EndIf}
 !macroend
+
+Function EnsureSetupHelper
+  ${If} $HelperReady == 1
+    Return
+  ${EndIf}
+  Push $R9
+  StrCpy $R9 $OUTDIR
+  SetOutPath "$PLUGINSDIR"
+  File /oname=xwx-setup-helper.exe "@@BINARY@@"
+  SetOutPath "$R9"
+  Pop $R9
+  StrCpy $HelperReady 1
+FunctionEnd
 
 Function .onInit
   System::Call 'user32::SetThreadDpiAwarenessContext(p -4) p .r0'
@@ -168,8 +185,8 @@ Function .onInit
   !insertmacro Log "准备检查已有安装"
   StrCpy $Stage 0
   StrCpy $StartupMoved 0
+  StrCpy $HelperReady 0
   SetOutPath "$PLUGINSDIR"
-  File /oname=guard.exe "@@BINARY@@"
   File /oname=XwXSetupSkin.dll "@@SKIN@@"
   Call ReadInstallation
   !insertmacro Log "安装检查：$OperationName；$INSTDIR；旧版=$LegacyInstall；$ErrorMessage"
@@ -209,7 +226,8 @@ Function ReadInstallation
     ReadRegStr $1 HKCU "${KEY}" "AppId"
     ${If} $0 != "nsis-v1"
     ${OrIf} $1 != "app.xwxdeck.desktop"
-      ExecWait '"$PLUGINSDIR\guard.exe" --check-legacy-setup "$PreviousPath\XwX Deck.exe"' $2
+      Call EnsureSetupHelper
+      ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" --check-legacy-setup "$PreviousPath\XwX Deck.exe"' $2
       !insertmacro Log "旧版产品核对结果：$2"
       ${If} $2 == 0
         StrCpy $LegacyInstall 1
@@ -220,8 +238,9 @@ Function ReadInstallation
       StrCpy $OperationName "更新"
       ${If} $0 == 0
         ; Compare the actual installed bytes, not stale registration alone.
+        Call EnsureSetupHelper
         ClearErrors
-        ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-payload "$PreviousPath\XwX Deck.exe"' $1
+        ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" --check-setup-payload "$PreviousPath\XwX Deck.exe"' $1
         ${IfNot} ${Errors}
         ${AndIf} $1 == 0
           StrCpy $OperationName "重新安装"
@@ -266,10 +285,11 @@ Function ValidateTarget
 FunctionEnd
 
 Function CheckRunningApp
+  Call EnsureSetupHelper
   Delete "$PLUGINSDIR\target-error.txt"
   Delete "$PLUGINSDIR\target-version.txt"
   ClearErrors
-  ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-target "$CheckPath" $CheckOptions --setup-error-file "$PLUGINSDIR\target-error.txt" --setup-version-file "$PLUGINSDIR\target-version.txt"' $0
+  ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" --check-setup-target "$CheckPath" $CheckOptions --setup-error-file "$PLUGINSDIR\target-error.txt" --setup-version-file "$PLUGINSDIR\target-version.txt"' $0
   ${IfNot} ${Errors}
   ${AndIf} $0 == 3
   ${AndIfNot} ${Silent}
@@ -292,7 +312,7 @@ Function CheckRunningApp
       ${EndIf}
     ${EndIf}
     StrCpy $2 "$RunningPrompt"
-    StrCpy $3 '"$PLUGINSDIR\guard.exe" --check-setup-target "$CheckPath" $CheckOptions --setup-close-confirmed --setup-error-file "$PLUGINSDIR\target-error.txt"'
+    StrCpy $3 '"$PLUGINSDIR\xwx-setup-helper.exe" --check-setup-target "$CheckPath" $CheckOptions --setup-close-confirmed --setup-error-file "$PLUGINSDIR\target-error.txt"'
     StrCpy $4 "$PLUGINSDIR\target-error.txt"
     System::Call /NOUNLOAD '$PLUGINSDIR\XwXSetupSkin.dll::ConfirmCloseRunning(p $HWNDPARENT, w r2, w r3, w r4) i .r1'
     ${If} $1 == 1
@@ -318,17 +338,18 @@ Function CheckRunningApp
 FunctionEnd
 
 Function SelectShortcut
+  Call EnsureSetupHelper
   StrCpy $WriteShortcut 0
   StrCpy $ShortcutCheck "--check-setup-shortcut"
   StrCpy $ShortcutPath "$SMPROGRAMS\XwX Deck.lnk"
   ClearErrors
-  ExecWait '"$PLUGINSDIR\guard.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe"' $0
+  ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe"' $0
   ${If} ${Errors}
   ${OrIf} $0 != 0
     StrCpy $ShortcutCheck "--check-setup-alternate-shortcut"
     StrCpy $ShortcutPath "$SMPROGRAMS\XwX Deck (当前安装).lnk"
     ClearErrors
-    ExecWait '"$PLUGINSDIR\guard.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe"' $0
+    ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe"' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
       StrCpy $ErrorMessage "两个开始菜单入口均由其他文件占用。请先在开始菜单中重命名其中一个入口后重试；原安装未变。"
@@ -452,8 +473,9 @@ Function FinishLeave
   ShowWindow $ErrorLabel ${SW_HIDE}
   ${NSD_GetState} $DesktopCheck $0
   ${If} $0 == ${BST_CHECKED}
+    Call EnsureSetupHelper
     ClearErrors
-    ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe"' $0
+    ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe"' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
       StrCpy $ErrorMessage "无法添加桌面快捷方式。请检查桌面权限或已有同名入口，重试或取消勾选后完成。"
@@ -534,8 +556,9 @@ Function Rollback
     ClearErrors
     ${If} $Stage >= 3
     ${AndIf} $WriteShortcut == 1
+      Call EnsureSetupHelper
       ClearErrors
-      ExecWait '"$PLUGINSDIR\guard.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
+      ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
       ${IfNot} ${Errors}
       ${AndIf} $0 == 0
         ${If} $HadShortcut == 1
@@ -550,8 +573,9 @@ Function Rollback
     ${EndIf}
     ${If} $Stage >= 3
     ${AndIf} $WriteDesktopShortcut == 1
+      Call EnsureSetupHelper
       ClearErrors
-      ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
+      ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe" --shortcut-exact-target' $0
       ${IfNot} ${Errors}
       ${AndIf} $0 == 0
         CopyFiles /SILENT "$PLUGINSDIR\previous-desktop-shortcut.lnk" "$DESKTOP\XwX Deck.lnk"
@@ -619,8 +643,9 @@ Section "XwX Deck"
 shortcut_prepared:
   StrCpy $WriteDesktopShortcut 0
   IfFileExists "$DESKTOP\XwX Deck.lnk" 0 desktop_shortcut_prepared
+    Call EnsureSetupHelper
     ClearErrors
-    ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe"' $0
+    ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe"' $0
     ${IfNot} ${Errors}
     ${AndIf} $0 == 0
       CopyFiles /SILENT "$DESKTOP\XwX Deck.lnk" "$PLUGINSDIR\previous-desktop-shortcut.lnk"
@@ -639,8 +664,9 @@ desktop_shortcut_prepared:
     IfFileExists "$INSTDIR\.xwx-deck-old-uninstall.exe" legacy_prepare_failed
     !insertmacro Status "正在移除旧版程序，保留配置和数据…"
     !insertmacro Log "升级旧版 Windows Installer：$PreviousPath"
+    Call EnsureSetupHelper
     ClearErrors
-    ExecWait '"$PLUGINSDIR\guard.exe" --remove-legacy-setup "$PreviousPath\XwX Deck.exe"' $0
+    ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" --remove-legacy-setup "$PreviousPath\XwX Deck.exe"' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
       SetErrorLevel 2
@@ -681,7 +707,8 @@ legacy_prepared:
   System::Call 'kernel32::CloseHandle(p r0)'
   StrCpy $OwnStaging 1
   ; A Win32 copy returns an error without a system Retry/Ignore dialog.
-  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\guard.exe", w "$INSTDIR\.xwx-deck-new.exe", i 0) i .r0 ?e'
+  Call EnsureSetupHelper
+  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\xwx-setup-helper.exe", w "$INSTDIR\.xwx-deck-new.exe", i 0) i .r0 ?e'
   Pop $1
   ${If} $0 == 0
     !insertmacro Log "无法写入程序暂存文件（Win32 $1）；现有程序保留。"
@@ -737,7 +764,7 @@ uninstaller_prepared:
   IfErrors install_failed
   ${If} $WriteShortcut == 1
     ClearErrors
-    ExecWait '"$PLUGINSDIR\guard.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe"' $0
+    ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" $ShortcutCheck "$INSTDIR\XwX Deck.exe"' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
       !insertmacro Log "开始菜单入口已变化；保留外部文件并恢复安装。"
@@ -749,7 +776,7 @@ uninstaller_prepared:
   ${EndIf}
   ${If} $WriteDesktopShortcut == 1
     ClearErrors
-    ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe"' $0
+    ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" --check-setup-desktop-shortcut "$INSTDIR\XwX Deck.exe"' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
       !insertmacro Log "桌面入口已变化；保留外部文件并恢复安装。"
@@ -848,7 +875,7 @@ Function un.onInit
     StrCpy $PurgeUserData 1
   ${EndIf}
   SetOutPath "$PLUGINSDIR"
-  File /oname=guard.exe "@@BINARY@@"
+  File /oname=xwx-setup-helper.exe "@@BINARY@@"
   File /oname=XwXSetupSkin.dll "@@SKIN@@"
   ${If} ${Silent}
     Call un.VerifyUninstall
@@ -887,7 +914,7 @@ FunctionEnd
 
 Function un.VerifyUninstall
   ClearErrors
-  ExecWait '"$PLUGINSDIR\guard.exe" --check-setup-uninstall "$INSTDIR\XwX Deck.exe"' $0
+  ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" --check-setup-uninstall "$INSTDIR\XwX Deck.exe"' $0
   ${If} ${Errors}
   ${OrIf} $0 != 0
     StrCpy $ErrorMessage "请先从托盘退出 XwX Deck，再卸载。当前程序和数据保留。"
@@ -970,7 +997,7 @@ Section "Uninstall"
   Rename "$INSTDIR\XwX Deck.exe" "$INSTDIR\.xwx-deck-remove.exe"
   IfErrors uninstall_failed
   StrCpy $Stage 1
-  ExecWait '"$PLUGINSDIR\guard.exe" --finish-setup-uninstall "$INSTDIR\XwX Deck.exe"' $0
+  ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" --finish-setup-uninstall "$INSTDIR\XwX Deck.exe"' $0
   ${If} ${Errors}
   ${OrIf} $0 != 0
     Goto uninstall_failed
@@ -995,7 +1022,7 @@ Section "Uninstall"
   StrCpy $Stage 9
   ${If} $PurgeUserData == 1
     ClearErrors
-    ExecWait '"$PLUGINSDIR\guard.exe" --purge-setup-data "$INSTDIR\XwX Deck.exe"' $0
+    ExecWait '"$PLUGINSDIR\xwx-setup-helper.exe" --purge-setup-data "$INSTDIR\XwX Deck.exe"' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
       StrCpy $PurgeError 1
@@ -1010,7 +1037,7 @@ uninstall_failed:
     ${If} ${FileExists} "$INSTDIR\.xwx-deck-remove.exe"
       Rename "$INSTDIR\.xwx-deck-remove.exe" "$INSTDIR\XwX Deck.exe"
     ${Else}
-      CopyFiles /SILENT "$PLUGINSDIR\guard.exe" "$INSTDIR\XwX Deck.exe"
+      CopyFiles /SILENT "$PLUGINSDIR\xwx-setup-helper.exe" "$INSTDIR\XwX Deck.exe"
     ${EndIf}
     IfErrors 0 +2
       StrCpy $RollbackFailed 1

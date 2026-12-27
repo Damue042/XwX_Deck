@@ -84,10 +84,21 @@ node tools/release/write-release-manifest.mjs release-assets --keychain
 验收通过且发布凭据获准配置后，再执行上传：
 
 ```sh
+# 方式一：使用 R2 S3 API 凭据
 npm run release:cloudflare -- release-assets --publish
+
+# 方式二：复用本机已登录的 Wrangler 会话
+npm run release:cloudflare -- release-assets --publish --wrangler
 ```
 
-上传器读取 `CLOUDFLARE_ACCOUNT_ID`、`R2_ACCESS_KEY_ID` 和 `R2_SECRET_ACCESS_KEY`。
+随后用带稳定更新重定向的模式构建并部署官网，使 `https://xwxdeck.com/updates/stable/release.json` 正常 302 跳转到 R2：
+
+```sh
+npm run build:site:stable -- --stable-release=release-assets/release.json
+```
+
+S3 模式读取 `CLOUDFLARE_ACCOUNT_ID`、`R2_ACCESS_KEY_ID` 和 `R2_SECRET_ACCESS_KEY`。
+`--wrangler` 模式复用已登录的 Wrangler R2 权限并同时上传 `checksums.txt` 与单文件 `.sha256`。
 缺少设置时停止，不创建或保存凭据。
 相同版本的不同文件不得覆盖。
 版本号不得回退，stable 写入使用条件更新。
