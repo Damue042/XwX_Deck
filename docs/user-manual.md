@@ -83,7 +83,10 @@ XwX Deck 管理本机客户端的模型连接与请求追踪。
 “工具”包含三项内置工具：
 
 - **文档转 Markdown**：支持飞书文档（使用自己创建的飞书应用凭据）和本地 Excel / CSV 文件批量转换，可选配合视觉模型识别内嵌图片。
-- **真机调试**：支持 Android、iOS 和鸿蒙设备的 USB 或无线连接、独立悬浮窗、操作录制回放与客户端 MCP 接入。Windows 调试 iOS 17.4 及以上版本直接使用已配对设备和开发者磁盘映像；Mac 用户可将使用自己开发者身份签名的 WebDriverAgentRunner 放入 IPA 的 Payload 目录，再通过设备引导中的“安装”选择该 IPA。Android 调试首次使用时从 Google 下载并校验平台工具。
+- **真机调试**：支持 Android、iOS 和鸿蒙设备的 USB 或无线连接、独立悬浮窗、操作录制回放与客户端 MCP 接入。
+  - **Windows 调试 iPhone / iPad（iOS 17.4 及以上）**：无需 Apple 开发者账号，也不需要在手机上安装任何应用。安装“Apple 设备”驱动、信任电脑并开启开发者模式后，按引导下载并挂载开发者磁盘映像（或选择本机映像目录）即可使用。
+  - **macOS 调试 iPhone / iPad（以及 Windows 调试 iOS 15.0–17.3）**：需要已为目标设备签名的 `WebDriverAgentRunner` 或 `XwX Phone` 安装包（`.ipa`）。你可以使用开源 Appium WebDriverAgent 工程在 Xcode 中以自己的 Apple ID 或开发者账号签名，将编译生成的 `WebDriverAgentRunner-Runner.app` 放入 `Payload` 目录并打包为 `.ipa`，在引导中点击“安装”选择该文件即可安装并自动记住该设备的助手标识；如需为多台测试机自动登记 UDID 与重签，可在 `~/.xwxdeck/ios-signing.json` 配置个人 Apple App Store Connect API 密钥（`appleApi`）。
+  - **Android 与鸿蒙调试**：Android 首次使用时从 Google 官方源下载并校验平台工具；鸿蒙支持原生 HDC 协议与旧版 ADB 兼容识别。
 - **HeroSMS**：需在设置中填写你自己的 HeroSMS API 密钥后使用，支持接码、租号、多档位筛选与历史记录查看。
 
 详细说明见 [功能与范围](about.md)。

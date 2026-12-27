@@ -1309,7 +1309,7 @@ pub(crate) fn resign_ipa_with_profile(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (base_ipa, profile_bytes, output_ipa);
-        Err("当前系统本地重签需要配置 appleApi.zsignPath 与 appleApi.p12Path，或改用公司内网签名服务（signerUrl）。".into())
+        Err("当前系统本地重签需要配置 appleApi.zsignPath 与 appleApi.p12Path，或配置自定义远程签名服务（signerUrl）。".into())
     }
 }
 
@@ -1391,33 +1391,33 @@ async fn request_remote_signed_ipa(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("连接内部签名服务失败（{endpoint}）：{e}"))?;
+        .map_err(|e| format!("连接远程签名服务失败（{endpoint}）：{e}"))?;
     let status = resp.status();
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("读取内部签名服务响应失败：{e}"))?;
+        .map_err(|e| format!("读取远程签名服务响应失败：{e}"))?;
     if !status.is_success() {
         let msg = String::from_utf8_lossy(&bytes).trim().to_owned();
-        return Err(format!("内部签名服务返回错误（{status}）：{msg}"));
+        return Err(format!("远程签名服务返回错误（{status}）：{msg}"));
     }
     let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
     let tmp = staging.path().join("remote-signed.ipa");
     std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
     let summary = inspect_ipa_provision(&tmp)?
-        .ok_or("内部签名服务返回的 IPA 缺少 embedded.mobileprovision")?;
+        .ok_or("远程签名服务返回的 IPA 缺少 embedded.mobileprovision")?;
     if !summary.covers_device(udid, Utc::now()) {
-        return Err(format!("内部签名服务返回的包仍未包含设备 UDID：{udid}"));
+        return Err(format!("远程签名服务返回的包仍未包含设备 UDID：{udid}"));
     }
     persist_ipa(&tmp, output_ipa)?;
     Ok(summary)
 }
 
-/// Prepare a signed `XwX-Phone.ipa` covering `udid`.
+/// Prepare a signed helper `.ipa` covering `udid`.
 ///
 /// 1. If `base_ipa` (or cached auto-signed IPA) already has an unexpired profile covering `udid`, reuse it immediately.
-/// 2. Otherwise, auto-register `udid` and re-sign using either local Apple App Store Connect API or remote company signer.
-/// 3. If neither is configured, fail fast with the exact device UDID so the user can register it cleanly.
+/// 2. Otherwise, auto-register `udid` and re-sign using either local Apple App Store Connect API or a custom remote signer.
+/// 3. If neither is configured, fail fast with the exact device UDID so the user can sign or register it cleanly.
 pub(crate) async fn prepare_ipa_for_device(
     udid: &str,
     device_name: Option<&str>,
@@ -1426,15 +1426,19 @@ pub(crate) async fn prepare_ipa_for_device(
     let udid = validate_udid(udid)?;
     let cfg = load_config()?;
     let bundle_id = validate_bundle_id(cfg.bundle_id())?;
-    let base_ipa = cfg
-        .base_ipa_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| fallback_base_ipa.map(Path::to_path_buf));
+    let base_ipa = fallback_base_ipa
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            cfg.base_ipa_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
 
     let now = Utc::now();
+    let mut base_provision: Option<ProvisionSummary> = None;
     if let Some(ref base) = base_ipa {
         if base.is_file() {
             if let Ok(Some(summary)) = inspect_ipa_provision(base) {
@@ -1447,6 +1451,7 @@ pub(crate) async fn prepare_ipa_for_device(
                         provision: Some(summary),
                     });
                 }
+                base_provision = Some(summary);
             }
         }
     }
@@ -1533,8 +1538,29 @@ pub(crate) async fn prepare_ipa_for_device(
     let cfg_file = config_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "~/.xwxdeck/ios-signing.json".into());
+    if let Some(ref base) = base_ipa {
+        if base.is_file() {
+            let file_name = base
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("所选 IPA");
+            if let Some(summary) = base_provision {
+                if summary.is_expired(Utc::now()) {
+                    return Err(format!(
+                        "所选安装包（{file_name}）的签名描述文件已过期，请用你的 Apple 账号重新签名后再试。"
+                    ));
+                }
+                return Err(format!(
+                    "所选安装包（{file_name}）的签名描述文件未包含这台设备（UDID：{udid}）。请将该 UDID 登记到你的 Apple 开发者账号并重新签名，或在 {cfg_file} 中配置个人 Apple 开发者 API 自动登记与重签。"
+                ));
+            }
+            return Err(format!(
+                "所选安装包（{file_name}）缺少签名描述文件（embedded.mobileprovision），请使用 Xcode 或签名工具为这台设备（UDID：{udid}）签名后再选择。"
+            ));
+        }
+    }
     Err(format!(
-        "当前 XwX Phone 签名描述文件未包含这台设备（UDID：{udid}）。请在 {cfg_file} 配置 Apple 开发者 API 或内部签名服务地址（XWX_IOS_SIGNER_URL）以开启自动登记与重签，或将该 UDID 登记到开发者账号后重新签名。"
+        "尚未提供已签名的手机助手安装包（设备 UDID：{udid}）。请选择已为此设备签名的 .ipa 文件，或在 {cfg_file} 中配置个人 Apple 开发者 API（appleApi）自动登记与重签。"
     ))
 }
 
@@ -1642,7 +1668,7 @@ pub(crate) async fn serve_signer_server(
                  headers: HeaderMap,
                  body: Bytes| async move {
                     if !is_private_client_ip(peer.ip()) {
-                        return (StatusCode::FORBIDDEN, "仅允许公司内网或本机访问签名服务")
+                        return (StatusCode::FORBIDDEN, "仅允许局域网或本机访问签名服务")
                             .into_response();
                     }
                     if !authorize_bearer(&headers, st.expected_token.as_deref()) {

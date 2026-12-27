@@ -357,7 +357,7 @@ function guideOf(device: Device | undefined, wireless = false) {
     no_disk_image: '正在准备开发者磁盘映像。',
     disk_image: '开发者磁盘映像没有装载成功，正在重试。',
     disk_image_refused: '开发者磁盘映像版本过旧，需要更新的 Xcode。',
-    install_helper: '安装后，即可在电脑上点击手机画面、输入文字。',
+    install_helper: '选择已为此设备签名的 XwX Phone 或 WebDriverAgentRunner IPA 安装后，即可在电脑上点击手机画面、输入文字。',
     update_helper: '更新完成后会自动进入工作台。',
     start_helper: '启动后会自动进入工作台。',
     unknown: '读取设备状态失败。',
@@ -1661,7 +1661,7 @@ export function DeviceConsole({
     }
   };
 
-  const install = async (op: string) => {
+  const install = async (op: string, extra?: Record<string, unknown>) => {
     if (!deviceId || installing) return;
     if (op === 'retryCheck') { refreshProbe(); return; }
     setInstalling(op);
@@ -1682,9 +1682,9 @@ export function DeviceConsole({
       } else {
         await api.deviceConsole(
           op,
-          op === 'installHelper' && device?.name
-            ? { device: deviceId, name: device.name }
-            : { device: deviceId },
+          op === 'installHelper'
+            ? { device: deviceId, ...(device?.name ? { name: device.name } : {}), ...extra }
+            : { device: deviceId, ...extra },
         );
       }
       if (deviceRef.current === deviceId) {
@@ -1729,7 +1729,7 @@ export function DeviceConsole({
     if (!setupError && !installing && attemptedAutoUpdate.current !== deviceId && autoUpdateSettledId !== deviceId) {
       attemptedAutoUpdate.current = deviceId;
       setWasAutoUpdating(true);
-      void install('installHelper').then(() => {
+      void install('installHelper', { auto: true }).then(() => {
         if (deviceRef.current === deviceId) {
           setAutoUpdateSettledId(deviceId);
           setWasAutoUpdating(false);

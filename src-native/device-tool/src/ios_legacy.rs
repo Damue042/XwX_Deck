@@ -108,13 +108,86 @@ pub fn configured_bundle() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+pub fn is_valid_helper_bundle_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        && (id == BUNDLE
+            || id
+                .strip_prefix(BUNDLE)
+                .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+            || id.ends_with(".xctrunner"))
+}
+
+pub fn is_custom_helper_bundle(bundle: &str) -> bool {
+    bundle != BUNDLE
+        && !bundle
+            .strip_prefix(BUNDLE)
+            .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+}
+
+fn remembered_bundle_file(udid: &str) -> Option<PathBuf> {
+    let udid = sanitize_udid(udid).ok()?;
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        return Some(
+            PathBuf::from(local)
+                .join("XwX Deck/device-tool/device-runners")
+                .join(udid),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join("Library/Application Support/xwx-deck/device-runners")
+                .join(udid),
+        )
+    }
+}
+
+pub fn remembered_bundle(udid: &str) -> Option<String> {
+    let path = remembered_bundle_file(udid)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    is_valid_helper_bundle_id(trimmed).then(|| trimmed.to_owned())
+}
+
+fn save_remembered_bundle(udid: &str, bundle: &str) -> R<()> {
+    if !is_valid_helper_bundle_id(bundle) {
+        return Ok(());
+    }
+    let Some(file) = remembered_bundle_file(udid) else {
+        return Ok(());
+    };
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(err)?;
+    }
+    std::fs::write(file, bundle.as_bytes()).map_err(err)
+}
+
 pub fn select_helper_bundle<'a>(bundles: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    select_helper_bundle_for(None, bundles)
+}
+
+pub fn select_helper_bundle_for<'a>(
+    udid: Option<&str>,
+    bundles: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
     let custom = configured_bundle();
+    let remembered = udid.and_then(remembered_bundle);
+    let mut remembered_match = None;
     let mut exact = None;
     let mut suffixed: Vec<&'a str> = Vec::new();
     for id in bundles {
         if custom.as_deref() == Some(id) {
             return Some(id);
+        }
+        if remembered.as_deref() == Some(id) {
+            remembered_match = Some(id);
         }
         if id == BUNDLE {
             exact = Some(id);
@@ -124,6 +197,9 @@ pub fn select_helper_bundle<'a>(bundles: impl IntoIterator<Item = &'a str>) -> O
         {
             suffixed.push(id);
         }
+    }
+    if let Some(id) = remembered_match {
+        return Some(id);
     }
     if let Some(id) = exact {
         return Some(id);
@@ -306,11 +382,19 @@ pub async fn mount_legacy_ddi(udid: &str, folder: &Path, os: &str) -> R<()> {
 // ---------- XwX Phone 助手检测与安装 ----------
 
 pub async fn find_installed_helper(provider: &dyn IdeviceProvider) -> R<Option<(String, String)>> {
+    find_installed_helper_for(provider, None).await
+}
+
+pub async fn find_installed_helper_for(
+    provider: &dyn IdeviceProvider,
+    udid: Option<&str>,
+) -> R<Option<(String, String)>> {
     let mut proxy = InstallationProxyClient::connect(provider)
         .await
         .map_err(err)?;
     let apps = proxy.get_apps(Some("User"), None).await.map_err(err)?;
-    let bundle_id = select_helper_bundle(apps.keys().map(String::as_str)).map(str::to_owned);
+    let bundle_id =
+        select_helper_bundle_for(udid, apps.keys().map(String::as_str)).map(str::to_owned);
     let Some(bundle_id) = bundle_id else {
         return Ok(None);
     };
@@ -345,15 +429,58 @@ pub async fn list_user_apps(udid: &str) -> R<Vec<(String, String)>> {
     Ok(list)
 }
 
+fn extract_ipa_bundle_id(ipa_path: &Path) -> R<Option<String>> {
+    use std::io::Read;
+    let file = std::fs::File::open(ipa_path).map_err(err)?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("安装包不是有效的 IPA 压缩文件：{e}"))?;
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).map_err(err)?;
+        let name = entry.name().replace('\\', "/");
+        let parts: Vec<&str> = name.split('/').collect();
+        if parts.len() == 3
+            && parts[0] == "Payload"
+            && parts[1].ends_with(".app")
+            && parts[2] == "Info.plist"
+        {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).map_err(err)?;
+            let val = plist::Value::from_reader(Cursor::new(bytes))
+                .map_err(|e| format!("无法解析安装包内的 Info.plist：{e}"))?;
+            let dict = val.as_dictionary().ok_or("无效的手机助手 Info.plist")?;
+            let bundle = dict
+                .get("CFBundleIdentifier")
+                .and_then(plist::Value::as_string)
+                .filter(|id| is_valid_helper_bundle_id(id))
+                .ok_or("请选择已签名的 XwX Phone 或 WebDriverAgentRunner IPA（Bundle ID 须以 .xctrunner 结尾）")?;
+            if let Some(exec) = dict
+                .get("CFBundleExecutable")
+                .and_then(plist::Value::as_string)
+            {
+                if exec != "WebDriverAgentRunner-Runner" && exec != "XwXDevice" {
+                    return Err("请选择 WebDriverAgentRunner 或 XwX Phone 测试助手安装包".into());
+                }
+            }
+            return Ok(Some(bundle.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn install_helper_package(udid: &str, ipa_path: &Path) -> R<()> {
     if !ipa_path.is_file() {
         return Err(format!("找不到 XwX Phone 安装包：{}", ipa_path.display()));
     }
+    let bundle_id = extract_ipa_bundle_id(ipa_path)?;
     let dev = usb_device(udid).await?;
     let p = provider_for(&dev);
     idevice::utils::installation::install_package(&p, ipa_path, None)
         .await
-        .map_err(|e| format_install_error(&e.to_string()))
+        .map_err(|e| format_install_error(&e.to_string()))?;
+    if let Some(bundle) = bundle_id {
+        let _ = save_remembered_bundle(udid, &bundle);
+    }
+    Ok(())
 }
 
 pub async fn install_helper(udid: &str) -> R<()> {
@@ -1018,7 +1145,7 @@ async fn serve_wda_inner(udid: &str) -> R<()> {
     let provider: Arc<dyn IdeviceProvider> = Arc::new(provider_for(&dev));
     let os = device_os(udid).await?;
     let ios_major = parse_version(&os).0 as u8;
-    let Some((bundle_id, _)) = find_installed_helper(&*provider).await? else {
+    let Some((bundle_id, _)) = find_installed_helper_for(&*provider, Some(udid)).await? else {
         return Err("手机上尚未安装 XwX Phone，请先安装。".into());
     };
     let mut proxy = InstallationProxyClient::connect(&*provider)
@@ -1769,6 +1896,44 @@ mod tests {
         assert_eq!(
             select_helper_bundle(["com.other.app", "app.xwxdeck.device.xctrunner.TEAM1"]),
             Some("app.xwxdeck.device.xctrunner.TEAM1")
+        );
+        assert!(is_valid_helper_bundle_id(
+            "com.example.WebDriverAgentRunner.xctrunner"
+        ));
+        assert!(is_custom_helper_bundle(
+            "com.example.WebDriverAgentRunner.xctrunner"
+        ));
+        assert!(!is_custom_helper_bundle(BUNDLE));
+        assert!(!is_custom_helper_bundle(
+            "app.xwxdeck.device.xctrunner.TEAM1"
+        ));
+        assert!(!is_valid_helper_bundle_id("com.example.ordinary.app"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ipa = dir.path().join("custom-wda.ipa");
+        {
+            let file = std::fs::File::create(&ipa).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("Payload/WebDriverAgentRunner-Runner.app/Info.plist", opts)
+                .unwrap();
+            let mut dict = plist::Dictionary::new();
+            dict.insert(
+                "CFBundleIdentifier".into(),
+                plist::Value::String("com.example.WebDriverAgentRunner.xctrunner".into()),
+            );
+            dict.insert(
+                "CFBundleExecutable".into(),
+                plist::Value::String("WebDriverAgentRunner-Runner".into()),
+            );
+            plist::Value::Dictionary(dict)
+                .to_writer_xml(&mut zip)
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        assert_eq!(
+            extract_ipa_bundle_id(&ipa).unwrap(),
+            Some("com.example.WebDriverAgentRunner.xctrunner".to_owned())
         );
     }
 

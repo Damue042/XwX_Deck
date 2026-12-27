@@ -193,7 +193,13 @@ async fn call_self_workbench(
     let mut cmd = self_worker_cmd()?;
     let stdin_data = if op == "installHelper" {
         let device_name = data.and_then(|v| v.get("name")).and_then(Value::as_str);
-        let prepared = resolve_ios_helper(ctx, device, device_name, req_base_ipa).await?;
+        let explicit_ipa = data
+            .and_then(|v| v.get("ipaPath"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prepared =
+            resolve_ios_helper(ctx, device, device_name, explicit_ipa.or(req_base_ipa)).await?;
         cmd.env("XWX_PHONE_INSTALL_PACKAGE", prepared.path);
         None
     } else {
@@ -1529,6 +1535,7 @@ async fn dispatch_rpc(
         | "installHelper" => {
             let device = text(data, "device");
             let install_meta = if op == "installHelper" {
+                let mut meta = serde_json::Map::new();
                 let mut name = data
                     .get("name")
                     .and_then(Value::as_str)
@@ -1544,7 +1551,18 @@ async fn dispatch_rpc(
                             .map(str::to_owned);
                     }
                 }
-                name.map(|n| json!({ "name": n }))
+                if let Some(n) = name {
+                    meta.insert("name".into(), json!(n));
+                }
+                if let Some(ipa_path) = data
+                    .get("ipaPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    meta.insert("ipaPath".into(), json!(ipa_path));
+                }
+                (!meta.is_empty()).then_some(Value::Object(meta))
             } else {
                 None
             };
@@ -1582,6 +1600,7 @@ async fn dispatch_rpc(
         #[cfg(windows)]
         "installHelper" => {
             let device = text(data, "device");
+            let mut meta = serde_json::Map::new();
             let mut name = data
                 .get("name")
                 .and_then(Value::as_str)
@@ -1597,7 +1616,18 @@ async fn dispatch_rpc(
                         .map(str::to_owned);
                 }
             }
-            let install_meta = name.map(|n| json!({ "name": n }));
+            if let Some(n) = name {
+                meta.insert("name".into(), json!(n));
+            }
+            if let Some(ipa_path) = data
+                .get("ipaPath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                meta.insert("ipaPath".into(), json!(ipa_path));
+            }
+            let install_meta = (!meta.is_empty()).then_some(Value::Object(meta));
             call_self_workbench(&ctx, op, &device, install_meta.as_ref(), req_base_ipa).await
         }
         #[cfg(windows)]

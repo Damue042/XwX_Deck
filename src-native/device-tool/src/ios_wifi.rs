@@ -151,6 +151,7 @@ impl Identity {
 }
 
 struct Tunnel {
+    device: String,
     handle: AdapterHandle,
     rsd_port: u16,
     heartbeat: tokio::task::JoinHandle<()>,
@@ -219,6 +220,7 @@ impl Tunnel {
             }
         });
         Ok(Self {
+            device: device.to_owned(),
             handle,
             rsd_port,
             heartbeat,
@@ -251,7 +253,7 @@ impl Tunnel {
         let mut stream = std::pin::pin!(apps.stream_apps(false, true, false, false, false));
         let mut matched_paths = Vec::new();
         while let Some(app) = stream.try_next().await? {
-            if ios_control::is_helper_bundle(&app.bundle_identifier) {
+            if ios_control::is_helper_bundle_for(Some(&self.device), &app.bundle_identifier) {
                 matched_paths.push(app.path);
             }
         }
@@ -276,15 +278,19 @@ impl Tunnel {
             let mut apps = self.apps().await?;
             let mut stream = std::pin::pin!(apps.stream_apps(false, true, false, false, false));
             while let Some(app) = stream.try_next().await? {
-                if ios_control::is_helper_bundle(&app.bundle_identifier) {
+                if ios_control::is_helper_bundle_for(Some(&self.device), &app.bundle_identifier) {
                     installed.push(app.bundle_identifier);
                 }
             }
         }
-        let bundle = ios_control::select_helper_bundle(installed.iter().map(String::as_str))
-            .map(str::to_owned)
-            .or_else(ios_control::configured_bundle)
-            .unwrap_or_else(|| BUNDLE.to_owned());
+        let bundle = ios_control::select_helper_bundle_for(
+            Some(&self.device),
+            installed.iter().map(String::as_str),
+        )
+        .map(str::to_owned)
+        .or_else(ios_control::configured_bundle)
+        .or_else(|| ios_control::remembered_bundle(&self.device))
+        .unwrap_or_else(|| BUNDLE.to_owned());
         let mut apps = self.apps().await?;
         let env = ios_control::runner_environment(&self.handle.peer_ip().to_string(), &bundle);
         let env: Dictionary = plist::from_value(&plist::to_value(&env)?)?;

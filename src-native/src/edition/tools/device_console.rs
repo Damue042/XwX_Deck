@@ -485,6 +485,53 @@ pub(super) async fn call(
             }))
         }
         #[cfg(any(target_os = "macos", windows))]
+        "installHelper" => {
+            let mut payload = if data.is_object() {
+                data.clone()
+            } else {
+                json!({})
+            };
+            let has_explicit_ipa = payload
+                .get("ipaPath")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_explicit_ipa {
+                let status = daemon_rpc(app, &root, "iosSigningStatus", &Value::Null)
+                    .await
+                    .unwrap_or(Value::Null);
+                let mode = status["mode"].as_str().unwrap_or("unconfigured");
+                let configured_ipa = status["baseIpaPath"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && Path::new(p).is_file());
+                let has_auto_source =
+                    matches!(mode, "local_api" | "remote_signer") || configured_ipa.is_some();
+                if !has_auto_source {
+                    if payload.get("auto").and_then(Value::as_bool) == Some(true) {
+                        return Err(
+                            "未配置自动签名。请点击「更新」并选择已为此设备签名的手机助手 IPA。"
+                                .into(),
+                        );
+                    }
+                    let pick = app
+                        .dialog()
+                        .file()
+                        .set_title("选择已为此设备签名的手机助手（.ipa）")
+                        .add_filter("iOS 安装包", &["ipa"])
+                        .blocking_pick_file()
+                        .ok_or("已取消选择手机助手安装包")?;
+                    let picked = pick.into_path().map_err(|_| "无效的安装包路径")?;
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "ipaPath".into(),
+                            Value::String(picked.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+            }
+            daemon_rpc(app, &root, op, &payload).await
+        }
+        #[cfg(any(target_os = "macos", windows))]
         _ => daemon_rpc(app, &root, op, data).await,
         #[cfg(not(any(target_os = "macos", windows)))]
         "usbDevices" => Ok(json!([])),

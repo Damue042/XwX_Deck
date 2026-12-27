@@ -793,11 +793,20 @@ async fn inspect(dev: &UsbmuxdDevice) -> Value {
         if !crate::ios_legacy::is_ddi_mounted(&provider, &os).await {
             return step(row, "no_disk_image", String::new());
         }
-        let helper = match crate::ios_legacy::find_installed_helper(&provider).await {
-            Ok(found) => found,
-            Err(e) => return step(row, "unknown", e),
-        };
-        let helper_state = crate::ios_legacy::helper_step(helper.as_ref().map(|(_, v)| v.as_str()));
+        let helper =
+            match crate::ios_legacy::find_installed_helper_for(&provider, Some(&dev.udid)).await {
+                Ok(found) => found,
+                Err(e) => return step(row, "unknown", e),
+            };
+        let mut helper_state =
+            crate::ios_legacy::helper_step(helper.as_ref().map(|(_, v)| v.as_str()));
+        if helper_state == "update_helper"
+            && helper
+                .as_ref()
+                .is_some_and(|(id, _)| crate::ios_legacy::is_custom_helper_bundle(id))
+        {
+            helper_state = "ready";
+        }
         if helper_state != "ready" {
             return step(row, helper_state, String::new());
         }

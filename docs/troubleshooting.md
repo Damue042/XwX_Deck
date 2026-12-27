@@ -77,6 +77,17 @@ Windows 更新后自动启动失败时，按提示手动打开程序。
 请查看 [官网发布状态](https://xwxdeck.com/#download)，确认是否提供对应平台的新版本。
 静态手动下载和稳定自动更新分阶段开放，以官网说明为准。
 
+## 真机调试（iPhone / iPad）安装助手或签名报错
+
+Windows 调试 iOS 17.4 及以上真机无需安装手机端应用，也不需要 Apple 开发者账号。按界面提示安装“Apple 设备”驱动、开启开发者模式并挂载开发者磁盘映像即可。
+
+macOS 真机调试以及 Windows 调试 iOS 15.0–17.3 时，需要已为当前设备签名的 `.ipa` 文件：
+
+1. 点击“安装”后会弹出文件选择框，请选择包含你已签名 `WebDriverAgentRunner-Runner.app` 的 `.ipa` 文件。
+2. 如果提示描述文件未包含当前设备 UDID，请按报错中的 UDID 在 Apple 开发者后台登记设备（或用 Xcode 连接该设备重新签名）后再选择该 `.ipa`。
+3. 如果首次启动被手机拦截，请在手机的“设置 → 通用 → VPN 与设备管理”中信任对应的开发者证书，然后回到 Deck 点击“重试启动”。
+4. 需要自动登记 UDID 与重签的开发者，可在 `~/.xwxdeck/ios-signing.json` 中配置个人的 App Store Connect API 密钥（`appleApi`）与基础 `.ipa` 路径（`baseIpaPath`）。
+
 ## 提交反馈
 
 在 [GitHub Issues](https://github.com/Damue042/XwX_Deck/issues) 记录问题。

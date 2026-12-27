@@ -19,9 +19,65 @@ pub fn configured_bundle() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+pub fn is_valid_helper_bundle_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        && (id == BUNDLE
+            || id
+                .strip_prefix(BUNDLE)
+                .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+            || id.ends_with(".xctrunner"))
+}
+
+pub fn is_custom_helper_bundle(bundle: &str) -> bool {
+    bundle != BUNDLE
+        && !bundle
+            .strip_prefix(BUNDLE)
+            .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+}
+
+fn remembered_bundle_file(device: &str) -> Result<PathBuf> {
+    crate::identifier(device).map_err(|e| e.to_string())?;
+    let home = std::env::var_os("HOME").ok_or("找不到用户目录")?;
+    Ok(PathBuf::from(home)
+        .join("Library/Application Support/xwx-deck/device-runners")
+        .join(device))
+}
+
+pub fn remembered_bundle(device: &str) -> Option<String> {
+    let path = remembered_bundle_file(device).ok()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    is_valid_helper_bundle_id(trimmed).then(|| trimmed.to_owned())
+}
+
+fn save_remembered_bundle(device: &str, bundle: &str) -> Result<()> {
+    if !is_valid_helper_bundle_id(bundle) {
+        return Ok(());
+    }
+    let file = remembered_bundle_file(device)?;
+    let dir = file.parent().ok_or("手机助手目录无效")?;
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(temp.as_file_mut(), bundle.as_bytes())?;
+    temp.persist(file)?;
+    Ok(())
+}
+
 pub fn is_helper_bundle(bundle: &str) -> bool {
+    is_helper_bundle_for(None, bundle)
+}
+
+pub fn is_helper_bundle_for(device: Option<&str>, bundle: &str) -> bool {
     if let Some(custom) = configured_bundle() {
         if bundle == custom {
+            return true;
+        }
+    }
+    if let Some(saved) = device.and_then(remembered_bundle) {
+        if bundle == saved {
             return true;
         }
     }
@@ -31,15 +87,28 @@ pub fn is_helper_bundle(bundle: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
 }
 
+#[cfg(test)]
 pub(super) fn select_helper_bundle<'a>(
     bundles: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'a str> {
+    select_helper_bundle_for(None, bundles)
+}
+
+pub(super) fn select_helper_bundle_for<'a>(
+    device: Option<&str>,
+    bundles: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
     let custom = configured_bundle();
+    let remembered = device.and_then(remembered_bundle);
+    let mut remembered_match = None;
     let mut exact = None;
     let mut suffixed: Vec<&'a str> = Vec::new();
     for id in bundles {
         if custom.as_deref() == Some(id) {
             return Some(id);
+        }
+        if remembered.as_deref() == Some(id) {
+            remembered_match = Some(id);
         }
         if id == BUNDLE {
             exact = Some(id);
@@ -50,6 +119,9 @@ pub(super) fn select_helper_bundle<'a>(
             suffixed.push(id);
         }
     }
+    if let Some(id) = remembered_match {
+        return Some(id);
+    }
     if let Some(id) = exact {
         return Some(id);
     }
@@ -59,13 +131,15 @@ pub(super) fn select_helper_bundle<'a>(
 
 fn resolved_bundle(device: &str) -> String {
     if let Ok(apps) = crate::mcp::runner_apps(device) {
-        if let Some(id) =
-            crate::mcp::find_helper_app(&apps).and_then(|app| app["bundleIdentifier"].as_str())
+        if let Some(id) = crate::mcp::find_helper_app(device, &apps)
+            .and_then(|app| app["bundleIdentifier"].as_str())
         {
             return id.to_owned();
         }
     }
-    configured_bundle().unwrap_or_else(|| BUNDLE.to_owned())
+    configured_bundle()
+        .or_else(|| remembered_bundle(device))
+        .unwrap_or_else(|| BUNDLE.to_owned())
 }
 
 pub fn managed() -> bool {
@@ -308,7 +382,7 @@ pub async fn running(device: &str) -> bool {
         .is_ok_and(|v| {
             v["build"]["productBundleIdentifier"]
                 .as_str()
-                .is_some_and(is_helper_bundle)
+                .is_some_and(|id| is_helper_bundle_for(Some(device), id))
         })
 }
 
@@ -367,16 +441,21 @@ pub async fn unlock_if_locked(device: &str) {
     }
 }
 
-fn reported_wifi(status: &Value) -> Option<std::net::IpAddr> {
+fn reported_wifi_for(device: Option<&str>, status: &Value) -> Option<std::net::IpAddr> {
     if !status["build"]["productBundleIdentifier"]
         .as_str()
-        .is_some_and(is_helper_bundle)
+        .is_some_and(|id| is_helper_bundle_for(device, id))
     {
         return None;
     }
     let ip: std::net::Ipv4Addr = status["ios"]["ip"].as_str()?.parse().ok()?;
     (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast())
         .then_some(ip.into())
+}
+
+#[cfg(test)]
+fn reported_wifi(status: &Value) -> Option<std::net::IpAddr> {
+    reported_wifi_for(None, status)
 }
 
 /// A cable attachment is the source of device identity. Check its generation on both
@@ -386,13 +465,13 @@ async fn learn_wifi(device: &str) -> Result<()> {
         return Ok(());
     };
     let status = request(device, "GET", "/status", None).await?;
-    if let Some(ip) = reported_wifi(&status) {
+    if let Some(ip) = reported_wifi_for(Some(device), &status) {
         if wired_id(device).await? == Some(usb) && trusted(device)? {
             crate::ios_wifi::save_address(device, ip).await?;
         }
     } else if !status["build"]["productBundleIdentifier"]
         .as_str()
-        .is_some_and(is_helper_bundle)
+        .is_some_and(|id| is_helper_bundle_for(Some(device), id))
     {
         return Err("手机尚未运行 XwX Phone".into());
     }
@@ -449,7 +528,8 @@ pub async fn stop_helper(device: &str) -> Result<()> {
         return crate::ios_wifi::stop_runner(device).await;
     }
     let apps = crate::mcp::runner_apps(device).map_err(|e| e.to_string())?;
-    let Some(dir) = crate::mcp::find_helper_app(&apps).and_then(|a| a["url"].as_str()) else {
+    let Some(dir) = crate::mcp::find_helper_app(device, &apps).and_then(|a| a["url"].as_str())
+    else {
         return Ok(());
     };
     let procs = core_device_info(device, "processes").await?;
@@ -635,6 +715,22 @@ pub async fn install(device: &str) -> Result<()> {
                 .find(|path| path.extension().is_some_and(|ext| ext == "app"))
         })
         .unwrap_or_else(|| payload_dir.join("XwXDevice.app"));
+    let info_plist = Plist::from_file(app_bundle.join("Info.plist"))
+        .map_err(|_| "无法读取安装包内的 Info.plist，请确认这是有效的 .ipa 文件")?;
+    let info = info_plist
+        .as_dictionary()
+        .ok_or("无效的手机助手 Info.plist")?;
+    let bundle = info
+        .get("CFBundleIdentifier")
+        .and_then(Plist::as_string)
+        .filter(|id| is_valid_helper_bundle_id(id))
+        .ok_or("请选择已签名的 XwX Phone 或 WebDriverAgentRunner IPA（Bundle ID 须以 .xctrunner 结尾）")?
+        .to_owned();
+    if let Some(exec) = info.get("CFBundleExecutable").and_then(Plist::as_string) {
+        if exec != "WebDriverAgentRunner-Runner" && exec != "XwXDevice" {
+            return Err("请选择 WebDriverAgentRunner 或 XwX Phone 测试助手安装包".into());
+        }
+    }
     let out = tokio::process::Command::new("/usr/bin/xcrun")
         .args([
             "devicectl",
@@ -646,7 +742,7 @@ pub async fn install(device: &str) -> Result<()> {
             "--timeout",
             "90",
         ])
-        .arg(app_bundle)
+        .arg(&app_bundle)
         .output()
         .await?;
     if !out.status.success() {
@@ -656,6 +752,7 @@ pub async fn install(device: &str) -> Result<()> {
         )
         .into());
     }
+    save_remembered_bundle(device, &bundle)?;
     ensure(device).await
 }
 

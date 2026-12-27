@@ -30,11 +30,19 @@ fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| format!("缺少参数 {key}").into())
 }
 
-fn runner_apps_filter() -> String {
+fn runner_apps_filter(device: &str) -> String {
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut filter = "name == 'WebDriverAgentRunner-Runner' OR name == 'XwX Phone' OR bundleIdentifier == 'app.xwxdeck.device.xctrunner' OR bundleIdentifier BEGINSWITH 'app.xwxdeck.device.xctrunner.'".to_owned();
+    #[cfg(not(target_os = "macos"))]
+    let _ = device;
     #[cfg(target_os = "macos")]
-    if let Some(custom) = crate::ios_control::configured_bundle() {
+    for custom in [
+        crate::ios_control::configured_bundle(),
+        crate::ios_control::remembered_bundle(device),
+    ]
+    .into_iter()
+    .flatten()
+    {
         if custom
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
@@ -46,9 +54,10 @@ fn runner_apps_filter() -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn find_helper_app(list: &Value) -> Option<&Value> {
+pub(super) fn find_helper_app<'a>(device: &str, list: &'a Value) -> Option<&'a Value> {
     let apps = list["result"]["apps"].as_array()?;
-    let target = crate::ios_control::select_helper_bundle(
+    let target = crate::ios_control::select_helper_bundle_for(
+        Some(device),
         apps.iter()
             .filter_map(|app| app["bundleIdentifier"].as_str()),
     )?;
@@ -57,7 +66,7 @@ pub(super) fn find_helper_app(list: &Value) -> Option<&Value> {
 }
 
 pub(super) fn runner_apps(device: &str) -> Result<Value> {
-    let filter = runner_apps_filter();
+    let filter = runner_apps_filter(device);
     let output = Command::new("xcrun")
         .args([
             "devicectl",
@@ -239,8 +248,16 @@ pub fn ios_setup(device: &str) -> Result<String> {
         if list["result"]["apps"].as_array().is_none() {
             return Err("未取得手机应用清单".into());
         }
-        let app = find_helper_app(&list);
-        return Ok(helper_step(app.map(|a| a["bundleVersion"].as_str().unwrap_or(""))).into());
+        let app = find_helper_app(device, &list);
+        let step = helper_step(app.map(|a| a["bundleVersion"].as_str().unwrap_or("")));
+        if step == "update_helper"
+            && app
+                .and_then(|a| a["bundleIdentifier"].as_str())
+                .is_some_and(crate::ios_control::is_custom_helper_bundle)
+        {
+            return Ok("ready".into());
+        }
+        return Ok(step.into());
     }
     Ok(if installed_runner(device)?.is_some() {
         "ready"
@@ -273,7 +290,7 @@ pub fn pair_ios(device: &str) -> Result<()> {
     Ok(())
 }
 
-const DECK_WDA_BUNDLE: &str = "com.xiaohuang.appium.WebDriverAgentRunner";
+const DECK_WDA_BUNDLE: &str = "app.xwxdeck.device.WebDriverAgentRunner";
 
 fn ios_caps(device: &str, app: &str, wda: &str, team: Option<String>) -> Result<Value> {
     let mut caps = xcuitest_caps(device, app)?;

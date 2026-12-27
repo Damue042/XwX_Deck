@@ -625,7 +625,7 @@ async fn installed_apps(device: &str) -> Result<Vec<(String, String)>> {
             a["hidden"] != true
                 && !a["bundleIdentifier"]
                     .as_str()
-                    .is_some_and(crate::ios_control::is_helper_bundle)
+                    .is_some_and(|id| crate::ios_control::is_helper_bundle_for(Some(device), id))
         })
         .filter_map(|a| {
             Some((
