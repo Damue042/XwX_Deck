@@ -4,6 +4,8 @@ use crate::*;
 mod apple_simulators;
 #[path = "tools/client_jsonc.rs"]
 mod client_jsonc;
+#[path = "tools/codex_feedback.rs"]
+mod codex_feedback;
 #[cfg(any(target_os = "macos", windows))]
 #[path = "tools/device_assets.rs"]
 pub(crate) mod device_assets;
@@ -34,18 +36,84 @@ pub(crate) fn on_exit(app: &tauri::AppHandle) {
 }
 #[allow(dead_code)]
 pub(crate) async fn enrich_diagnostic_bundle(
-    _pilot: &Shared,
+    pilot: &Shared,
     _context: Option<&Value>,
-    _bundle: &mut Value,
-    _run_doctor_if_missing: bool,
+    bundle: &mut Value,
+    run_doctor_if_missing: bool,
 ) {
+    let (subscriptions, isolated) = {
+        let state = pilot.lock().await;
+        (state.subscription_context(), state.is_isolated())
+    };
+    let sub_snapshot = subscriptions.snapshot().await;
+    let mut by_platform: std::collections::BTreeMap<String, (usize, usize, usize)> =
+        std::collections::BTreeMap::new();
+    for item in sub_snapshot["accounts"].as_array().into_iter().flatten() {
+        let platform = item["platform"].as_str().unwrap_or("unknown").to_owned();
+        let status = item["status"].as_str().unwrap_or("");
+        let entry = by_platform.entry(platform).or_insert((0, 0, 0));
+        entry.0 += 1;
+        if status == "connected" {
+            entry.1 += 1;
+        } else if status == "signed-out" || status == "expired" {
+            entry.2 += 1;
+        }
+    }
+    let counts_map: serde_json::Map<String, Value> = by_platform
+        .into_iter()
+        .map(|(platform, (total, connected, needs_login))| {
+            (
+                platform,
+                json!({ "total": total, "connected": connected, "needsLogin": needs_login }),
+            )
+        })
+        .collect();
+    let flow = sub_snapshot.get("flow").filter(|v| v.is_object()).map(|f| {
+        json!({
+            "platform": f["platform"],
+            "status": f["status"],
+            "errorCode": f["errorCode"],
+            "error": f["error"].as_str().map(crate::core::app_diagnostics::redact_text),
+            "browserOpenFailed": f["browserOpenFailed"],
+        })
+    });
+    bundle["subscriptions"] = json!({
+        "countsByPlatform": counts_map,
+        "installed": {
+            "officialLogin": sub_snapshot["officialLoginInstalled"],
+            "officialLocalLoginAvailable": sub_snapshot["officialLocalLoginAvailable"],
+            "claude": sub_snapshot["claudeInstalled"],
+            "grok": sub_snapshot["grokInstalled"],
+            "kiroDetectedSso": sub_snapshot["kiroDetectedSso"],
+        },
+        "flow": flow,
+    });
+    let include_network = !isolated && !std::env::args().any(|a| a == "--rpc" || a == "--smoke");
+    let existing_doctor = bundle["context"]
+        .get("doctorCheck")
+        .filter(|v| v.is_object())
+        .cloned();
+    if let Some(doc) = existing_doctor {
+        bundle["doctorCheck"] = doc;
+    } else if run_doctor_if_missing {
+        bundle["doctorCheck"] = doctor::run_check(pilot).await;
+    }
+    if bundle["context"]["includeCodexDiagnostics"] == true {
+        let (path, files) = {
+            let state = pilot.lock().await;
+            (state.config_path(), state.codex_feedback_files())
+        };
+        bundle["codexDiagnostics"] =
+            codex_feedback::collect(&path, files, bundle, include_network).await;
+    }
 }
 pub(crate) async fn enrich_diagnostic_bundle_for_app(
     _app: &tauri::AppHandle,
-    _pilot: &Shared,
-    _bundle: &mut Value,
-    _run_doctor_if_missing: bool,
+    pilot: &Shared,
+    bundle: &mut Value,
+    run_doctor_if_missing: bool,
 ) {
+    enrich_diagnostic_bundle(pilot, None, bundle, run_doctor_if_missing).await;
 }
 pub(crate) async fn ops_checkin_startup(
     _root: &std::path::Path,

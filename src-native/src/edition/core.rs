@@ -75,6 +75,9 @@ impl Pilot {
             .sync
             .with_diagnostics(self.app_diagnostics.clone())
     }
+    pub fn is_isolated(&self) -> bool {
+        self.isolated
+    }
     pub fn host_model_clients(&self) -> Vec<String> {
         self.model_clients()
     }
@@ -108,7 +111,7 @@ pub(super) async fn call(pilot: &mut Pilot, method: &str, args: &[Value]) -> Res
         "previewConfigSync" => pilot.sync_context().preview(input).await,
         "previewConfigSyncDiff" => pilot.sync_context().preview_diff_async(input).await,
         "runConfigSync" => pilot.sync_context().run(input).await,
-        _ => Err(format!("当前原生版本不支持操作 {method}")),
+        _ => Err(format!("不支持的操作：{method}")),
     }
 }
 pub(super) fn migrate(_root: &Path, value: &mut Value) -> Result<()> {

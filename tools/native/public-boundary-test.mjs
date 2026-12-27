@@ -58,7 +58,7 @@ try {
   for (const method of forbiddenMethods) {
     const response = await call(method);
     assert.equal(response.ok, false, `${method} must not be exposed`);
-    assert.match(response.error, /不支持操作|unknown.*(?:method|operation)|unsupported.*(?:method|operation)/iu, `${method} must reject as unsupported, rather than run a removed feature`);
+    assert.match(response.error, /不支持的?操作|unknown.*(?:method|operation)|unsupported.*(?:method|operation)/iu, `${method} must reject as unsupported, rather than run a removed feature`);
   }
   assert.deepEqual(await snapshot(root), before, 'rejected feature calls must not change isolated state or create artifacts');
   const desktop = await rpc('getClaudeDesktopSync');
